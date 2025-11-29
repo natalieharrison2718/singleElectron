@@ -1,0 +1,20 @@
+{
+    "selection": "standard",
+    "cut_upstream": 0,
+    "cut_trkpid": 0,
+    "cut_nactive": 20,
+    "cut_demfit_t0_min": 640,
+    "cut_demfit_t0_max": 1650,
+    "cut_lh_maxr_min": 450,
+    "cut_lh_maxr_max": 680,
+    "cut_d0": 100,
+    "cut_t0err": 10000,
+    "cut_min_tandip": 0.5577350,
+    "cut_max_tandip": 1,
+    "cut_trkqual": 0.8,
+    "cut_ext_mom": 0,
+    "cut_sig_mom": 0
+}
+
+
+
