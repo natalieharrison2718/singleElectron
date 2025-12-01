@@ -1,0 +1,34 @@
+{ decls }
+namespace std {  }
+namespace mu2e {  }
+
+[ libcosmicRateDict.so ]
+# List of selected classes
+class mu2e::CrvHitInfoMC
+class mu2e::CrvHitInfoReco
+class mu2e::HelixInfo
+class mu2e::LoopHelixInfo
+class mu2e::MCRelationship
+class mu2e::SimInfo
+class mu2e::SurfaceStepInfo
+class mu2e::TrackEvent
+class mu2e::TrkInfo
+class mu2e::TrkInfoMC
+class mu2e::TrkSegInfo
+class vector<mu2e::CrvHitInfoMC>
+class vector<mu2e::CrvHitInfoReco>
+class vector<mu2e::HelixInfo>
+class vector<mu2e::LoopHelixInfo>
+class vector<mu2e::SimInfo>
+class vector<mu2e::TrackEvent>
+class vector<mu2e::TrkSegInfo>
+class vector<vector<mu2e::HelixInfo> >
+class vector<vector<mu2e::LoopHelixInfo> >
+class vector<vector<mu2e::SimInfo> >
+class vector<vector<mu2e::SurfaceStepInfo> >
+class vector<vector<mu2e::TrkSegInfo> >
+header mu2e_namespace.hh
+header MCRelationship.hh
+header TrackEvent.hh
+# List of selected namespaces
+namespace mu2e

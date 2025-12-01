@@ -14,7 +14,7 @@ TARGET_SOURCES(cosmicRate PRIVATE
 #  EventWide_Plane.cc
 #  EventWideTruthPDG.cc
 #  EventWideTrackPID.cc
-  EventWideTruthPDG_Plane.cc
+  EventWide.cc
 #  EventWide_unprocessed.cc
 )
 

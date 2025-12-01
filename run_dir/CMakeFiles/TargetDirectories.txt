@@ -1,0 +1,5 @@
+/exp/mu2e/app/users/nmharris/se/singleElectron/run_dir/CMakeFiles/cosmicRate.dir
+/exp/mu2e/app/users/nmharris/se/singleElectron/run_dir/CMakeFiles/cosmicRateDict.dir
+/exp/mu2e/app/users/nmharris/se/singleElectron/run_dir/CMakeFiles/truthPDGEventWide_all.dir
+/exp/mu2e/app/users/nmharris/se/singleElectron/run_dir/CMakeFiles/edit_cache.dir
+/exp/mu2e/app/users/nmharris/se/singleElectron/run_dir/CMakeFiles/rebuild_cache.dir
