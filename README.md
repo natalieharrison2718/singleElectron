@@ -1,2 +1,151 @@
 # singleElectron
-RDataFrame based code to generate flatter ntuple of single downstream e- events from EventNtuple
+
+This repository contains tools to process mu2e event ntuples using ROOT RDataFrame. The top-level build helper is `compile_mu2e.sh`. The main analysis program included here is `truthPDGEventWide_all`, which creates an `EventWide` object to define RDataFrame transformations, create per-event `TrackEvent` objects, apply cuts, and write out trees/histograms. 
+
+This README explains how to set up the environment, build, and run the main program, and describes how `EventWide` and the cuts system work.
+
+---
+
+## Prerequisites
+
+- mu2e environment tools available (commands `mu2einit` and `muse setup HEAD`).
+- CMake and a C++ compiler supporting C++20.
+- Dependencies managed via Spack (optional). The compile script tries to detect Spack package prefixes; if you do not use Spack, ensure required libraries (ROOT, CLHEP, VDT, nlohmann-json, etc.) are available in your environment.
+- Standard build tools (make, ninja, etc.), depending on your preferred CMake generator.
+
+---
+
+## Quick setup & compile
+
+1. Clone the repository and enter it:
+   ```
+   git clone https://github.com/natalieharrison2718/singleElectron.git
+   cd singleElectron
+   ```
+
+2. Prepare the Mu2e environment (from repo top-level):
+   ```
+   mu2einit
+   muse setup HEAD
+   ```
+
+3. Make the compile script executable (if not already) and run it:
+   ```
+   chmod +x compile_mu2e.sh
+   ./compile_mu2e.sh
+   ```
+   - The script creates an out-of-source build directory `run_dir`.
+   - All build artifacts and resulting binaries are placed in `run_dir`.
+
+4. Subsequent rebuilds (after editing source):
+   ```
+   cd run_dir
+   make -j 8                 # or: cmake --build . -- -j 8
+   ```
+
+---
+
+If you are not using Spack, ensure required dependencies (ROOT, CLHEP, VDT, nlohmann-json, etc.) are available in your environment or set `CMAKE_PREFIX_PATH` manually before running the script.
+
+---
+
+## Running the main program: truthPDGEventWide_all
+
+Binary location (after compile):
+- `run_dir/truthPDGEventWide_all` (or simply `./truthPDGEventWide_all` if your shell PATH or current dir is set accordingly while in `run_dir`)
+
+Purpose:
+- `truthPDGEventWide_all` builds a ROOT `TChain` from a plain text file listing input ROOT files, wraps it in a `ROOT::RDataFrame`, constructs an `EventWide` object that defines transformations and filters, and then snapshots selected columns into an output tree and (optionally) fills histograms.
+
+Typical invocation (examples provided):
+```
+./truthPDGEventWide_all ../trkana_files/aw_files/CosmicCRYSignalAllOnSpillTriggered_MDC2020aw_perfect.txt CRY_test.root SU2020b
+```
+
+Arguments (positional):
+1. `<input_list>` — path to a plain text file. Each non-empty line should be the path to a ROOT file to add to the TChain (the program uses `TChain chain("EventNtuple/ntuple");`).
+2. `<output_name>` — short label used in output file names (e.g., `CRY_test.root` in example is used to build prefixes).
+3. `<selection>` — name of a selection (e.g., `SU2020b`, `standard`) that is used to read a JSON file of cuts from the `cuts/` folder (see below).
+
+Defaults / other behavior used in the code:
+- The program sets `track_Type = "electron"` by default (change the source if you want different behavior).
+- `crvTimeSelection` is set to `"dt150"` (this controls CRV time-window handling inside `EventWide`).
+- The program writes outputs into `../output_dir` by default (relative to the run directory).
+
+What gets produced:
+- Snapshotted trees with a set of branches defined in `EventWide` (e.g., `trkfit_mom_R`, `trkfit_time`, `t0err`, `nactive`, `lh_maxr`, `calo_E`, `calo_dt`, etc.)
+- Optionally: histograms (the code has an `ifHist` flag you can enable in the source before building to create histogram ROOT files).
+- Output file prefixes include the selection and `output_name` argument so you can run many configurations in the same output directory.
+
+---
+
+## Example runs
+
+1. Example with selection `SU2020b` (applies cuts defined in `cuts/SU2020b.json`):
+   ```
+   ./truthPDGEventWide_all ../trkana_files/aw_files/CosmicCRYSignalAllOnSpillTriggered_MDC2020aw_perfect.txt CRY_test.root SU2020b
+   ```
+
+2. Example with selection `none` (no cuts applied):
+   ```
+   ./truthPDGEventWide_all ../trkana_files/aw_files/CosmicCRYSignalAllOnSpillTriggered_MDC2020aw_perfect.txt CRY_test_noCuts.root none
+   ```
+   - Selection name `none` points the program to `../cuts/none.json`. In the intended `none.json` the cut values should be set so that all values pass (i.e., bounds set to extremes), except `t0err` which is set to a very large value to exclude only clearly extraneous/invalid t0err entries. Example `none.json` keys:
+     - cut_demfit_t0_min: very small (or negative large)
+     - cut_demfit_t0_max: very large
+     - cut_t0err: very large (so the one required safety cut keeps out-only invalid t0err)
+     - cut_nactive, cut_lh_maxr_min/max, cut_d0, etc.: set to permissive values so they don't reject valid entries
+   - Using `none` is useful when you want to produce output trees/histograms without applying tight selection logic, e.g. for debugging, coverage studies, or N-1 studies.
+
+---
+
+## How EventWide works (overview)
+
+- The `EventWide` class accepts a shared_ptr to a `ROOT::RDF::RNode` (the initial RDataFrame node), a `track_Type` (e.g., `"electron"`), a `selection` (used to read JSON cut parameters), and a `crvTimeSelection`.
+- It builds a pipeline of RDataFrame transformations and filters. Key steps:
+  - Read selection cut values from JSON files under `cuts/<selection>.json`. The JSON should contain fields like `cut_nactive`, `cut_demfit_t0_min`, `cut_lh_maxr_min`, etc. `EventWide` defines these cuts into the RDataFrame as constants.
+  - Define `tracksEvent` objects via `makeTrackEvent(...)` helper routines (these create `mu2e::TrackEvent` objects that aggregate per-track and per-event information).
+  - Filters are applied progressively (e.g., upstream checks, trk pid selection, trkquality, time, CRV veto checks, momentum windows, N-1 plots nodes).
+  - New columns (e.g., `trkfit_mom_R`, `trkfit_time`, `nactive`, `nhits`, `lh_maxr`, `calo_E`, `calo_dt`, `mc_p_difference`, `momres`, etc.) are defined from `TrackEvent` data and used for snapshots / histograms.
+
+- `EventWide` exposes multiple RDataFrame nodes (members) for different stages:
+  - Examples: `df_var_defn`, `df_lh_maxr`, `df_pass_momR`, `df_pass_signal_momR`, and several `df_Nmin1_*` nodes for N-1 studies.
+- The main program chooses which RDataFrame node to snapshot (e.g., `dataFrameMap["all"] = &EventWide::df_lh_maxr;` and then calls `(a.*(dataFrameMap["all"]))->Snapshot(...)`).
+
+---
+
+## Cuts system
+
+- Cuts live in JSON files under `cuts/`. The program constructs the JSON path as:
+  ```
+  ../cuts/<selection>.json
+  ```
+  where `<selection>` is the argument passed to `truthPDGEventWide_all`.
+- Each JSON defines numeric cut values referenced by `EventWide` (e.g., `cut_nactive`, `cut_demfit_t0_min`, `cut_lh_maxr_min`, `cut_trkpid`, etc.).
+- For selection `none` provide `cuts/none.json` with permissive bounds (and a large `cut_t0err`) so the pipeline effectively applies no physics selection but still protects against invalid t0err values.
+- Edit or add JSON files to define different selection strategies. Ensure JSON keys match those expected in `EventWide`.
+
+---
+
+## Example workflow
+
+1. Build:
+   ```
+   ./compile_mu2e.sh
+   cd run_dir
+   ```
+2. Run the program (example with no cuts):
+   ```
+   ./truthPDGEventWide_all ../trkana_files/aw_files/CosmicCRYSignalAllOnSpillTriggered_MDC2020aw_perfect.txt CRY_test_noCuts.root none
+   ```
+3. Inspect output in `../output_dir` (relative to where `truthPDGEventWide_all` writes). Look for snapshot tree files and any histogram outputs you enabled.
+
+---
+
+## Tips & troubleshooting
+
+- If the program fails to find ROOT symbols at runtime, verify `LD_LIBRARY_PATH` includes your ROOT `lib` directory. The compile script will try to add spack library dirs when possible.
+- If CMake cannot locate dependencies, set `CMAKE_PREFIX_PATH` to the prefixes of your installed packages or `spack load` the packages before running the compile script.
+- If you want to enable histogram writing, edit `truthPDGEventWide_all.cc` and change `ifHist` to `true` (or expose it as a runtime option).
+- The `EventWide` constructor prints the cut values it reads on startup — confirm these prints to ensure your selection JSON was loaded correctly.
+
