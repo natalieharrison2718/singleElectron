@@ -56,9 +56,9 @@ int main(int argc, char* argv[])
 
   
   ROOT::RDataFrame d(chain);
-  auto dRange = d.Range(100000); // only if you want to run a subset of events. Must turn off multithreading to use this. 
+  //  auto dRange = d.Range(100000); // only if you want to run a subset of events. Must turn off multithreading to use this. 
 
-  std::shared_ptr<ROOT::RDF::RNode> df = std::make_shared<ROOT::RDF::RNode>(dRange); 
+  std::shared_ptr<ROOT::RDF::RNode> df = std::make_shared<ROOT::RDF::RNode>(d); 
   std::string outDir="../output_dir";//argv[optind++]; 
   std::string outTree="outTree";
   
