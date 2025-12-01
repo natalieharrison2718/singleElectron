@@ -206,11 +206,56 @@ EventWide::EventWide(std::shared_ptr<ROOT::RDF::RNode> rootdf,
                 {"tracksEvent"}, {"passEntrance_And_EMinusFit"})
     );
 
+    /*
     // Print progress per many events
     df_event->Foreach([](int event_number) {
         if (event_number % 100000 == 0) std::cout << "Processing event: " << event_number << std::endl;
     }, {"event_number"});
+    */
 
+
+    // Determine total events for progress reporting. This triggers a Count() action.
+    uint64_t total_events = 0;
+    try {
+        // df_root points to the initial RNode (wrapped RDataFrame)
+        total_events = df_root->Count().GetValue();
+        if (total_events == 0) {
+            std::cerr << "Warning: total event count is 0; percentage progress will be disabled." << std::endl;
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "Warning: exception while counting total events: " << e.what()
+                  << ". Percentage progress will be disabled." << std::endl;
+        total_events = 0;
+    } catch (...) {
+        std::cerr << "Warning: unknown exception while counting total events. Percentage progress will be disabled." << std::endl;
+        total_events = 0;
+    }
+
+    // Shared atomic to store the last printed percentage milestone to avoid duplicate prints across threads
+    auto last_print_pct = std::make_shared<std::atomic<int>>( -1 );
+
+    // A printout statement changed to print percentage every 10% (only once per 10% milestone).
+    df_event->Foreach([total_events, last_print_pct](int event_number){
+        if (total_events > 0) {
+            int pct = static_cast<int>((100ULL * static_cast<uint64_t>(event_number)) / total_events);
+            if (pct % 10 == 0) {
+                int prev = last_print_pct->load(std::memory_order_relaxed);
+                if (pct != prev) {
+                    // Attempt to claim this percentage for printing
+                    if (last_print_pct->compare_exchange_strong(prev, pct, std::memory_order_relaxed)) {
+                        std::cout << "Processing: " << pct << "% (" << event_number << " / " << total_events << ")\n";
+                    }
+                }
+            }
+        } else {
+            // Fallback: original periodic print if we couldn't determine total_events
+            if (event_number % 100000 == 0) {
+                std::cout << "Processing event: " << event_number << std::endl;
+            }
+        }
+    }, {"event_number"});
+
+    
     // progressive filters and definitions (preserve original RDF pipeline)
     df_pass_upstream = std::make_shared<ROOT::RDF::RNode>((*df_event)
         .Define("tracksEvent_pass_upstream", [](const std::vector<mu2e::TrackEvent>& tracksEvent) -> std::vector<mu2e::TrackEvent> {
