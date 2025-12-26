@@ -19,6 +19,7 @@ public:
   std::shared_ptr<ROOT::RDF::RNode> df_root;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_upstream_and_trkpid;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_trk_cuts;
+  std::shared_ptr<ROOT::RDF::RNode> df_all;
   std::shared_ptr<ROOT::RDF::RNode> df_root_range;
   std::shared_ptr<ROOT::RDF::RNode> df_cuts;
   std::shared_ptr<ROOT::RDF::RNode> df_event;

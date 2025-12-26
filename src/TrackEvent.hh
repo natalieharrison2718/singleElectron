@@ -9,6 +9,51 @@ namespace mu2e {
     
   public:
 
+    float m_min_dT;
+    void set_min_dT(float min_dT) { m_min_dT = min_dT; }
+    float get_min_dT() const { return m_min_dT; }
+
+    int m_trkmc_nstup;
+    void set_trkmc_nstup(int trkmc_nstup) { m_trkmc_nstup = trkmc_nstup; }
+    int get_trkmc_nstup() const { return m_trkmc_nstup; }
+
+    int	m_trkmc_nstdown;
+    void set_trkmc_nstdown(int trkmc_nstdown) { m_trkmc_nstdown = trkmc_nstdown; }
+    int	get_trkmc_nstdown() const	{ return m_trkmc_nstdown; }
+
+    int	m_trkmc_nipaup;
+    void set_trkmc_nipaup(int trkmc_nipaup) { m_trkmc_nipaup = trkmc_nipaup; }
+    int	get_trkmc_nipaup() const	{ return m_trkmc_nipaup; }
+
+    int m_trkmc_nipadown;
+    void set_trkmc_nipadown(int trkmc_nipadown) { m_trkmc_nipadown = trkmc_nipadown; }
+    int get_trkmc_nipadown() const       { return m_trkmc_nipadown; }
+
+    int m_trkmc_opainter;
+    void set_trkmc_opainter(int trkmc_opainter) { m_trkmc_opainter = trkmc_opainter; }
+    int get_trkmc_opainter() const { return m_trkmc_opainter;}
+
+    int m_trk_nstup;
+    void set_trk_nstup(int trk_nstup) { m_trk_nstup = trk_nstup; }
+    int get_trk_nstup() const { return m_trk_nstup; }
+
+    int m_trk_nstdown;
+    void set_trk_nstdown(int trk_nstdown) { m_trk_nstdown = trk_nstdown; }
+    int get_trk_nstdown() const       { return m_trk_nstdown; }
+
+    int m_trk_nipaup;
+    void set_trk_nipaup(int trk_nipaup) { m_trk_nipaup = trk_nipaup; }
+    int get_trk_nipaup() const        { return m_trk_nipaup; }
+
+    int m_trk_nipadown;
+    void set_trk_nipadown(int trk_nipadown) { m_trk_nipadown = trk_nipadown; }
+    int get_trk_nipadown() const       { return m_trk_nipadown; }
+
+    int	m_trk_opainter;
+    void set_trk_opainter(int trk_opainter) { m_trk_opainter = trk_opainter; }
+    int	get_trk_opainter() const { return m_trk_opainter;}
+
+    
     int m_anyPosZ;
     void set_anyPosZ(int anyPosZ) { m_anyPosZ = anyPosZ; }
     int get_anyPosZ() const { return m_anyPosZ; }
@@ -363,6 +408,11 @@ namespace mu2e {
     float get_loophelix_t0err() const { return m_loophelix_t0err; }
 
     // crv
+
+    mu2e::CrvHitInfoReco m_trigger_crvcoinc;
+    void set_trigger_crvcoinc(mu2e::CrvHitInfoReco trigger_crvcoinc) { m_trigger_crvcoinc = trigger_crvcoinc; }
+    mu2e::CrvHitInfoReco get_trigger_crvcoinc() const { return m_trigger_crvcoinc; } 
+    
     std::vector<float> m_crvcoinc_time = {};
     void set_crvcoinc_time(std::vector<float> crvcoinc_time) { m_crvcoinc_time = crvcoinc_time; }
     std::vector<float> get_crvcoinc_time() const { return m_crvcoinc_time; }

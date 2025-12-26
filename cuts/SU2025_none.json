@@ -1,0 +1,17 @@
+{
+    "selection": "SU2025",
+    "cut_nactive": 0,
+    "cut_demfit_t0_min": 0,
+    "cut_demfit_t0_max": 10000000,
+    "cut_t0err": 1000000000,
+    "cut_trkqual": 0,
+    "cut_trkpid": 0,
+    "cut_upstream": 1,
+    "cut_sig_mom": 1,
+    "cut_ext_mom": 1,
+    "cut_NST": 0,
+    "cut_NOPA": -1
+}
+
+
+
