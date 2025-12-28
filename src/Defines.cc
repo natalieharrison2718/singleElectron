@@ -131,6 +131,9 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 
     for (size_t track = 0; track < trkSegsInfo.size(); ++track) {
 
+      int trk_pdg = track_pdg[track];
+      if (trk_pdg != 11) continue; // only process e- fits
+      
       // Quick bounds checks for per-track arrays
       const size_t pdgSize = track_pdg.size();
       const size_t nhitsSize = nhits.size();
@@ -207,45 +210,34 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
         const auto& loopHelix = loopHelixVec[segIdx];
 	
 	//	 would test all segments
-	//	if (trkSeg.mom.Z() < 0.f)
-	//{
-	//  is_upstream = true;
+	//if (trkSeg.mom.Z() < 0.f)
+	//  {
+	//    is_upstream = true;
 	    //num_downstream++;                                                                     
-	//}
+	//  }
 	
 	
-        if (trkSeg.sid >= 0 && trkSeg.sid < 3) {
-	  //if (trkSeg.mom.Z() < 0.f) is_upstream = true;
+	if (trkSeg.sid >= 0 && trkSeg.sid < 3) {
+	  if (trkSeg.mom.Z() < 0.f) is_upstream = true;
+
 	  if (trkSeg.sid == 1) {
-	    if (trkSeg.mom.Z() < 0.f)
-	      {
-		is_upstream = true;
-	      }
+	 
 	    t0err = loopHelix.t0err;
 	    te.set_hit_count(nhits[track]);
 	    te.set_trk_mom_center(trkSeg.mom.R());
 	    t1 = trkSeg.time;
 	    if (trkSeg.mom.Z() < 0.f) UpstreamTrackerOnlyRecoZ = true;
 	  } else if (trkSeg.sid == 2) {
-	    if (trkSeg.mom.Z() < 0.f)
-	      {
-		// num_downstream++;
-		is_upstream = true;
-	      }
-	    
+
 	    te.set_trk_mom_exit(trkSeg.mom.R());
 	    if (trkSeg.mom.Z() < 0.f) UpstreamTrackerOnlyRecoZ = true;
 	  } else if (trkSeg.sid == 0){// entrance handled below
-	    if (trkSeg.mom.Z() < 0.f)
-	      {
-		// num_downstream++;
-		is_upstream = true;
-	      }
+
 	    if (trkSeg.mom.Z() < 0.f) UpstreamTrackerOnlyRecoZ = true;
 	  }
-        }
-      }
-      
+	}
+       }
+          
        
       const mu2e::SimInfo parent = findPrimaryParent_impl(trkmcsim[track]); // use impl const-ref
       const mu2e::SimInfo trackParent = findTrackParent(trkmcsim[track], false);
