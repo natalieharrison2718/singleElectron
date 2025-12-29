@@ -129,10 +129,14 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
     
     // Find the single electron-fit index (original code required exactly one)
 
+    bool atEntrance = false;
+    bool atMiddle = false;
+    bool atEnd = false;
+    
     for (size_t track = 0; track < trkSegsInfo.size(); ++track) {
 
-      int trk_pdg = track_pdg[track];
-      if (trk_pdg != 11) continue; // only process e- fits
+      //int trk_pdg = track_pdg[track];
+      //if (trk_pdg != 11) continue; // only process e- fits
       
       // Quick bounds checks for per-track arrays
       const size_t pdgSize = track_pdg.size();
@@ -163,25 +167,6 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
       const size_t segCount = std::min(trkSegInfoVec.size(), loopHelixVec.size());
       
       bool is_upstream = false;
-      /*
-	for (size_t i = 0; i < track_pdg.size(); ++i) {
-	
-	int track = i;
-	
-	for (size_t segIdx = 0; segIdx < segCount; ++segIdx) {
-	
-        const auto& trkSeg = trkSegInfoVec[segIdx];
-	
-        if (trkSeg.sid >= 0 && trkSeg.sid < 3) {
-	if (trkSeg.mom.Z() < 0.f)
-	{
-	is_upstream = true;
-	}
-        }
-      }
-      }
-      */
-      
       
       mu2e::TrackEvent te;
       //bool is_upstream = false;
@@ -205,7 +190,7 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
       
       // Extract center/segment info
       bool UpstreamTrackerOnlyRecoZ = false;
-       for (size_t segIdx = 0; segIdx < segCount; ++segIdx) {
+      for (size_t segIdx = 0; segIdx < segCount; ++segIdx) {
         const auto& trkSeg = trkSegInfoVec[segIdx];
         const auto& loopHelix = loopHelixVec[segIdx];
 	
@@ -213,31 +198,47 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 	//if (trkSeg.mom.Z() < 0.f)
 	//  {
 	//    is_upstream = true;
-	    //num_downstream++;                                                                     
+	//num_downstream++;                                                                     
 	//  }
 	
-	
 	if (trkSeg.sid >= 0 && trkSeg.sid < 3) {
-	  if (trkSeg.mom.Z() < 0.f) is_upstream = true;
-
+	  if (track_pdg[track] == 11 && trkSeg.mom.Z() < 0.f && trkqual.at(track) > 0.2) is_upstream = true;
+	  
 	  if (trkSeg.sid == 1) {
-	 
+	    
+	    if (track_pdg[track] == 11)
+	      {
+		atEntrance = true;
+	      }
+	    
 	    t0err = loopHelix.t0err;
 	    te.set_hit_count(nhits[track]);
 	    te.set_trk_mom_center(trkSeg.mom.R());
 	    t1 = trkSeg.time;
 	    if (trkSeg.mom.Z() < 0.f) UpstreamTrackerOnlyRecoZ = true;
 	  } else if (trkSeg.sid == 2) {
-
+	    
+	    if (track_pdg[track] == 11)
+	      {
+		atMiddle = true;
+	      }
+	    
 	    te.set_trk_mom_exit(trkSeg.mom.R());
 	    if (trkSeg.mom.Z() < 0.f) UpstreamTrackerOnlyRecoZ = true;
 	  } else if (trkSeg.sid == 0){// entrance handled below
-
+	    
+	    if (track_pdg[track] == 11)
+	      {
+		atEnd = true;
+	      }
+	    
 	    if (trkSeg.mom.Z() < 0.f) UpstreamTrackerOnlyRecoZ = true;
 	  }
 	}
-       }
-          
+      }
+      
+      int trk_pdg = track_pdg[track];
+      if (trk_pdg != 11) continue; // only process e- fits
        
       const mu2e::SimInfo parent = findPrimaryParent_impl(trkmcsim[track]); // use impl const-ref
       const mu2e::SimInfo trackParent = findTrackParent(trkmcsim[track], false);
@@ -246,7 +247,7 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
       // Fill using entrance segment if present
       for (size_t segIdx = 0; segIdx < trkSegInfoVec.size(); ++segIdx) {
 	
-	if (track_pdg.at(track) == 11)
+	if (track_pdg.at(track) == 11 && atEntrance == true && atMiddle == true && atEnd == true)
 	  {
 	    const auto& trkSeg = trkSegInfoVec[segIdx];
 	    if (trkSeg.sid != 0) continue;
