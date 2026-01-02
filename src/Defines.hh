@@ -56,6 +56,15 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
     const ROOT::VecOps::RVec<Int_t>& track_nnullambig,
     const ROOT::VecOps::RVec<Float_t>& calo_edep,
     const ROOT::VecOps::RVec<Float_t>& calo_dt,
+    const ROOT::VecOps::RVec<Int_t>& trkmc_nstup,
+    const ROOT::VecOps::RVec<Int_t>& trkmc_nstdown,
+    const ROOT::VecOps::RVec<Int_t>& trkmc_nipaup,
+    const ROOT::VecOps::RVec<Int_t>& trkmc_nipadown,
+    const ROOT::VecOps::RVec<Int_t>& trk_nstup,
+    const ROOT::VecOps::RVec<Int_t>& trk_nstdown,
+    const ROOT::VecOps::RVec<Int_t>& trk_nipaup,
+    const ROOT::VecOps::RVec<Int_t>& trk_nipadown,
+    const ROOT::VecOps::RVec<Bool_t>& trk_opainter,
     const ROOT::VecOps::RVec<Float_t>& plane_primary_x, const ROOT::VecOps::RVec<Float_t>& plane_primary_y, const ROOT::VecOps::RVec<Float_t>& plane_primary_z, const ROOT::VecOps::RVec<Float_t>& plane_pos_x, const ROOT::VecOps::RVec<Float_t>& plane_pos_y, const ROOT::VecOps::RVec<Float_t>& plane_pos_z
 );
 

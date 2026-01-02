@@ -165,7 +165,7 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf,
                const ROOT::VecOps::RVec<Int_t>& trk_nipadown,
                const ROOT::VecOps::RVec<Bool_t>& trk_opainter,const ROOT::VecOps::RVec<Float_t>& plane_primary_x, const ROOT::VecOps::RVec<Float_t>& plane_primary_y, const ROOT::VecOps::RVec<Float_t>& plane_primary_z, const ROOT::VecOps::RVec<Float_t>& plane_pos_x, const ROOT::VecOps::RVec<Float_t>& plane_pos_y, const ROOT::VecOps::RVec<Float_t>& plane_pos_z) -> std::vector<mu2e::TrackEvent> {
 
-                return makeTrackEvent2025(trkmcsim, trksegsmc, trkSegsInfo, loopHelixInfo,
+                return makeTrackEvent(trkmcsim, trksegsmc, trkSegsInfo, loopHelixInfo,
                                       nhits, nactive, trkqual, trk_status,
                                       event_num, event_run, event_subrun, track_pdg,
                                       sectorNumber, track_fitcon, track_nmatactive,
