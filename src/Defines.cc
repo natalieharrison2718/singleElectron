@@ -93,6 +93,8 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 
   // find if there any upstream tracks in the event
   // loop through tracks
+
+  /* update 1
   for (int track = 0; track < trkSegsInfo.size(); track++)
     {
 
@@ -124,6 +126,7 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 	}
     }
       
+  */
   
   // loop through tracks, only create a trackEvent for the e- hypothesis fit
   for (int track = 0; track < trkSegsInfo.size(); track++)
@@ -134,6 +137,30 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
       
       if (trk_pdg == 11) // e- fit                                                             
 	{
+
+
+	  bool is_upstream = false;                                                                               
+	  const std::vector<mu2e::TrkSegInfo>& trkSegInfo = trkSegsInfo.at(track);                                        
+                                                                                                                      
+	  // loop through track segments                                                                                  
+	  for (int track_seg_num = 0; track_seg_num < trkSegInfo.size(); track_seg_num++)
+	    {                                                                                                             
+	      if (debug) { std::cout << "Defines #6" << std::endl;}                                                     
+	      const auto& trkSeg = trkSegInfo.at(track_seg_num);
+	      
+	      if (debug) { std::cout << "Defines #7" << std::endl;}
+	      if (trkSeg.sid >= 0 && trkSeg.sid < 3)
+		{
+		  
+		  if (trkSeg.mom.Z() < 0)
+		    {
+		      is_upstream = true;
+		    }
+		  
+		}
+	    }
+	  
+	  
 	  
 	  bool atEntrance = false;
 	  bool atCenter = false;
