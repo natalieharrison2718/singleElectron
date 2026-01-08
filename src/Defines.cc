@@ -94,39 +94,49 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
   // find if there any upstream tracks in the event
   // loop through tracks
 
-  /* update 1
+  // update 3
   for (int track = 0; track < trkSegsInfo.size(); track++)
     {
 
-      bool this_track_upstream = false;
-      const std::vector<mu2e::TrkSegInfo>& trkSegInfo = trkSegsInfo.at(track);
 
-      // loop through track segments
-      for (int track_seg_num = 0; track_seg_num < trkSegInfo.size(); track_seg_num++)
+      mu2e::SimInfo trackParent = findTrackParent(trkmcsim.at(track),false);
+      int trkpid = trackParent.pdg;
+      
+      // CHECK hypothesis matches track pid
+      bool this_track_upstream = false;
+      if (track_pdg.at(track) == trkpid)
 	{
-	  if (debug) { std::cout << "Defines #6" << std::endl;}
-	  const auto& trkSeg = trkSegInfo.at(track_seg_num);
 	  
-	  if (debug) { std::cout << "Defines #7" << std::endl;}
+	  //bool this_track_upstream = false;
+	  const std::vector<mu2e::TrkSegInfo>& trkSegInfo = trkSegsInfo.at(track);
 	  
-	  if (trkSeg.sid >= 0 && trkSeg.sid < 3)
+	  // loop through track segments
+	  for (int track_seg_num = 0; track_seg_num < trkSegInfo.size(); track_seg_num++)
 	    {
-	      if (trkSeg.mom.Z() < 0)
+	      if (debug) { std::cout << "Defines #6" << std::endl;}
+	      const auto& trkSeg = trkSegInfo.at(track_seg_num);
+	      
+	      if (debug) { std::cout << "Defines #7" << std::endl;}
+	      
+	      if (trkSeg.sid >= 0 && trkSeg.sid < 3)
 		{
-		  this_track_upstream = true;
+		  if (trkSeg.mom.Z() < 0)
+		    {
+		      this_track_upstream = true;
+		    }
 		}
 	    }
 	}
-
-      // define track as being upstream if it has any segment in the tracker (surface id = 0,1,2) that has p_z < 0
-      // and the quality of that track is q > 0.2
+	  
+	  // define track as being upstream if it has any segment in the tracker (surface id = 0,1,2) that has p_z < 0
+	  // and the quality of that track is q > 0.2
       if (this_track_upstream == true && trkqual.at(track) > 0.2)
 	{
 	  is_upstream = true;
 	}
     }
       
-  */
+  
   
   // loop through tracks, only create a trackEvent for the e- hypothesis fit
   for (int track = 0; track < trkSegsInfo.size(); track++)
@@ -142,7 +152,8 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 	  bool is_upstream = false;                                                                               
 	  const std::vector<mu2e::TrkSegInfo>& trkSegInfo = trkSegsInfo.at(track);                                        
                                                                                                                       
-	  // loop through track segments                                                                                  
+	  // loop through track segments
+	  /* update 2
 	  for (int track_seg_num = 0; track_seg_num < trkSegInfo.size(); track_seg_num++)
 	    {                                                                                                             
 	      if (debug) { std::cout << "Defines #6" << std::endl;}                                                     
@@ -159,7 +170,7 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 		  
 		}
 	    }
-	  
+	  */
 	  
 	  
 	  bool atEntrance = false;
@@ -203,7 +214,7 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 	  
 
 	  
-	  const std::vector<mu2e::TrkSegInfo>& trkSegInfo = trkSegsInfo.at(track);
+
 	  const std::vector<mu2e::LoopHelixInfo>& loopHelicies = loopHelixInfo.at(track);
 	  
 	  // populate information for trackEvent regarding quantities at the different track segments.
