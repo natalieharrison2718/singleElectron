@@ -10,7 +10,8 @@
 #include <cmath>
 #include <limits>
 #include <TF1.h>
-#include <fstream>
+#include <set>
+#include <algorithm>
 using namespace std;
 
 
@@ -76,14 +77,25 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
   // check they are the same size                                                              
   if (!(trkmcsim.size() == trkSegsInfo.size() && trkmcsim.size() == loopHelixInfo.size() && trkmcsim.size() == trksegsmc.size()))
     return trackEvents;
-   
+
+
+  // check for unique PDGs.
+
+  //  std::set<int> unique_elements(track_pdg.begin(), track_pdg.end());
+    
+    // Compare the sizes
+  //if (track_pdg.size() != unique_elements.size())
+  // return trackEvents;
+
+  
+  
   bool is_upstream = false;
   int num_eminus_track = 0;
 
   // count the e- track fits that succeeded.
   for (int i = 0; i < track_pdg.size(); i++)
     {
-      if (track_pdg.at(i)==11)
+      if (track_pdg.at(i)==11 && trkqual.at(i) > 0.1)
 	num_eminus_track++;
     }
 
@@ -94,17 +106,11 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
   // find if there any upstream tracks in the event
   // loop through tracks
 
-  // update 3
+  // 
   for (int track = 0; track < trkSegsInfo.size(); track++)
     {
 
-
-      mu2e::SimInfo trackParent = findTrackParent(trkmcsim.at(track),false);
-      int trkpid = trackParent.pdg;
-      
-      // CHECK hypothesis matches track pid
-      bool this_track_upstream = false;
-      if (track_pdg.at(track) == trkpid)
+      if (track_pdg.at(track) == 11)
 	{
 	  
 	  //bool this_track_upstream = false;
@@ -122,18 +128,12 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 		{
 		  if (trkSeg.mom.Z() < 0)
 		    {
-		      this_track_upstream = true;
+		      is_upstream = true;
 		    }
 		}
 	    }
 	}
-	  
-	  // define track as being upstream if it has any segment in the tracker (surface id = 0,1,2) that has p_z < 0
-	  // and the quality of that track is q > 0.2
-      if (this_track_upstream == true && trkqual.at(track) > 0.2)
-	{
-	  is_upstream = true;
-	}
+      
     }
       
   
