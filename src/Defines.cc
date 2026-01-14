@@ -95,7 +95,7 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
   // count the e- track fits that succeeded.
   for (int i = 0; i < track_pdg.size(); i++)
     {
-      if (track_pdg.at(i)==11 && trkqual.at(i) > 0.1)
+      if (track_pdg.at(i)==11)
 	num_eminus_track++;
     }
 
@@ -255,7 +255,7 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 	  
 	  
 	  if (debug) { std::cout << "Defines #8" << std::endl;}
-	  {
+	  
 
 	    if (atEntrance == true && atCenter == true && atEnd == true)
 	      {
