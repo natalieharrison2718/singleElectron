@@ -81,7 +81,7 @@ EventWide::EventWide(std::shared_ptr<ROOT::RDF::RNode> rootdf,
     float upstream_cut = -1;
     float mc_p_diff_cut = -1;
     float goodmomres_cut = -1;
-
+    
     // Build JSON filename and attempt to open
     std::string jsonName = "../cuts/" + selection + ".json";
     std::ifstream ifs(jsonName);
@@ -104,17 +104,17 @@ EventWide::EventWide(std::shared_ptr<ROOT::RDF::RNode> rootdf,
             lh_maxr_min_cut = config.value("cut_lh_maxr_min", lh_maxr_min_cut);
             lh_maxr_max_cut = config.value("cut_lh_maxr_max", lh_maxr_max_cut);
             d0_cut = config.value("cut_d0", d0_cut);
-            t0err_cut = config.value("cut_t0err", t0err_cut);
             tandip_min_cut = config.value("cut_min_tandip", tandip_min_cut);
             tandip_max_cut = config.value("cut_max_tandip", tandip_max_cut);
             trkqual_cut = config.value("cut_trkqual", trkqual_cut);
             trkpid_cut = config.value("cut_trkpid", trkpid_cut);
-            upstream_cut = config.value("cut_upstream", upstream_cut);
+	    upstream_cut = config.value("cut_upstream", upstream_cut);
             mc_p_diff_cut = config.value("cut_mc_momentum_front_end_diff", mc_p_diff_cut);
             goodmomres_cut = config.value("cut_goodmomres", goodmomres_cut);
             sig_mom_cut = config.value("cut_sig_mom", sig_mom_cut);
             ext_mom_cut = config.value("cut_ext_mom", ext_mom_cut);
-
+	    t0err_cut = config.value("cut_t0err", t0err_cut);
+	    
         } catch (const std::exception& e) {
             std::cerr << "Error parsing cuts JSON '" << jsonName << "': " << e.what()
                       << ". Using default (permissive) cuts." << std::endl;
@@ -124,7 +124,7 @@ EventWide::EventWide(std::shared_ptr<ROOT::RDF::RNode> rootdf,
     // Print chosen cuts (concise)
     std::cout << "Cuts loaded for selection '" << selection << "': "
               << "nactive=" << nactive_cut << ", t0_min=" << demfit_t0_min_cut
-              << ", t0_max=" << demfit_t0_max_cut << ", t0err=" << t0err_cut
+              << ", t0_max=" << demfit_t0_max_cut 
               << ", trkqual=" << trkqual_cut << ", lh_maxr_min=" << lh_maxr_min_cut
               << ", lh_maxr_max=" << lh_maxr_max_cut << ", d0=" << d0_cut << std::endl;
 
@@ -502,18 +502,18 @@ EventWide::EventWide(std::shared_ptr<ROOT::RDF::RNode> rootdf,
             return (lh_maxr > lh_maxr_min_cut) && (lh_maxr < lh_maxr_max_cut);
         }, {"lh_maxr", "lh_maxr_min_cut", "lh_maxr_max_cut", "tracksEvent_pass_trkpid"}, {"pass_maxr"})
 						    .Filter([](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time) -> bool {
-                                                        if (crvcoincs.size() == 0)
-                                                          return true;
-                                                        else
-                                                          {
-                                                            mu2e::CrvHitInfoReco crvcoinc = find_trigger_crvcoinc(crvcoincs,trkfit_time);
+						      if (crvcoincs.size() == 0)
+						        return true;
+						      else
+						        {
+						          mu2e::CrvHitInfoReco crvcoinc = find_trigger_crvcoinc(crvcoincs,trkfit_time);
 
-                                                            return track_pass_quality_cut(crvcoincs);
-                                                          }
+						          return track_pass_quality_cut(crvcoincs);
+							}
 
-                                                      },
+						    },
 
-                                                        {"crvcoincs_reco","trkfit_time"},{"pass crv quality"})
+						      {"crvcoincs_reco","trkfit_time"},{"pass crv quality"})
 						    );
 
 
