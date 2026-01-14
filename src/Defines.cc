@@ -149,7 +149,7 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 	{
 
 
-	  bool is_upstream = false;                                                                               
+	  //	  bool is_upstream = false;                                                                               
 	  const std::vector<mu2e::TrkSegInfo>& trkSegInfo = trkSegsInfo.at(track);                                        
                                                                                                                       
 	  // loop through track segments
@@ -289,7 +289,7 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 			
 			
 			// populate trackEvents upstream field
-			if (is_upstream == true && trkqual.at(track) > 0.2)
+			if (is_upstream == true)
 			  trackEvent.set_upstream(-1);
 			else
 			  trackEvent.set_upstream(0);
