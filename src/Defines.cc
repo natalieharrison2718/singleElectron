@@ -255,161 +255,165 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 	  
 	  
 	  if (debug) { std::cout << "Defines #8" << std::endl;}
+	  {
 
-
-	  // loop through track segments again. will populate the remaining quantities of trackEvent with information from entrance (sid = 0)
-	  for (int track_seg_num = 0; track_seg_num < trkSegInfo.size(); track_seg_num++)
-	    {
-
-	      mu2e::SimInfo parent = findPrimaryParent(trkmcsim.at(track)); // find cosmic parent particle (muon, neutron, proton, etc.)
-	      mu2e::SimInfo trackParent = findTrackParent(trkmcsim.at(track),false); // find track parent (muon or electron mostly) that produces the track using max nhits to find track parent.
-
-	      int trkpid = trackParent.pdg;
-	      
-	      if (debug) { std::cout << "Defines #9" << std::endl;}
-
-	      // safety
-	      if (calo_dt.size() <= track || calo_edep.size() <= track || nhits.size() <= track || track_fitcon.size() <= track ||  track_nmatactive.size() <= track || track_nnullambig.size() <= track)
-		{
-		  std::cerr << "Vector size mismatch!" << std::endl;
-		  continue;
-		}
-
-	      // only looking at quantities for trackEvent at entrance of tracker now
-	      if (trkSegInfo.at(track_seg_num).sid == 0)
-		{
-		  
-		  const auto& trkSeg = trkSegInfo.at(track_seg_num);
-		  const auto& loopHelix = loopHelicies.at(track_seg_num);
-		  
-		  if (debug) { std::cout << "Defines #10" << std::endl;}
-		  
-
-		  // populate trackEvents upstream field
-		  if (is_upstream == true && trkqual.at(track) > 0.2)
-		    trackEvent.set_upstream(-1);
-		  else
-		    trackEvent.set_upstream(0);
-
+	    if (atEntrance == true && atCenter == true && atEnd == true)
+	      {
+		
+		// loop through track segments again. will populate the remaining quantities of trackEvent with information from entrance (sid = 0)
+		for (int track_seg_num = 0; track_seg_num < trkSegInfo.size(); track_seg_num++)
+		  {
+		    
+		    mu2e::SimInfo parent = findPrimaryParent(trkmcsim.at(track)); // find cosmic parent particle (muon, neutron, proton, etc.)
+		    mu2e::SimInfo trackParent = findTrackParent(trkmcsim.at(track),false); // find track parent (muon or electron mostly) that produces the track using max nhits to find track parent.
+		    
+		    int trkpid = trackParent.pdg;
+		    
+		    if (debug) { std::cout << "Defines #9" << std::endl;}
+		    
+		    // safety
+		    if (calo_dt.size() <= track || calo_edep.size() <= track || nhits.size() <= track || track_fitcon.size() <= track ||  track_nmatactive.size() <= track || track_nnullambig.size() <= track)
+		      {
+			std::cerr << "Vector size mismatch!" << std::endl;
+			continue;
+		      }
+		    
+		    // only looking at quantities for trackEvent at entrance of tracker now
+		    if (trkSegInfo.at(track_seg_num).sid == 0)
+		      {
+			
+			const auto& trkSeg = trkSegInfo.at(track_seg_num);
+			const auto& loopHelix = loopHelicies.at(track_seg_num);
+			
+			if (debug) { std::cout << "Defines #10" << std::endl;}
+			
+			
+			// populate trackEvents upstream field
+			if (is_upstream == true && trkqual.at(track) > 0.2)
+			  trackEvent.set_upstream(-1);
+			else
+			  trackEvent.set_upstream(0);
+			
 		  // populating fields below
-      
-		  trackEvent.set_calo_dt(calo_dt.at(track));
-		  trackEvent.set_calo_E(calo_edep.at(track));
-		  trackEvent.set_trk_status(trk_status.at(track));
-		  trackEvent.set_trkpid(trkpid);
-		  trackEvent.set_sector_number(sectorNumber); // location of first MC steps                                                                                                                                             
-		  trackEvent.set_event_num(event_num);
-		  trackEvent.set_event_subrun(event_subrun);
-		  trackEvent.set_trkqual(trkqual.at(track));
+			
+			trackEvent.set_calo_dt(calo_dt.at(track));
+			trackEvent.set_calo_E(calo_edep.at(track));
+			trackEvent.set_trk_status(trk_status.at(track));
+			trackEvent.set_trkpid(trkpid);
+			trackEvent.set_sector_number(sectorNumber); // location of first MC steps                                                                                                                                             
+			trackEvent.set_event_num(event_num);
+			trackEvent.set_event_subrun(event_subrun);
+			trackEvent.set_trkqual(trkqual.at(track));
 		  
-		  trackEvent.set_trk_nmatactive0(track_nmatactive.at(track));
-		  trackEvent.set_trk_fitcon(track_fitcon.at(track));
+			trackEvent.set_trk_nmatactive0(track_nmatactive.at(track));
+			trackEvent.set_trk_fitcon(track_fitcon.at(track));
+			
 		  
-		  
-		  trackEvent.set_sim_matched_hits(trackParent.nhits);
-		  trackEvent.set_sim_active_matched_hits(trackParent.nactive);
-		  trackEvent.set_sim_rank(trackParent.rank);
-		  trackEvent.set_sim_pdg_parent(parent.pdg);
-		  trackEvent.set_sim_pdg_parent_mom(parent.mom.R());
-		  trackEvent.set_sim_pdg_child(trackParent.pdg);
-		  trackEvent.set_sim_startCode(trackParent.startCode);
-		  trackEvent.set_sim_stopCode(trackParent.stopCode);
-		  trackEvent.set_sim_gen(trackParent.gen);
-		  
-		  trackEvent.set_sim_parent_x(parent.pos.X()); // note this is cosmic parent. should name method sim_pdg_parent_x                                                                                                       
-		  trackEvent.set_sim_parent_y(parent.pos.Y());
-		  trackEvent.set_sim_parent_z(parent.pos.Z());
-		  trackEvent.set_nactive0(nactive.at(track));
-		  trackEvent.set_trk_nmatactive0(track_nmatactive.at(track));
-		  trackEvent.set_trk_nnullambig0(track_nnullambig.at(track));
-		  trackEvent.set_nhits0(nhits.at(track));
-		  trackEvent.set_trk_mom_entrance(trkSeg.mom.R());
-		  trackEvent.set_trkfit_mom(trkSeg.mom);
-		  trackEvent.set_trkfit_pos(trkSeg.pos);
-		  trackEvent.set_trkfit_entrance_x(trkSeg.pos.X());
-		  trackEvent.set_trkfit_entrance_y(trkSeg.pos.Y());
-		  trackEvent.set_trkfit_entrance_z(trkSeg.pos.Z());
-		  trackEvent.set_trkfit_time(t1);
-		  trackEvent.set_trkfit_momerr(trkSeg.momerr);
-		  
-		  trackEvent.set_loophelix_maxr(loopHelix.maxr);
-		  trackEvent.set_loophelix_rad(loopHelix.rad);
-		  trackEvent.set_loophelix_lam(loopHelix.lam);
-		  trackEvent.set_loophelix_cx(loopHelix.cx);
-		  trackEvent.set_loophelix_cy(loopHelix.cy);
-		  trackEvent.set_loophelix_phi0(loopHelix.phi0);
-		  trackEvent.set_loophelix_t0(loopHelix.t0);
-		  
-		  trackEvent.set_t0err(t0err);
-		  // d0_value = TMath::Sqrt(lh_cx*lh_cx + lh_cy*lh_cy) - TMath::Abs(lh_rad);                                                                                                                                            
-		  trackEvent.set_loophelix_d0(loopHelix.d0);
-		  //trackEvent.set_loophelix_tanDip(loopHelixInfo.at(track).at(track_seg_num).tanDip);                                                                                                                                  
-		  trackEvent.set_loophelix_tanDip(trkSeg.mom.Z()/TMath::Sqrt(trkSeg.mom.X()*trkSeg.mom.X()+trkSeg.mom.Y()*trkSeg.mom.Y()));
-		  
-		  trackEvent.set_loophelix_raderr(loopHelix.raderr);
-		  trackEvent.set_loophelix_lamerr(loopHelix.lamerr);
-		  trackEvent.set_loophelix_cxerr(loopHelix.cxerr);
-		  trackEvent.set_loophelix_cyerr(loopHelix.cyerr);
-		  trackEvent.set_loophelix_phi0err(loopHelix.phi0err);
-		  trackEvent.set_loophelix_t0err(t0err);
-
-
-		  float parent_pos_x = parent.pos.X();
-		  float parent_pos_y = parent.pos.Y();
-		  float parent_pos_z = parent.pos.Z();
-		  
-
-		  // find the cosmic parent closest to the location of the cosmic particle on the plane (if this is of interest)
-		  // use that particle as the primary
-		  // store the primary and plane positions
-		  if (plane_primary_x.size() > 0)
-		    {
-		      
-		      std::vector<std::pair<int,float>> r;
-		      
-		      for (int i = 0; i < plane_primary_x.size(); i++)
-			{
-			  float radius = TMath::Sqrt(TMath::Power(parent_pos_x-plane_primary_x.at(i),2) + TMath::Power(parent_pos_y-plane_primary_y.at(i),2) + TMath::Power(parent_pos_z-plane_primary_z.at(i),2));
-			  
-			  std::pair<int, float> pair = {i,radius};
-			  r.push_back(pair);
-			}
-		      
-		      std::sort(r.begin(), r.end(), [](std::pair<int, float> r_a ,std::pair<int, float> r_b) {
-			return r_a.second < r_b.second;
-		      });
-		      
-		      
-		      int index = r.at(0).first;
-		      
-		      
-		      trackEvent.set_plane_primary_x(plane_primary_x.at(index));
-		      trackEvent.set_plane_primary_y(plane_primary_y.at(index));
-		      trackEvent.set_plane_primary_z(plane_primary_z.at(index));
-		      
-		      trackEvent.set_plane_pos_x(plane_pos_x.at(index));
-		      trackEvent.set_plane_pos_y(plane_pos_y.at(index));
-		      trackEvent.set_plane_pos_z(plane_pos_z.at(index));
-		    }
-
-		  // these variables are used in the newer SU2025 cutset. 
-		  if (track < trkmc_nstup.size()) trackEvent.set_trkmc_nstup(trkmc_nstup[track]);
-		  if (track < trkmc_nstdown.size()) trackEvent.set_trkmc_nstdown(trkmc_nstdown[track]);
-		  if (track < trkmc_nipaup.size()) trackEvent.set_trkmc_nipaup(trkmc_nipaup[track]);
-		  if (track < trkmc_nipadown.size()) trackEvent.set_trkmc_nipadown(trkmc_nipadown[track]);
-		  
-		  if (track < trk_nstup.size()) trackEvent.set_trk_nstup(trk_nstup[track]);
-		  if (track < trk_nstdown.size()) trackEvent.set_trk_nstdown(trk_nstdown[track]);
-		  if (track < trk_nipaup.size()) trackEvent.set_trk_nipaup(trk_nipaup[track]);
-		  if (track < trk_nipadown.size()) trackEvent.set_trk_nipadown(trk_nipadown[track]);
-		  if (track < trk_opainter.size()) trackEvent.set_trk_opainter(trk_opainter[track] ? -2 : 0);
-		  
-		  if (debug) { std::cout << "Defines #14" << std::endl;}
-		  trackEvents.emplace_back(std::move(trackEvent));
-		}
-	    }
+			trackEvent.set_sim_matched_hits(trackParent.nhits);
+			trackEvent.set_sim_active_matched_hits(trackParent.nactive);
+			trackEvent.set_sim_rank(trackParent.rank);
+			trackEvent.set_sim_pdg_parent(parent.pdg);
+			trackEvent.set_sim_pdg_parent_mom(parent.mom.R());
+			trackEvent.set_sim_pdg_child(trackParent.pdg);
+			trackEvent.set_sim_startCode(trackParent.startCode);
+			trackEvent.set_sim_stopCode(trackParent.stopCode);
+			trackEvent.set_sim_gen(trackParent.gen);
+			
+			trackEvent.set_sim_parent_x(parent.pos.X()); // note this is cosmic parent. should name method sim_pdg_parent_x                                                                                                       
+			trackEvent.set_sim_parent_y(parent.pos.Y());
+			trackEvent.set_sim_parent_z(parent.pos.Z());
+			trackEvent.set_nactive0(nactive.at(track));
+			trackEvent.set_trk_nmatactive0(track_nmatactive.at(track));
+			trackEvent.set_trk_nnullambig0(track_nnullambig.at(track));
+			trackEvent.set_nhits0(nhits.at(track));
+			trackEvent.set_trk_mom_entrance(trkSeg.mom.R());
+			trackEvent.set_trkfit_mom(trkSeg.mom);
+			trackEvent.set_trkfit_pos(trkSeg.pos);
+			trackEvent.set_trkfit_entrance_x(trkSeg.pos.X());
+			trackEvent.set_trkfit_entrance_y(trkSeg.pos.Y());
+			trackEvent.set_trkfit_entrance_z(trkSeg.pos.Z());
+			trackEvent.set_trkfit_time(t1);
+			trackEvent.set_trkfit_momerr(trkSeg.momerr);
+			
+			trackEvent.set_loophelix_maxr(loopHelix.maxr);
+			trackEvent.set_loophelix_rad(loopHelix.rad);
+			trackEvent.set_loophelix_lam(loopHelix.lam);
+			trackEvent.set_loophelix_cx(loopHelix.cx);
+			trackEvent.set_loophelix_cy(loopHelix.cy);
+			trackEvent.set_loophelix_phi0(loopHelix.phi0);
+			trackEvent.set_loophelix_t0(loopHelix.t0);
+			
+			trackEvent.set_t0err(t0err);
+			// d0_value = TMath::Sqrt(lh_cx*lh_cx + lh_cy*lh_cy) - TMath::Abs(lh_rad);                                                                                                                                            
+			trackEvent.set_loophelix_d0(loopHelix.d0);
+			//trackEvent.set_loophelix_tanDip(loopHelixInfo.at(track).at(track_seg_num).tanDip);                                                                                                                                  
+			trackEvent.set_loophelix_tanDip(trkSeg.mom.Z()/TMath::Sqrt(trkSeg.mom.X()*trkSeg.mom.X()+trkSeg.mom.Y()*trkSeg.mom.Y()));
+			
+			trackEvent.set_loophelix_raderr(loopHelix.raderr);
+			trackEvent.set_loophelix_lamerr(loopHelix.lamerr);
+			trackEvent.set_loophelix_cxerr(loopHelix.cxerr);
+			trackEvent.set_loophelix_cyerr(loopHelix.cyerr);
+			trackEvent.set_loophelix_phi0err(loopHelix.phi0err);
+			trackEvent.set_loophelix_t0err(t0err);
+			
+			
+			float parent_pos_x = parent.pos.X();
+			float parent_pos_y = parent.pos.Y();
+			float parent_pos_z = parent.pos.Z();
+			
+			
+			// find the cosmic parent closest to the location of the cosmic particle on the plane (if this is of interest)
+			// use that particle as the primary
+			// store the primary and plane positions
+			if (plane_primary_x.size() > 0)
+			  {
+			    
+			    std::vector<std::pair<int,float>> r;
+			    
+			    for (int i = 0; i < plane_primary_x.size(); i++)
+			      {
+				float radius = TMath::Sqrt(TMath::Power(parent_pos_x-plane_primary_x.at(i),2) + TMath::Power(parent_pos_y-plane_primary_y.at(i),2) + TMath::Power(parent_pos_z-plane_primary_z.at(i),2));
+				
+				std::pair<int, float> pair = {i,radius};
+				r.push_back(pair);
+			      }
+			    
+			    std::sort(r.begin(), r.end(), [](std::pair<int, float> r_a ,std::pair<int, float> r_b) {
+			      return r_a.second < r_b.second;
+			    });
+			    
+			    
+			    int index = r.at(0).first;
+			    
+			    
+			    trackEvent.set_plane_primary_x(plane_primary_x.at(index));
+			    trackEvent.set_plane_primary_y(plane_primary_y.at(index));
+			    trackEvent.set_plane_primary_z(plane_primary_z.at(index));
+			    
+			    trackEvent.set_plane_pos_x(plane_pos_x.at(index));
+			    trackEvent.set_plane_pos_y(plane_pos_y.at(index));
+			    trackEvent.set_plane_pos_z(plane_pos_z.at(index));
+			  }
+			
+			// these variables are used in the newer SU2025 cutset. 
+			if (track < trkmc_nstup.size()) trackEvent.set_trkmc_nstup(trkmc_nstup[track]);
+			if (track < trkmc_nstdown.size()) trackEvent.set_trkmc_nstdown(trkmc_nstdown[track]);
+			if (track < trkmc_nipaup.size()) trackEvent.set_trkmc_nipaup(trkmc_nipaup[track]);
+			if (track < trkmc_nipadown.size()) trackEvent.set_trkmc_nipadown(trkmc_nipadown[track]);
+			
+			if (track < trk_nstup.size()) trackEvent.set_trk_nstup(trk_nstup[track]);
+			if (track < trk_nstdown.size()) trackEvent.set_trk_nstdown(trk_nstdown[track]);
+			if (track < trk_nipaup.size()) trackEvent.set_trk_nipaup(trk_nipaup[track]);
+			if (track < trk_nipadown.size()) trackEvent.set_trk_nipadown(trk_nipadown[track]);
+			if (track < trk_opainter.size()) trackEvent.set_trk_opainter(trk_opainter[track] ? -2 : 0);
+			
+			if (debug) { std::cout << "Defines #14" << std::endl;}
+			trackEvents.emplace_back(std::move(trackEvent));
+		      }
+		  }
+	      }
+	  }
 	}
-    }
 
   return trackEvents;
   
