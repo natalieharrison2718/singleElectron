@@ -460,18 +460,18 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf,
 							  }, {"NOPA", "NOPA_cut"}, {"pass_NOPA"})
 							  .Filter([](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time) -> bool {
 
-                                                        if (crvcoincs.size() == 0)
-                                                          return true;
-                                                        else
-                                                          {
-                                                            mu2e::CrvHitInfoReco crvcoinc = find_trigger_crvcoinc(crvcoincs,trkfit_time);
+							    if (crvcoincs.size() == 0)
+							      return true;
+							    else
+							      {
+								mu2e::CrvHitInfoReco crvcoinc = find_trigger_crvcoinc(crvcoincs,trkfit_time);
 
-                                                            return track_pass_quality_cut(crvcoincs);
-                                                          }
+								return track_pass_quality_cut(crvcoincs);
+							      }
 
-                                                      },
+							  },
 
-                                                        {"crvcoincs_reco","trkfit_time"},{"pass crv quality"})
+							    {"crvcoincs_reco","trkfit_time"},{"pass crv quality"})
 							  );
 
 df_pass_all_cuts = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
