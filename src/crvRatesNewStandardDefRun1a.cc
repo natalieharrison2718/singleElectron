@@ -194,7 +194,7 @@ int main(int argc, char* argv[])
 		    
                     float min_dT = trkfit_time - crvcoinc.time; // for lowest central dT
 
-		    if (min_dT > 5 && min_dT < 130)
+		    if (min_dT > 0 && min_dT < 150)
 		      passCRV = false;
 		    
 		    

@@ -235,7 +235,7 @@ int main(int argc, char* argv[])
 			      }
 			    else if (crvcoinc.pos.Z() >= - 5727.1 && crvcoinc.pos.Z() < 1500)
 			      {
-				if (min_dT > 10 && min_dT < 134)
+				if (min_dT > 8 && min_dT < 134)
 				  {
 				    passCRV = false;
 				  }
@@ -256,7 +256,7 @@ int main(int argc, char* argv[])
 			  {
 			    if (crvcoinc.pos.Z() < -6300)
 			      {
-				if (min_dT > 20 && min_dT < 85)
+				if (min_dT > 20 && min_dT < 94)
 				  {
 				    passCRV = false;
 				  }
@@ -305,13 +305,20 @@ int main(int argc, char* argv[])
 				  passCRV = false;
 				}
 			    }
-			  else
-			    {
-			      if (min_dT > 8 && min_dT < 105)
-				{
-				  passCRV = false;
-				}
-			    }
+			  else if (crvcoinc.pos.Z() >= -6300 && crvcoinc.pos.Z() < 1500)
+                            {
+                              if (min_dT > 8 && min_dT < 110)
+                                {
+                                  passCRV = false;
+                                }
+                            }
+                          else if (crvcoinc.pos.Z() > 1500)
+                            {
+                              if (min_dT > 8 && min_dT < 146)
+                                {
+                                  passCRV = false;
+                                }
+                            }
 			}
 		      else
 			{
@@ -349,7 +356,7 @@ int main(int argc, char* argv[])
 		      }
 		    else if (crvcoinc.sectorType > 5)
 		      {
-			if (min_dT > -5 && min_dT < 130)
+			if (min_dT > -5 && min_dT < 150)
 			  {
 			    passCRV = false;
 			  }

@@ -19,6 +19,7 @@
 #include <fstream>
 #include "TEfficiency.h"
 #include <algorithm>
+#include "Defines.hh"
 
 using namespace std;
 using namespace mu2e;
@@ -207,7 +208,12 @@ int main(int argc, char* argv[])
 		    // CRV timing cut: separate by sectors first, then by before/after ST
 		    // values derived for 48.2, make them flexible to be derived to peak of histogram
 		    // automate it to find values for any peak?
-		    if (crvcoinc.sectorType == 3)
+
+
+		    passCRV =  pass_sector_crv_time_cut(crvcoinc, trkfit_time);
+
+		      /*
+		    //if (crvcoinc.sectorType == 3)
 		      {
 			if (crvcoinc.angle < 0)
 			  {
@@ -380,9 +386,10 @@ int main(int argc, char* argv[])
 		      }
 		    
 			
-			
+		      */			
 			
 		  }
+		      
 		//int num = 0;
 		// go over each threshold	    
 		for (int threshold_index = 0; threshold_index < 100; threshold_index++)

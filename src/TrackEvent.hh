@@ -1,3 +1,4 @@
+
 #ifndef TRACKEVENT_HH
 #define TRACKEVENT_HH
 
@@ -13,6 +14,11 @@ namespace mu2e {
     void set_min_dT(float min_dT) { m_min_dT = min_dT; }
     float get_min_dT() const { return m_min_dT; }
 
+
+    float m_absolute_min_dT;
+    void set_absolute_min_dT(float absolute_min_dT) { m_absolute_min_dT = absolute_min_dT; }
+    float get_absolute_min_dT() const { return m_absolute_min_dT; }
+    
     int m_trkmc_nstup;
     void set_trkmc_nstup(int trkmc_nstup) { m_trkmc_nstup = trkmc_nstup; }
     int get_trkmc_nstup() const { return m_trkmc_nstup; }
