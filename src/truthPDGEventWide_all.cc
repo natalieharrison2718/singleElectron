@@ -16,7 +16,7 @@
 #include <cstdlib>
 #include <ctime>
 // Options
-uint32_t nthreads=4; // on Natalie's laptop. More threads = more memory utilization. 
+//uint32_t nthreads=4; // on Natalie's laptop. More threads = more memory utilization. 
 
 using namespace mu2e;
 
@@ -47,7 +47,8 @@ int main(int argc, char* argv[])
   std::cout << "Input file is: " << input << std::endl;
   std::cout << "Selection is: " << selection << std::endl;
   
-  // allows multipule threads; 
+  // allows multipule threads;
+  int nthreads = std::thread::hardware_concurrency();
   ROOT::EnableImplicitMT(nthreads);  // if you us Range, you must disable this
   
   std::map<std::string, std::shared_ptr<ROOT::RDF::RNode> EventWide::*> dataFrameMap;

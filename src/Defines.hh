@@ -23,6 +23,7 @@
 #include "RootVectors.hh"
 #include "TrackEvent.hh"
 
+
 // Forward declarations for mu2e types used in signatures.
 // Prefer forward declarations here to avoid heavy includes in every translation unit.
 namespace mu2e {
@@ -34,6 +35,22 @@ namespace mu2e {
   struct CrvHitInfoMC;
   class TrackEvent;
 }
+
+// Helper function to print out vector size and contents for debugging                                                              
+template <typename T>
+inline void debugPrintVectorVec(const std::vector<T>& vec, const std::string& name) {
+    std::cout << "DEBUG: vector '" << name << "' size = " << vec.size() << std::endl;
+}
+
+inline void debugPrintVectorFloat(ROOT::VecOps::RVec<Float_t> vec, const std::string& name) {
+    std::cout << "DEBUG: vector '" << name << "' size = " << vec.size() << std::endl;
+}
+
+inline void debugPrintVectorInt(ROOT::VecOps::RVec<Int_t> vec, const std::string& name) {
+    std::cout << "DEBUG: vector '" << name << "' size = " << vec.size() << std::endl;
+}
+
+
 
 // Build a vector of TrackEvent objects for an event.
 // Inputs are passed by const reference to avoid unnecessary copies.
@@ -135,41 +152,383 @@ std::vector<mu2e::TrackEvent> printSimInfo(
 
 // Find the SimInfo entry considered the "primary" parent (largest momentum)
 // Accepts genealogy by value in original code; returning SimInfo by value.
-mu2e::SimInfo findPrimaryParent(std::vector<mu2e::SimInfo> genealogy);
+inline mu2e::SimInfo findPrimaryParent(std::vector<mu2e::SimInfo> genealogy)
+{
 
-// Find the SimInfo that best corresponds to the reconstructed track (e.g. max nhits).
-// Accepts genealogy by const reference and optional debug flag (default false).
-mu2e::SimInfo findTrackParent(const std::vector<mu2e::SimInfo>& genealogy, bool debug = false);
+  bool debug = false;
 
+  if (debug)
+    std::cout << "size geneaology = " << genealogy.size() << std::endl;
+
+  int min_rank = 9999;
+  int index = -1;
+
+
+  std::sort(genealogy.begin(), genealogy.end(), [](const mu2e::SimInfo particle_a , const mu2e::SimInfo particle_b) {
+    return particle_a.mom.R() > particle_b.mom.R();
+  });
+
+  //if (particles_rank_neg1.size() > 0)                                                                                             
+  //return particles_rank_neg1.at(0);                                                                                               
+  //else                                                                                                                            
+  return genealogy.at(0);
+}
+
+
+
+// Find the SimInfo that best corresponds to the reconstructed track (e.g. max nhits).                                    
+// Accepts genealogy by const reference and optional debug flag (default false).                                                  
+inline mu2e::SimInfo findTrackParent(const std::vector<mu2e::SimInfo>& genealogy, bool debug = false)
+{
+
+  int index_of_max_nhits = -1;
+  int max_nhits = -1;
+
+  for (int mc_index = 0; mc_index < genealogy.size(); mc_index++)
+    {
+
+      if (debug)
+	{
+          std::cout << "mc index = " << mc_index << std::endl;
+          std::cout << "nhits = " << genealogy.at(mc_index).nhits << std::endl;
+	  std::cout << "nhits = " << genealogy.at(mc_index).pdg << std::endl;
+	}
+
+
+
+      if (genealogy.at(mc_index).nhits > max_nhits)
+        {
+          max_nhits = genealogy.at(mc_index).nhits;
+          index_of_max_nhits = mc_index;
+        }
+    }
+
+  if (index_of_max_nhits >= 0) {
+    return genealogy.at(index_of_max_nhits);
+  } else {
+    return mu2e::SimInfo();
+  }
+}
+  
 // Find index of track parent in genealogy (kept for compatibility)
-int findTrackParentIndex(const std::vector<mu2e::SimInfo>& genealogy);
+//int findTrackParentIndex(const std::vector<mu2e::SimInfo>& genealogy);
 
 // Simple filter helpers that operate on vectors of TrackEvent.
 // Accept inputs by const reference and return a new vector of TrackEvent.
-std::vector<mu2e::TrackEvent> tracks_pass_upstream(const std::vector<mu2e::TrackEvent>& trackEvents);
-std::vector<mu2e::TrackEvent> tracks_pass_trkpid(const std::vector<mu2e::TrackEvent>& trackEvents,
+inline std::vector<mu2e::TrackEvent> tracks_pass_upstream(const std::vector<mu2e::TrackEvent>& trackEvents)
+{
+  std::vector<mu2e::TrackEvent> _trackEvents = {};
+
+    for (int trackEvent = 0; trackEvent < trackEvents.size(); trackEvent++) {
+        if (trackEvents.at(trackEvent).get_upstream() > -1)
+            _trackEvents.push_back(trackEvents.at(trackEvent));
+    }
+
+    return _trackEvents;
+}
+  
+inline std::vector<mu2e::TrackEvent> tracks_pass_trkpid(const std::vector<mu2e::TrackEvent>& trackEvents,
                                                  int requested_trkpid,
-                                                 float trkpid_cut);
-std::vector<mu2e::TrackEvent> tracks_status_trkpid(const std::vector<mu2e::TrackEvent>& trackEvents,
-                                                   int requested_trkpid);
-bool track_pass_time_crv(std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkfit_time, mu2e::TrackEvent trackEvent0);
-bool coinc_pass_crv_quality_cut(mu2e::CrvHitInfoReco crvcoinc);
-bool track_pass_all_crv_cut(std::vector<mu2e::CrvHitInfoReco> crvcoincs);
+                                                 float trkpid_cut)
+{
+
+  std::vector<mu2e::TrackEvent> _trackEvents = {};
+
+    int trkpid_cut_ = trkpid_cut;
+
+    if (trkpid_cut_ == 0) {
+        for (int trackEvent_index = 0; trackEvent_index < trackEvents.size(); trackEvent_index++) {
+            int trkpid = trackEvents.at(trackEvent_index).get_trkpid();
+
+            bool hasTrkPID = false;
+            if (trkpid == requested_trkpid) {
+                hasTrkPID = true;
+            }
+
+            if (hasTrkPID == true) {
+                _trackEvents.push_back(trackEvents.at(trackEvent_index));
+            }
+        }
+    } else {
+        for (int trackEvent_index = 0; trackEvent_index < trackEvents.size(); trackEvent_index++) {
+            _trackEvents.push_back(trackEvents.at(trackEvent_index));
+        }
+    }
+
+    return _trackEvents;
+}
+  
+  
+  
+inline bool coinc_pass_crv_quality_cut(mu2e::CrvHitInfoReco crvcoinc)
+{
+  bool pass = false;
+
+  if (crvcoinc.PEs/crvcoinc.nHits > 25 && crvcoinc.timeEnd - crvcoinc.timeStart < 175 && crvcoinc.nHits >=15)
+    {
+      pass = true;
+    }
+
+  return pass;
+}
+
+inline bool coinc_pass_crv_start_end_time_cut(mu2e::CrvHitInfoReco crvcoinc)
+{
+  bool pass = false;
+  if (crvcoinc.timeStart > 420 && crvcoinc.timeEnd < 1700)
+    {
+      pass = true;
+    }
+
+  return pass;
+}
+
+
+inline bool track_pass_all_crv_cut(std::vector<mu2e::CrvHitInfoReco> crvcoincs)
+{
+  int num_passCoincCuts = 0;
+
+  for (int i = 0; i < crvcoincs.size(); i++)
+    {
+
+      mu2e::CrvHitInfoReco crvcoinc = crvcoincs.at(i);
+      if (coinc_pass_crv_quality_cut(crvcoinc) == true)
+       {
+          num_passCoincCuts++;
+       }
+    }
+
+  bool passCoincCuts = false;
+  if (num_passCoincCuts == crvcoincs.size())
+    {
+      passCoincCuts = true;
+    }
+
+  int num_passTimeCuts = 0;
+
+  for (int i = 0; i < crvcoincs.size(); i++)
+    {
+
+      mu2e::CrvHitInfoReco crvcoinc = crvcoincs.at(i);
+      if (coinc_pass_crv_start_end_time_cut(crvcoinc) == true)
+        {
+          num_passTimeCuts++;
+        }
+    }
+
+  bool passTimeCuts = false;
+
+  if (num_passTimeCuts == crvcoincs.size())
+    {
+      passTimeCuts = true;
+    }
+
+  bool passBoth = false;
+
+  if (passCoincCuts == true && passTimeCuts == true)
+    {
+      passBoth = true;
+    }
+
+  return passBoth;
+
+
+}
+  
 mu2e::CrvHitInfoReco find_trigger_crvcoinc(std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkfit_time);
-bool coinc_pass_crv_start_end_time_cut(mu2e::CrvHitInfoReco crvcoinc);
 float set_crv_min_dT(mu2e::TrackEvent trackEvent0, std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkfit_time);
 float set_crv_absolute_min_dT(mu2e::TrackEvent trackEvent0, std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkfit_time);
-
 mu2e::CrvHitInfoReco min_dT_coincidence_sort(std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkfit_time);
 mu2e::CrvHitInfoReco trigger_coincidence_sort(std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkfit_time);
 mu2e::CrvHitInfoReco ymax_coincidence_sort(std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkfit_time);
 
+
   
 
 
-std::vector<int> filterElectronTracks(const ROOT::VecOps::RVec<int>& track_pdgs);
+//std::vector<int> filterElectronTracks(const ROOT::VecOps::RVec<int>& track_pdgs);
 
 
-bool pass_sector_crv_time_cut(mu2e::CrvHitInfoReco crvcoinc, float trkfit_time);
+inline bool pass_sector_crv_time_cut(mu2e::CrvHitInfoReco crvcoinc, float trkfit_time)
+{
+
+  bool passCRV = true;                                                                                                                  
+  float min_dT = trkfit_time - crvcoinc.time;
+  
+  if (crvcoinc.sectorType == 3)
+    {
+      if (crvcoinc.angle < 0)
+        {
+          if (crvcoinc.pos.Z() < -5727.1)
+            {
+              if (min_dT > 15 && min_dT < 96)
+                {
+                  passCRV = false;
+
+                }
+            }
+          else if (crvcoinc.pos.Z() >= - 5727.1 && crvcoinc.pos.Z() < 1500)
+            {
+              if (min_dT > 6 && min_dT < 133)
+                {
+                  passCRV = false;
+                }
+            }
+          else if (crvcoinc.pos.Z() > 1500)
+            {
+              if(min_dT > 6 && min_dT < 196)
+                {
+                  passCRV = false;
+                }
+            }
+        }
+      else
+        {
+          if (crvcoinc.pos.Z() < -5727.1)
+            {
+              if (min_dT > 22 && min_dT < 74)
+                {
+                  passCRV = false;
+                }
+            }
+          else if (crvcoinc.pos.Z() >= - 5727.1 && crvcoinc.pos.Z() < 1500)
+            {
+              if (min_dT > 8 && min_dT < 134)
+                {
+                  passCRV = false;
+                }
+            }
+          else if (crvcoinc.pos.Z() > 1500)
+            {
+              if (min_dT > 6 && min_dT < 220)
+                {
+                  passCRV = false;
+                }
+            }
+	  }
+
+    }
+   else if (crvcoinc.sectorType == 1)
+    {
+      if (crvcoinc.angle > 0)
+        {
+          if (crvcoinc.pos.Z() < -6300)
+            {
+              if (min_dT > 20 && min_dT < 94)
+                {
+                  passCRV = false;
+                }
+            }
+          else if (crvcoinc.pos.Z() > -6300 && crvcoinc.pos.Z() < 1500)
+            {
+              if (min_dT > 5 && min_dT < 110)
+                {
+                  passCRV = false;
+                }
+            }
+	  else if (crvcoinc.pos.Z() > 1500)
+            {
+              if (min_dT > 5 && min_dT < 150)
+                {
+                  passCRV = false;
+                }
+            }
+        }
+      else
+        {
+          if (crvcoinc.pos.Z() < -6300)
+            {
+              if (min_dT > 14 && min_dT < 90)
+                {
+                  passCRV = false;
+                }
+            }
+          else if (crvcoinc.pos.Z() >= -6300 && crvcoinc.pos.Z() < 1500)
+            {
+              if (min_dT > -5 && min_dT < 131)
+                {
+                  passCRV = false;
+                }
+            }
+          else if (crvcoinc.pos.Z() >= 1500)
+            {
+              if (min_dT > -5 && min_dT < 150)
+                {
+                  passCRV = false;
+                }
+            }
+
+        }
+    }
+  else if (crvcoinc.sectorType == 2)
+    if (crvcoinc.angle < 0)
+      {
+        if (crvcoinc.pos.Z() < -6300)
+          {
+            if (min_dT > 20 && min_dT < 75)
+              {
+                passCRV = false;
+              }
+          }
+        else if (crvcoinc.pos.Z() >= -6300 && crvcoinc.pos.Z() < 1500)
+          {
+            if (min_dT > 8 && min_dT < 110)
+              {
+                passCRV = false;
+              }
+          }
+	else if (crvcoinc.pos.Z() > 1500)
+          {
+            if (min_dT > 8 && min_dT < 146)
+              {
+               	passCRV = false;
+              }
+          }
+      }
+  else
+      {
+        if (crvcoinc.pos.Z() < -6300)
+          {
+            if (min_dT > 35 && min_dT < 65)
+              {
+                passCRV = false;
+              }
+          }
+	else
+          {
+            if (min_dT > 18 && min_dT < 122)
+              {
+                passCRV = false;
+              }
+          }
+      }
+  else if (crvcoinc.sectorType ==4 || crvcoinc.sectorType == 5)
+    {
+      if (crvcoinc.angle > 0)
+        {
+          if (min_dT > 5 && min_dT < 90)
+            {
+              passCRV = false;
+            }
+        }
+      else
+        {
+          if (min_dT > -5 && min_dT < 122)
+            {
+              passCRV = false;
+            }
+        }
+    }
+  else if (crvcoinc.sectorType > 5)
+    {
+      if (min_dT > -5 && min_dT < 150)
+        {
+          passCRV = false;
+        }
+    }
+  
+  return passCRV;
+  
+}
 
 #endif // DEFINES_HH

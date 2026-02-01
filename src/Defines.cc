@@ -11,6 +11,8 @@
 #include <limits>
 #include <TF1.h>
 #include <fstream>
+#include <tbb/parallel_for.h>
+#include <tbb/blocked_range.h>
 #include <tbb/parallel_sort.h>
 using namespace std;
 
@@ -22,20 +24,6 @@ using namespace std;
 #else
     #define DEBUG(msg)  // Empty -- debug statements get compiled out
 #endif
-
-// Helper function to print out vector size and contents for debugging
-template <typename T>
-void debugPrintVectorVec(const std::vector<T>& vec, const std::string& name) {
-    std::cout << "DEBUG: vector '" << name << "' size = " << vec.size() << std::endl;
-}
-
-void debugPrintVectorFloat(ROOT::VecOps::RVec<Float_t> vec, const std::string& name) {
-    std::cout << "DEBUG: vector '" << name << "' size = " << vec.size() << std::endl;
-}
-
-void debugPrintVectorInt(ROOT::VecOps::RVec<Int_t> vec, const std::string& name) {
-    std::cout << "DEBUG: vector '" << name << "' size = " << vec.size() << std::endl;
-}
 
 
 std::vector<mu2e::TrackEvent> makeTrackEvent(
@@ -93,220 +81,236 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 
 #pragma omp parallel for
   // loop through tracks, only create a trackEvent for the e- hypothesis fit                                     
-  for (int track = 0; track < trkSegsInfo.size(); track++)
-    {
+  //  for (int track = 0; track < trkSegsInfo.size(); track++)
+  // {
 
-      if (track_pdg.at(track) == 11) // e- fit
-	{
+  // Thread-safe aggregation using thread-local storage.
+  std::vector<std::vector<mu2e::TrackEvent>> localResults(tbb::this_task_arena::max_concurrency());
+ 
 
-	  mu2e::TrackEvent trackEvent;
+  tbb::parallel_for(tbb::blocked_range<size_t>(0, trkSegsInfo.size()),
+    [&](const tbb::blocked_range<size_t>& r) {
+      size_t threadIndex = tbb::this_task_arena::current_thread_index();
+      auto& threadEvents = localResults[threadIndex]; // Thread-local `std::vector`.
+      for (size_t track = r.begin(); track < r.end(); ++track) {
+  
+	if (track_pdg.at(track) == 11) // e- fit
+	  {
 
-          const std::vector<mu2e::TrkSegInfo>& trkSegInfo = trkSegsInfo.at(track);                              \
+	    mu2e::TrackEvent trackEvent;
 
-
-          bool atEntrance = false;
-          bool atCenter = false;
-          bool atEnd = false;
-          bool MCatEntrance = false;
-          bool MCatCenter = false;
-          bool MCatExit = false;
-
-          float trk_p_center = -999;
-          float trk_p_exit = -999;
-          float trk_p_ent = -999;
-          float t1 = -999;
-
-          float t0err = 99999999999999;
-          float t0err1 = 99999999999999;
-          float t0err2 = 99999999999999;
-          float mc_p_exit = -999;
-          float mc_p_ent = -999;
+	    const std::vector<mu2e::TrkSegInfo>& trkSegInfo = trkSegsInfo.at(track); \
 
 
-	  std::vector<mu2e::SurfaceStepInfo> trksegmc(trksegsmc.at(track));
-          trksegmc.reserve(trksegsmc.size()); // added for optimization
-
-	  #pragma omp parallel for
-          // populate trackEvent MC momentum of track segments                                                   
-          for (int mc_index = 0; mc_index < trksegmc.size(); mc_index++)
-            {
-              if (trksegmc.at(mc_index).sid == 0)
-                {
-                  MCatEntrance = true;
-                  trackEvent.set_mc_mom_entrance(trksegmc.at(mc_index).mom.R());
-                }
-              else if (trksegmc.at(mc_index).sid == 1)
-                {
-                  MCatCenter = true;
-                }
-              else if (trksegmc.at(mc_index).sid == 2)
-                {
-                  MCatExit = true;
-                  trackEvent.set_mc_mom_exit(trksegmc.at(mc_index).mom.R());
-                }
-            }
-
-	  const std::vector<mu2e::LoopHelixInfo>& loopHelicies = loopHelixInfo.at(track);
-
-	  // populate information for trackEvent regarding quantities at the different track segments.           
-          // identify that the track went through the beginning, middle, and end                                 
+	    bool atEntrance = false;
+	    bool atCenter = false;
+	    bool atEnd = false;
+	    bool MCatEntrance = false;
+	    bool MCatCenter = false;
+	    bool MCatExit = false;
+	    
+	    float trk_p_center = -999;
+	    float trk_p_exit = -999;
+	    float trk_p_ent = -999;
+	    float t1 = -999;
+	    
+	    float t0err = 99999999999999;
+	    float t0err1 = 99999999999999;
+	    float t0err2 = 99999999999999;
+	    float mc_p_exit = -999;
+	    float mc_p_ent = -999;
+	    
+	    
+	    std::vector<mu2e::SurfaceStepInfo> trksegmc(trksegsmc.at(track));
+	    trksegmc.reserve(trksegsmc.size()); // added for optimization
+	    
 #pragma omp parallel for
-
-	  for (int track_seg_num = 0; track_seg_num < trkSegInfo.size(); track_seg_num++)
-            {
-
-              const auto& trkSeg = trkSegInfo.at(track_seg_num);
-              const auto& loopHelix = loopHelicies.at(track_seg_num);
-
-              if (trkSeg.sid >= 0 && trkSeg.sid <3)
-                {
-
-                  if (trkSeg.mom.Z() < 0)
-                    {
-                      is_upstream = true;
-                    }
-
-                  if (trkSeg.sid == 0)
-                    {
-                      t0err1 = loopHelix.t0err;
-                      atEntrance = true;
-                    }
-                  else if (trkSeg.sid == 1)
-                    {
-                      t0err = loopHelix.t0err;
-                      atCenter = true;
-
-                      trackEvent.set_hit_count(nhits.at(track));
-                      trackEvent.set_trk_mom_center(trkSeg.mom.R());
-                      t1 = trkSeg.time;
-                    }
-		  else if (trkSeg.sid == 2)
-                    {
-                      t0err2 = loopHelix.t0err;
-                      atEnd = true;
+	    // populate trackEvent MC momentum of track segments                                                   
+	    for (int mc_index = 0; mc_index < trksegmc.size(); mc_index++)
+	      {
+		if (trksegmc.at(mc_index).sid == 0)
+		  {
+		    MCatEntrance = true;
+		    trackEvent.set_mc_mom_entrance(trksegmc.at(mc_index).mom.R());
+		  }
+		else if (trksegmc.at(mc_index).sid == 1)
+		  {
+		    MCatCenter = true;
+		  }
+		else if (trksegmc.at(mc_index).sid == 2)
+		  {
+		    MCatExit = true;
+		    trackEvent.set_mc_mom_exit(trksegmc.at(mc_index).mom.R());
+		  }
+	      }
+	    
+	    const std::vector<mu2e::LoopHelixInfo>& loopHelicies = loopHelixInfo.at(track);
+	    
+	    // populate information for trackEvent regarding quantities at the different track segments.           
+	    // identify that the track went through the beginning, middle, and end                                 
+#pragma omp parallel for
+	    
+	    for (int track_seg_num = 0; track_seg_num < trkSegInfo.size(); track_seg_num++)
+	      {
+		
+		const auto& trkSeg = trkSegInfo.at(track_seg_num);
+		const auto& loopHelix = loopHelicies.at(track_seg_num);
+		
+		if (trkSeg.sid >= 0 && trkSeg.sid <3)
+		  {
+		    
+		    if (trkSeg.mom.Z() < 0)
+		      {
+			is_upstream = true;
+		      }
+		    
+		    if (trkSeg.sid == 0)
+		      {
+			t0err1 = loopHelix.t0err;
+			atEntrance = true;
+		      }
+		    else if (trkSeg.sid == 1)
+		      {
+			t0err = loopHelix.t0err;
+			atCenter = true;
+			
+			trackEvent.set_hit_count(nhits.at(track));
+			trackEvent.set_trk_mom_center(trkSeg.mom.R());
+			t1 = trkSeg.time;
+		      }
+		    else if (trkSeg.sid == 2)
+		      {
+			t0err2 = loopHelix.t0err;
+			atEnd = true;
                       trackEvent.set_trk_mom_exit(trkSeg.mom.R());
-                    }
+		      }
                 }
-
-            }
-
-	  // check track is at all three surfaces of detector. 
-	  if (atEntrance == true && atCenter == true && atEnd == true)
-            {
-	      
+		
+	      }
+	    
+	    // check track is at all three surfaces of detector. 
+	    if (atEntrance == true && atCenter == true && atEnd == true)
+	      {
+		
 #pragma omp parallel for
-              for (int track_seg_num = 0; track_seg_num < trkSegInfo.size(); track_seg_num++)
-                {
-
-		  mu2e::SimInfo parent = findPrimaryParent(trkmcsim.at(track)); // find cosmic parent particle (muon, neutron, proton, etc.)                                                                                         
-		  mu2e::SimInfo trackParent = findTrackParent(trkmcsim.at(track),false); // find track parent (muon or electron mostly) that produces the track using max nhits to find track parent.                                
-
-		  int trkpid = trackParent.pdg; // to replace with trkpid algorithm (NN)
-
-		  if (calo_dt.size() <= track || calo_edep.size() <= track || nhits.size() <= track || track_fitcon.\
-size() <= track ||  track_nmatactive.size() <= track || track_nnullambig.size() <= track)
-		    {
-
-		      DEBUG("Vector size mismatch");
-		    }
-
-		  // only looking at quantities for trackEvent at entrance of tracker now                                               
-		  if (trkSegInfo.at(track_seg_num).sid == 0)
-		    {
-		      
-		      const auto& trkSeg = trkSegInfo.at(track_seg_num);
-		      const auto& loopHelix = loopHelicies.at(track_seg_num);
-		      
-		      // populate trackEvents upstream field                                                         
-		      if (is_upstream == true)
-			trackEvent.set_upstream(-1);
-		      else
-			trackEvent.set_upstream(0);
-		      
-		      // populating fields below                                                                     
-		      
-		      trackEvent.set_calo_dt(calo_dt.at(track));
-		      trackEvent.set_calo_E(calo_edep.at(track));
-		      trackEvent.set_trk_status(trk_status.at(track));
-		      trackEvent.set_trkpid(trkpid);
-		      trackEvent.set_sector_number(sectorNumber); // location of first MC steps	\
-                                                                                                                \
-								  
-		      trackEvent.set_event_num(event_num);
-		      trackEvent.set_event_subrun(event_subrun);
-		      trackEvent.set_trkqual(trkqual.at(track));
-		      
-		      trackEvent.set_trk_nmatactive0(track_nmatactive.at(track));
-		      trackEvent.set_trk_fitcon(track_fitcon.at(track));
-		      
-		      trackEvent.set_sim_matched_hits(trackParent.nhits);
-		      trackEvent.set_sim_active_matched_hits(trackParent.nactive);
-		      trackEvent.set_sim_rank(trackParent.rank);
-		      trackEvent.set_sim_pdg_parent(parent.pdg);
-		      trackEvent.set_sim_pdg_parent_mom(parent.mom.R());
-		      trackEvent.set_sim_pdg_child(trackParent.pdg);
-		      trackEvent.set_sim_startCode(trackParent.startCode);
-		      trackEvent.set_sim_stopCode(trackParent.stopCode);
-		      trackEvent.set_sim_gen(trackParent.gen);
-		      
-		      trackEvent.set_sim_parent_x(parent.pos.X()); // note this is cosmic parent. should name method sim_pdg_parent_x
-		      trackEvent.set_sim_parent_y(parent.pos.Y());
-		      trackEvent.set_sim_parent_z(parent.pos.Z());
-		      trackEvent.set_nactive0(nactive.at(track));
-		      trackEvent.set_trk_nmatactive0(track_nmatactive.at(track));
-		      trackEvent.set_trk_nnullambig0(track_nnullambig.at(track));
-		      trackEvent.set_nhits0(nhits.at(track));
-		      trackEvent.set_trk_mom_entrance(trkSeg.mom.R());
-		      trackEvent.set_trkfit_mom(trkSeg.mom);
-		      trackEvent.set_trkfit_pos(trkSeg.pos);
-		      trackEvent.set_trkfit_entrance_x(trkSeg.pos.X());
-		      trackEvent.set_trkfit_entrance_y(trkSeg.pos.Y());
-		      trackEvent.set_trkfit_entrance_z(trkSeg.pos.Z());
-		      trackEvent.set_trkfit_time(t1);
-		      trackEvent.set_trkfit_momerr(trkSeg.momerr);
-
-		      trackEvent.set_loophelix_maxr(loopHelix.maxr);
-		      trackEvent.set_loophelix_rad(loopHelix.rad);
-		      trackEvent.set_loophelix_lam(loopHelix.lam);
-		      trackEvent.set_loophelix_cx(loopHelix.cx);
-		      trackEvent.set_loophelix_cy(loopHelix.cy);
-		      trackEvent.set_loophelix_phi0(loopHelix.phi0);
-		      trackEvent.set_loophelix_t0(loopHelix.t0);
-		      trackEvent.set_t0err(t0err);
-		      trackEvent.set_loophelix_d0(loopHelix.d0); // d0_value = TMath::Sqrt(lh_cx*lh_cx + lh_cy*lh_cy) - TMath::Abs(lh_rad);
-		      
-		      float xy_norm = TMath::Sqrt(trkSeg.mom.X() * trkSeg.mom.X() + trkSeg.mom.Y() * trkSeg.mom.Y());
-		      trackEvent.set_loophelix_tanDip(trkSeg.mom.Z() / xy_norm);
-		      
-		      trackEvent.set_loophelix_raderr(loopHelix.raderr);
-		      trackEvent.set_loophelix_lamerr(loopHelix.lamerr);
-		      trackEvent.set_loophelix_cxerr(loopHelix.cxerr);
-		      trackEvent.set_loophelix_cyerr(loopHelix.cyerr);
-		      trackEvent.set_loophelix_phi0err(loopHelix.phi0err);
-		      
-		      // these variables are used in the newer SU2025 cutset.                                                           
-		      if (track < trkmc_nstup.size()) trackEvent.set_trkmc_nstup(trkmc_nstup[track]);
-		      if (track < trkmc_nstdown.size()) trackEvent.set_trkmc_nstdown(trkmc_nstdown[track]);
-		      if (track < trkmc_nipaup.size()) trackEvent.set_trkmc_nipaup(trkmc_nipaup[track]);
-		      if (track < trkmc_nipadown.size()) trackEvent.set_trkmc_nipadown(trkmc_nipadown[track]);
-
-		      if (track < trk_nstup.size()) trackEvent.set_trk_nstup(trk_nstup[track]);
-		      if (track < trk_nstdown.size()) trackEvent.set_trk_nstdown(trk_nstdown[track]);
-		      if (track < trk_nipaup.size()) trackEvent.set_trk_nipaup(trk_nipaup[track]);
-		      if (track < trk_nipadown.size()) trackEvent.set_trk_nipadown(trk_nipadown[track]);
-		      if (track < trk_opainter.size()) trackEvent.set_trk_opainter(trk_opainter[track] ? -2 : 0);
-		      
-		  
+		for (int track_seg_num = 0; track_seg_num < trkSegInfo.size(); track_seg_num++)
+		  {
+		    
+		    mu2e::SimInfo parent = findPrimaryParent(trkmcsim.at(track)); // find cosmic parent particle (muon, neutron, proton, etc.)                                                                                         
+		    mu2e::SimInfo trackParent = findTrackParent(trkmcsim.at(track),false); // find track parent (muon or electron mostly) that produces the track using max nhits to find track parent.                                
+		    
+		    int trkpid = trackParent.pdg; // to replace with trkpid algorithm (NN)
+		    
+		    if (calo_dt.size() <= track || calo_edep.size() <= track || nhits.size() <= track || track_fitcon. \
+			size() <= track ||  track_nmatactive.size() <= track || track_nnullambig.size() <= track)
+		      {
+			
+			DEBUG("Vector size mismatch");
+		      }
+		    
+		    // only looking at quantities for trackEvent at entrance of tracker now                                               
+		    if (trkSegInfo.at(track_seg_num).sid == 0)
+		      {
+			
+			const auto& trkSeg = trkSegInfo.at(track_seg_num);
+			const auto& loopHelix = loopHelicies.at(track_seg_num);
+			
+			// populate trackEvents upstream field                                                         
+			if (is_upstream == true)
+			  trackEvent.set_upstream(-1);
+			else
+			  trackEvent.set_upstream(0);
+			
+			// populating fields below                                                                     
+			
+			trackEvent.set_calo_dt(calo_dt.at(track));
+			trackEvent.set_calo_E(calo_edep.at(track));
+			trackEvent.set_trk_status(trk_status.at(track));
+			trackEvent.set_trkpid(trkpid);
+			trackEvent.set_sector_number(sectorNumber); // location of first MC steps \
+								    	\
+								    
+			trackEvent.set_event_num(event_num);
+			trackEvent.set_event_subrun(event_subrun);
+			trackEvent.set_trkqual(trkqual.at(track));
+			
+			trackEvent.set_trk_nmatactive0(track_nmatactive.at(track));
+			trackEvent.set_trk_fitcon(track_fitcon.at(track));
+			
+			trackEvent.set_sim_matched_hits(trackParent.nhits);
+			trackEvent.set_sim_active_matched_hits(trackParent.nactive);
+			trackEvent.set_sim_rank(trackParent.rank);
+			trackEvent.set_sim_pdg_parent(parent.pdg);
+			trackEvent.set_sim_pdg_parent_mom(parent.mom.R());
+			trackEvent.set_sim_pdg_child(trackParent.pdg);
+			trackEvent.set_sim_startCode(trackParent.startCode);
+			trackEvent.set_sim_stopCode(trackParent.stopCode);
+			trackEvent.set_sim_gen(trackParent.gen);
+			
+			trackEvent.set_sim_parent_x(parent.pos.X()); // note this is cosmic parent. should name method sim_pdg_parent_x
+			trackEvent.set_sim_parent_y(parent.pos.Y());
+			trackEvent.set_sim_parent_z(parent.pos.Z());
+			trackEvent.set_nactive0(nactive.at(track));
+			trackEvent.set_trk_nmatactive0(track_nmatactive.at(track));
+			trackEvent.set_trk_nnullambig0(track_nnullambig.at(track));
+			trackEvent.set_nhits0(nhits.at(track));
+			trackEvent.set_trk_mom_entrance(trkSeg.mom.R());
+			trackEvent.set_trkfit_mom(trkSeg.mom);
+			trackEvent.set_trkfit_pos(trkSeg.pos);
+			trackEvent.set_trkfit_entrance_x(trkSeg.pos.X());
+			trackEvent.set_trkfit_entrance_y(trkSeg.pos.Y());
+			trackEvent.set_trkfit_entrance_z(trkSeg.pos.Z());
+			trackEvent.set_trkfit_time(t1);
+			trackEvent.set_trkfit_momerr(trkSeg.momerr);
+			
+			trackEvent.set_loophelix_maxr(loopHelix.maxr);
+			trackEvent.set_loophelix_rad(loopHelix.rad);
+			trackEvent.set_loophelix_lam(loopHelix.lam);
+			trackEvent.set_loophelix_cx(loopHelix.cx);
+			trackEvent.set_loophelix_cy(loopHelix.cy);
+			trackEvent.set_loophelix_phi0(loopHelix.phi0);
+			trackEvent.set_loophelix_t0(loopHelix.t0);
+			trackEvent.set_t0err(t0err);
+			trackEvent.set_loophelix_d0(loopHelix.d0); // d0_value = TMath::Sqrt(lh_cx*lh_cx + lh_cy*lh_cy) - TMath::Abs(lh_rad);
+			
+			float xy_norm = TMath::Sqrt(trkSeg.mom.X() * trkSeg.mom.X() + trkSeg.mom.Y() * trkSeg.mom.Y());
+			trackEvent.set_loophelix_tanDip(trkSeg.mom.Z() / xy_norm);
+			
+			trackEvent.set_loophelix_raderr(loopHelix.raderr);
+			trackEvent.set_loophelix_lamerr(loopHelix.lamerr);
+			trackEvent.set_loophelix_cxerr(loopHelix.cxerr);
+			trackEvent.set_loophelix_cyerr(loopHelix.cyerr);
+			trackEvent.set_loophelix_phi0err(loopHelix.phi0err);
+			
+			// these variables are used in the newer SU2025 cutset.                                                           
+			if (track < trkmc_nstup.size()) trackEvent.set_trkmc_nstup(trkmc_nstup[track]);
+			if (track < trkmc_nstdown.size()) trackEvent.set_trkmc_nstdown(trkmc_nstdown[track]);
+			if (track < trkmc_nipaup.size()) trackEvent.set_trkmc_nipaup(trkmc_nipaup[track]);
+			if (track < trkmc_nipadown.size()) trackEvent.set_trkmc_nipadown(trkmc_nipadown[track]);
+			
+			if (track < trk_nstup.size()) trackEvent.set_trk_nstup(trk_nstup[track]);
+			if (track < trk_nstdown.size()) trackEvent.set_trk_nstdown(trk_nstdown[track]);
+			if (track < trk_nipaup.size()) trackEvent.set_trk_nipaup(trk_nipaup[track]);
+			if (track < trk_nipadown.size()) trackEvent.set_trk_nipadown(trk_nipadown[track]);
+			if (track < trk_opainter.size()) trackEvent.set_trk_opainter(trk_opainter[track] ? -2 : 0);
+			
+			
 #pragma omp critical
-		      trackEvents.emplace_back(std::move(trackEvent));
-		    }
-		}
-	    }
-	}
+			threadEvents.emplace_back(std::move(trackEvent));
+		      }
+		  }
+	      }
+	  }
+	
+      }
+    });
 
-    }
+  for (const auto& threadEvents : localResults) {
+    trackEvents.insert(trackEvents.end(), threadEvents.begin(), threadEvents.end());
+  } 
+
   return trackEvents;
-
+  
 }
 
 		  
@@ -378,8 +382,9 @@ std::vector<mu2e::TrackEvent> makeTrackEvent_Plane(
 
   #pragma omp parallel for
   // loop through tracks, only create a trackEvent for the e- hypothesis fit
-  for (int track = 0; track < trkSegsInfo.size(); track++)
-    {
+  tbb::parallel_for(tbb::blocked_range<size_t>(0, trkSegsInfo.size()),
+    [&](const tbb::blocked_range<size_t>& r) {
+        for (size_t track = r.begin(); track < r.end(); ++track) {
            
       int trk_pdg = track_pdg.at(track); // pdg of trkfit hypothesis 
       
@@ -674,8 +679,10 @@ std::vector<mu2e::TrackEvent> makeTrackEvent_Plane(
 		}
 	    }
 	}
-    }
+	}
 
+    });
+	
   return trackEvents;
   
 }
@@ -750,7 +757,8 @@ std::vector<int> convertRVecIntToVector(ROOT::VecOps::RVec<Int_t> rvec)
   return vec;
 }
 */
-// need to place a filtrackEventr aftrackEventr to ensure size isn't 0. 
+// need to place a filtrackEventr aftrackEventr to ensure size isn't 0.
+/* // correct one
 mu2e::SimInfo findTrackParent(const std::vector<mu2e::SimInfo>& genealogy, bool debug)
 {
   
@@ -784,7 +792,7 @@ mu2e::SimInfo findTrackParent(const std::vector<mu2e::SimInfo>& genealogy, bool 
   }
   
 }
-
+*/
 
 /*
 mu2e::SimInfo findTrackParent(std::vector<mu2e::SimInfo> genealogy)
@@ -828,6 +836,7 @@ int findTrackParentIndex(std::vector<mu2e::SimInfo> genealogy)
 }
 */
 
+/*
 mu2e::SimInfo findPrimaryParent(std::vector<mu2e::SimInfo> genealogy)
 {
   
@@ -849,9 +858,9 @@ mu2e::SimInfo findPrimaryParent(std::vector<mu2e::SimInfo> genealogy)
   //else
   return genealogy.at(0);
 }
-
+*/
  
-
+/*
 std::vector<mu2e::TrackEvent> tracks_pass_upstream(const std::vector<mu2e::TrackEvent>& trackEvents)
 {
 
@@ -871,7 +880,9 @@ std::vector<mu2e::TrackEvent> tracks_pass_upstream(const std::vector<mu2e::Track
 }
 
 
+*/
 
+/*
 std::vector<mu2e::TrackEvent>  tracks_pass_trkpid(const std::vector<mu2e::TrackEvent>& trackEvents, int requested_trkpid, float trkpid_cut)
 {
 
@@ -918,12 +929,14 @@ std::vector<mu2e::TrackEvent>  tracks_pass_trkpid(const std::vector<mu2e::TrackE
   return _trackEvents;
 
 }
+*/
 
 	      
 mu2e::CrvHitInfoReco find_trigger_crvcoinc(std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkfit_time)
 {
   
-  std::sort(crvcoincs.begin(), crvcoincs.end(),[trkfit_time](mu2e::CrvHitInfoReco crvcoinc_a, mu2e::CrvHitInfoReco crvcoinc_b) {
+  tbb::parallel_sort(crvcoincs.begin(), crvcoincs.end(),[trkfit_time](mu2e::CrvHitInfoReco crvcoinc_a, mu2e::CrvHitInfoReco crvcoinc_b)
+ {
     return TMath::Abs((trkfit_time - crvcoinc_a.time) - 48.2) < TMath::Abs((trkfit_time - crvcoinc_b.time) - 48.2);
   });
 
@@ -931,10 +944,13 @@ mu2e::CrvHitInfoReco find_trigger_crvcoinc(std::vector<mu2e::CrvHitInfoReco> crv
     return crvcoincs.at(0);
 }
 
+
+
 float set_crv_min_dT(mu2e::TrackEvent trackEvent0, std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkfit_time)
 {
 
-  std::sort(crvcoincs.begin(), crvcoincs.end(),[trkfit_time](mu2e::CrvHitInfoReco crvcoinc_a, mu2e::CrvHitInfoReco crvcoinc_b) {
+  tbb::parallel_sort(crvcoincs.begin(), crvcoincs.end(),[trkfit_time](mu2e::CrvHitInfoReco crvcoinc_a, mu2e::CrvHitInfoReco crvcoinc_b)
+ {
     return TMath::Abs((trkfit_time - crvcoinc_a.time) - 48.2) < TMath::Abs((trkfit_time - crvcoinc_b.time) - 48.2);
   });
 
@@ -946,6 +962,7 @@ float set_crv_min_dT(mu2e::TrackEvent trackEvent0, std::vector<mu2e::CrvHitInfoR
   return min_dT;
   
 }
+
 
 
 mu2e::CrvHitInfoReco min_dT_coincidence_sort(std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkfit_time)
@@ -960,6 +977,8 @@ mu2e::CrvHitInfoReco min_dT_coincidence_sort(std::vector<mu2e::CrvHitInfoReco> c
   
   
 }
+
+
 
 mu2e::CrvHitInfoReco trigger_coincidence_sort(std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkfit_time)
 {
@@ -977,6 +996,7 @@ mu2e::CrvHitInfoReco trigger_coincidence_sort(std::vector<mu2e::CrvHitInfoReco> 
 }
 
 
+
 mu2e::CrvHitInfoReco ymax_coincidence_sort(std::vector<mu2e::CrvHitInfoReco> crvcoincs)
 {
 
@@ -990,10 +1010,12 @@ mu2e::CrvHitInfoReco ymax_coincidence_sort(std::vector<mu2e::CrvHitInfoReco> crv
 }
 
 
+
 float set_crv_absolute_min_dT(mu2e::TrackEvent trackEvent0, std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkfit_time)
 {
 
-  std::sort(crvcoincs.begin(), crvcoincs.end(),[trkfit_time](mu2e::CrvHitInfoReco crvcoinc_a, mu2e::CrvHitInfoReco crvcoinc_b) {
+  tbb::parallel_sort(crvcoincs.begin(), crvcoincs.end(),[trkfit_time](mu2e::CrvHitInfoReco crvcoinc_a, mu2e::CrvHitInfoReco crvcoinc_b)
+ {
     return TMath::Abs((trkfit_time - crvcoinc_a.time)) < TMath::Abs((trkfit_time - crvcoinc_b.time));
   });
 
@@ -1007,6 +1029,7 @@ float set_crv_absolute_min_dT(mu2e::TrackEvent trackEvent0, std::vector<mu2e::Cr
 }
 
 
+/*
 bool pass_sector_crv_time_cut(mu2e::CrvHitInfoReco crvcoinc, float trkfit_time)
 {
   bool passCRV = true;
@@ -1188,8 +1211,8 @@ bool pass_sector_crv_time_cut(mu2e::CrvHitInfoReco crvcoinc, float trkfit_time)
   return passCRV;
       
 }
-
-
+*/
+/*
 bool track_pass_time_crv(std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkfit_time, mu2e::TrackEvent trackEvent0)
 {
 
@@ -1202,17 +1225,7 @@ bool track_pass_time_crv(std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkf
 
   if (crvcoincs.size() == 0)
     return true;
-  /*
-  else
-    {
 
-      min_dT = trkfit_time - crvcoincs.at(0).time;
-      if (min_dT > 5 && min_dT < 130)
-	return false;
-      else
-	return true;
-    }
-  */
 
   bool passCRV = true;
 
@@ -1401,7 +1414,7 @@ bool track_pass_time_crv(std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkf
   
 }
 
-
+/*
 bool coinc_pass_crv_start_end_time_cut(mu2e::CrvHitInfoReco crvcoinc)
 {
   bool pass = false;
@@ -1412,7 +1425,9 @@ bool coinc_pass_crv_start_end_time_cut(mu2e::CrvHitInfoReco crvcoinc)
 
   return pass;
 }
+*/
 
+/*
 bool coinc_pass_crv_quality_cut(mu2e::CrvHitInfoReco crvcoinc)
 {
   bool pass = false;
@@ -1479,3 +1494,4 @@ bool track_pass_all_crv_cut(std::vector<mu2e::CrvHitInfoReco> crvcoincs)
   
 
   
+*/

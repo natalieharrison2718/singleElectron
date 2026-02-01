@@ -261,6 +261,7 @@ EventWide::EventWide(std::shared_ptr<ROOT::RDF::RNode> rootdf,
     */
 
 
+    /*
     std::atomic<int> eventCounter(0);
 #pragma omp parallel for
     for (int i = 0; i < total_events; i++) {
@@ -269,6 +270,17 @@ EventWide::EventWide(std::shared_ptr<ROOT::RDF::RNode> rootdf,
         std::cout << "Processed " << event_number << "/" << total_events << " events...\n";
       }
     }
+    */
+
+    std::atomic<int> eventCounter(0);
+    int progressPercentage = 5; // Update every 5% of events.
+#pragma omp parallel for
+    for (int i = 0; i < total_events; i++) {
+      int current = ++eventCounter;
+      if (current % (total_events / 100 * progressPercentage) == 0) {
+        std::cout << "Processed " << (100 * current / total_events) << "% of events...\n";
+      }
+}
     
     // progressive filters and definitions (preserve original RDF pipeline)
     df_pass_upstream = std::make_shared<ROOT::RDF::RNode>((*df_event)
@@ -563,12 +575,12 @@ EventWide::EventWide(std::shared_ptr<ROOT::RDF::RNode> rootdf,
 						      return coinc_pass_crv_start_end_time_cut(crvcoinc);
 						    }                                                                                                                                   },
 						  {"crvcoincs_reco","trkfit_time"},{"pass crv start and end time cuts"})   
-						.Filter([](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time, mu2e::TrackEvent trackEvent0) -> bool {
+						.Filter([](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, mu2e::CrvHitInfoReco crvcoinc, float trkfit_time) -> bool {
 						  if (crvcoincs.size() == 0)
 						    return true;
 						  else
-						    return track_pass_time_crv(crvcoincs,trkfit_time, trackEvent0);
-						},{"crvcoincs_reco","trkfit_time","trackEvent0"},{"pass crv timing"})
+						    return pass_sector_crv_time_cut(crvcoinc,trkfit_time);
+						},{"crvcoincs_reco","trigger_crvcoinc","trkfit_time"},{"pass crv timing"})
 						.Filter([](float trkfit_mom_R)-> bool { return (trkfit_mom_R > 85); },{"trkfit_mom_R"},{"pass widest mom"})
 						.Filter([](float trkfit_mom_R)-> bool { return (trkfit_mom_R > 100 && trkfit_mom_R < 110); },{"trkfit_mom_R"},{"pass ext sig mom"})
 						.Filter([](float trkfit_mom_R)-> bool { return (trkfit_mom_R > 103.6 && trkfit_mom_R < 104.9); },{"trkfit_mom_R"},{"pass signal mom"})
