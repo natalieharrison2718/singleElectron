@@ -23,6 +23,16 @@
 #include "RootVectors.hh"
 #include "TrackEvent.hh"
 
+// Define the DEBUG_MODE macro only if you want debug statements enabled                                                 
+#define DEBUG_MODE
+
+#ifdef DEBUG_MODE
+    #define DEBUG(msg) std::cerr << "[DEBUG] " << msg << std::endl
+#else
+    #define DEBUG(msg)  // Empty -- debug statements get compiled out                                                    
+#endif
+
+
 
 // Forward declarations for mu2e types used in signatures.
 // Prefer forward declarations here to avoid heavy includes in every translation unit.
@@ -142,6 +152,9 @@ std::vector<mu2e::TrackEvent> makeTrackEvent2025(
     const ROOT::VecOps::RVec<Int_t>& trk_nipaup,
     const ROOT::VecOps::RVec<Int_t>& trk_nipadown,
     const ROOT::VecOps::RVec<Bool_t>& trk_opainter, const ROOT::VecOps::RVec<Float_t>& plane_primary_x, const ROOT::VecOps::RVec<Float_t>& plane_primary_y, const ROOT::VecOps::RVec<Float_t>& plane_primary_z, const ROOT::VecOps::RVec<Float_t>& plane_pos_x, const ROOT::VecOps::RVec<Float_t>& plane_pos_y, const ROOT::VecOps::RVec<Float_t>& plane_pos_z);
+
+
+float findCRVPEThresholdCompare(mu2e::CrvHitInfoReco crvcoinc);
 
 // Debug helper to print MC genealogy for selected events (keeps signature from original code).
 std::vector<mu2e::TrackEvent> printSimInfo(
@@ -264,7 +277,19 @@ inline bool coinc_pass_crv_quality_cut(mu2e::CrvHitInfoReco crvcoinc)
 {
   bool pass = false;
 
-  if (crvcoinc.PEs/crvcoinc.nHits > 25 && crvcoinc.timeEnd - crvcoinc.timeStart < 175 && crvcoinc.nHits >=15)
+  if (crvcoinc.PEs > 336 && crvcoinc.PEs/crvcoinc.nHits > 21 && crvcoinc.timeEnd - crvcoinc.timeStart < 66 && crvcoinc.timeEnd - crvcoinc.timeStart > 0 && crvcoinc.nHits >=6)
+    {
+      pass = true;
+    }
+
+  return pass;
+}
+
+inline bool coinc_pass_crv_quality_cut_aw(mu2e::CrvHitInfoReco crvcoinc)
+{
+  bool pass = false;
+
+  if (crvcoinc.PEs/crvcoinc.nHits > 25 && crvcoinc.timeEnd - crvcoinc.timeStart < 175 && crvcoinc.timeEnd - crvcoinc.timeStart > 0 && crvcoinc.nHits >=15)
     {
       pass = true;
     }
@@ -349,11 +374,101 @@ mu2e::CrvHitInfoReco ymax_coincidence_sort(std::vector<mu2e::CrvHitInfoReco> crv
 //std::vector<int> filterElectronTracks(const ROOT::VecOps::RVec<int>& track_pdgs);
 
 
-inline bool pass_sector_crv_time_cut(mu2e::CrvHitInfoReco crvcoinc, float trkfit_time)
+inline bool pass_sector_crv_time_cut(std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkfit_time)
 {
 
-  bool passCRV = true;                                                                                                                  
-  float min_dT = trkfit_time - crvcoinc.time;
+  // cuts derived from MDC2020-000 data. 
+  float min_dT_T_below0_before_ST = 24;
+  float max_dT_T_below0_before_ST = 92;
+  float	min_dT_T3_below0_before_ST = 24;
+  float max_dT_T3_below0_before_ST = 82;
+  float	min_dT_R_below0_before_ST = 34;
+  float max_dT_R_below0_before_ST = 60;
+  float	min_dT_L_below0_before_ST = 34;
+  float max_dT_L_below0_before_ST = 62;
+  float	min_dT_EU_below0_before_ST = 34;
+  float max_dT_EU_below0_before_ST = 54;
+  float min_dT_DC_below0_before_ST = -9999; // don't cut on this
+  float max_dT_DC_below0_before_ST = -9999;
+
+  float min_dT_T_above0_before_ST = 36;
+  float max_dT_T_above0_before_ST = 74;
+  float min_dT_T3_above0_before_ST = 36;
+  float max_dT_T3_above0_before_ST = 74;
+  float min_dT_R_above0_before_ST = 26;
+  float max_dT_R_above0_before_ST = 74;
+  float min_dT_L_above0_before_ST = 38;
+  float max_dT_L_above0_before_ST = 56;
+  float min_dT_EU_above0_before_ST = 50;
+  float max_dT_EU_above0_before_ST = 66;
+  float min_dT_DC_above0_before_ST = -9999; // don't cut on this, not relevant in thisi region anyway
+  float max_dT_DC_above0_before_ST = -9999;
+
+
+  float min_dT_T_below0_in_between = 6;
+  float max_dT_T_below0_in_between = 134;
+  float min_dT_T3_below0_in_between = 20; // shouldn't be relevant? but some trigger coincidences with sector number indicating T3 have z positions here? 
+  float max_dT_T3_below0_in_between = 82;
+  float min_dT_R_below0_in_between = 14;
+  float max_dT_R_below0_in_between = 124;
+  float min_dT_L_below0_in_between = 8;
+  float max_dT_L_below0_in_between = 92;
+  float min_dT_EU_below0_in_between = -9999;// don't cut on E, U, C, D, not relevant in this region. 
+  float max_dT_EU_below0_in_between = -9999;
+  float min_dT_DC_below0_in_between = -9999;
+  float max_dT_DC_below0_in_between = -9999;
+
+  float min_dT_T_above0_in_between = 8; 
+  float max_dT_T_above0_in_between = 118;
+  float min_dT_T3_above0_in_between = 26; // same as above comment
+  float max_dT_T3_above0_in_between = 92;
+  float min_dT_R_above0_in_between = 8;
+  float max_dT_R_above0_in_between = 146;
+  float min_dT_L_above0_in_between = 18;
+  float max_dT_L_above0_in_between = 114;
+  float min_dT_EU_above0_in_between = -9999;
+  float max_dT_EU_above0_in_between = -9999;
+  float min_dT_DC_above0_in_between = -9999;
+
+
+  float min_dT_T_below0_after_tracker = 20;
+  float max_dT_T_below0_after_tracker = 162;
+  float min_dT_T3_below0_after_tracker = -9999; // not relevant here
+  float max_dT_T3_below0_after_tracker = -9999;
+  float min_dT_R_below0_after_tracker = 80;
+  float max_dT_R_below0_after_tracker = 146;
+  float min_dT_L_below0_after_tracker = 34;
+  float max_dT_L_below0_after_tracker = 62;
+  float min_dT_EU_below0_after_tracker = -9999;
+  float max_dT_EU_below0_after_tracker = -9999;
+  float min_dT_DC_below0_after_tracker = 76;
+  float max_dT_DC_below0_after_tracker = 126;
+
+  float min_dT_T_above0_after_tracker = 16;
+  float max_dT_T_above0_after_tracker = 148;
+  float min_dT_T3_above0_after_tracker = -9999;
+  float max_dT_T3_above0_after_tracker = -9999;
+  float min_dT_R_above0_after_tracker = 80;
+  float max_dT_R_above0_after_tracker = 146;
+  float min_dT_L_above0_after_tracker = 96;
+  float max_dT_L_above0_after_tracker = 114;
+  float min_dT_EU_above0_after_tracker = -9999;
+  float max_dT_EU_above0_after_tracker = -9999;
+  float min_dT_DC_above0_after_tracker = 76;
+  float max_dT_DC_above0_after_tracker = 162;
+
+  float buffer = 5;
+
+  
+  bool passCRV = true;
+
+
+  for (int coinc_index = 0; coinc_index < crvcoincs.size(); coinc_index++)
+    {
+
+  mu2e::CrvHitInfoReco crvcoinc = crvcoincs.at(coinc_index);
+
+   float min_dT = trkfit_time - crvcoinc.time;
   
   if (crvcoinc.sectorType == 3)
     {
@@ -361,23 +476,37 @@ inline bool pass_sector_crv_time_cut(mu2e::CrvHitInfoReco crvcoinc, float trkfit
         {
           if (crvcoinc.pos.Z() < -5727.1)
             {
-              if (min_dT > 15 && min_dT < 96)
-                {
-                  passCRV = false;
-
-                }
+              // for all of T modules: MDC2020aw cuts: if (min_dT > 15 && min_dT < 96)
+	      // T3 module only
+	      if (crvcoinc.pos.Z() > -8211.1)
+		{
+		  if (min_dT > min_dT_T3_below0_before_ST - buffer && min_dT < max_dT_T3_below0_before_ST + buffer)
+		    {
+		      passCRV = false;
+		      
+		    }
+		}
+	      else
+		{
+		  if (min_dT > min_dT_T_below0_before_ST - buffer && min_dT < max_dT_T_below0_before_ST + buffer)
+		    {
+		      passCRV = false;
+		    }
+		}
             }
           else if (crvcoinc.pos.Z() >= - 5727.1 && crvcoinc.pos.Z() < 1500)
             {
-              if (min_dT > 6 && min_dT < 133)
-                {
+              // MDC2020aw T cut: if (min_dT > 6 && min_dT < 133)
+	      if (min_dT > min_dT_T_below0_in_between - buffer && min_dT < max_dT_T_below0_in_between + buffer)
+		{
                   passCRV = false;
                 }
             }
           else if (crvcoinc.pos.Z() > 1500)
             {
-              if(min_dT > 6 && min_dT < 196)
-                {
+              // MDC2020aw T cut: if(min_dT > 6 && min_dT < 196)
+	      if (min_dT > min_dT_T_below0_after_tracker - buffer && min_dT < max_dT_T_below0_after_tracker + buffer)
+		{
                   passCRV = false;
                 }
             }
@@ -386,22 +515,25 @@ inline bool pass_sector_crv_time_cut(mu2e::CrvHitInfoReco crvcoinc, float trkfit
         {
           if (crvcoinc.pos.Z() < -5727.1)
             {
-              if (min_dT > 22 && min_dT < 74)
-                {
+              // MDC2020aw T cut: if (min_dT > 22 && min_dT < 74)
+	      if (min_dT > min_dT_T3_above0_before_ST - buffer && min_dT < max_dT_T3_above0_before_ST + buffer)
+		{
                   passCRV = false;
                 }
             }
           else if (crvcoinc.pos.Z() >= - 5727.1 && crvcoinc.pos.Z() < 1500)
             {
-              if (min_dT > 8 && min_dT < 134)
-                {
+              // MDC2020aw T cut: if (min_dT > 8 && min_dT < 134)
+	      if (min_dT > min_dT_T_above0_in_between - buffer && min_dT < max_dT_T_above0_in_between + buffer)
+		{
                   passCRV = false;
                 }
             }
           else if (crvcoinc.pos.Z() > 1500)
             {
-              if (min_dT > 6 && min_dT < 220)
-                {
+              // MDC2020aw T cut: if (min_dT > 6 && min_dT < 220)
+	      if (min_dT > min_dT_T_above0_after_tracker - buffer && min_dT < max_dT_T_above0_after_tracker + buffer)
+		{
                   passCRV = false;
                 }
             }
@@ -410,25 +542,28 @@ inline bool pass_sector_crv_time_cut(mu2e::CrvHitInfoReco crvcoinc, float trkfit
     }
    else if (crvcoinc.sectorType == 1)
     {
-      if (crvcoinc.angle > 0)
+      if (crvcoinc.angle < 0)
         {
           if (crvcoinc.pos.Z() < -6300)
             {
-              if (min_dT > 20 && min_dT < 94)
-                {
+	      // MDC2020aw R cut: if (min_dT > 20 && min_dT < 94)
+	      if (min_dT > min_dT_R_below0_before_ST - buffer && min_dT < max_dT_R_below0_before_ST + buffer)
+		{
                   passCRV = false;
                 }
             }
           else if (crvcoinc.pos.Z() > -6300 && crvcoinc.pos.Z() < 1500)
             {
-              if (min_dT > 5 && min_dT < 110)
+	      if (min_dT > min_dT_R_below0_in_between - buffer && min_dT < max_dT_R_below0_in_between + buffer)
+              // MDC2020aw R cut: if (min_dT > 5 && min_dT < 110)
                 {
                   passCRV = false;
                 }
             }
 	  else if (crvcoinc.pos.Z() > 1500)
             {
-              if (min_dT > 5 && min_dT < 150)
+	      if (min_dT > min_dT_R_below0_after_tracker - buffer && min_dT < max_dT_R_below0_after_tracker + buffer)
+              // MDC2020aw cut: : if (min_dT > 5 && min_dT < 150)
                 {
                   passCRV = false;
                 }
@@ -438,21 +573,24 @@ inline bool pass_sector_crv_time_cut(mu2e::CrvHitInfoReco crvcoinc, float trkfit
         {
           if (crvcoinc.pos.Z() < -6300)
             {
-              if (min_dT > 14 && min_dT < 90)
+	      if (min_dT > min_dT_R_above0_before_ST - buffer && min_dT < max_dT_R_above0_before_ST + buffer)
+              // MDC2020aw R cut: if (min_dT > 14 && min_dT < 90)
                 {
                   passCRV = false;
                 }
             }
           else if (crvcoinc.pos.Z() >= -6300 && crvcoinc.pos.Z() < 1500)
             {
-              if (min_dT > -5 && min_dT < 131)
+	      if (min_dT > min_dT_R_above0_in_between - buffer && min_dT < max_dT_R_above0_in_between + buffer)
+              // MDC2020aw R cut: if (min_dT > -5 && min_dT < 131)
                 {
                   passCRV = false;
                 }
             }
           else if (crvcoinc.pos.Z() >= 1500)
             {
-              if (min_dT > -5 && min_dT < 150)
+	      if (min_dT > min_dT_R_above0_after_tracker - buffer && min_dT < max_dT_R_above0_after_tracker + buffer)
+	      // MDC2020aw R cut:              if (min_dT > -5 && min_dT < 150)
                 {
                   passCRV = false;
                 }
@@ -465,38 +603,51 @@ inline bool pass_sector_crv_time_cut(mu2e::CrvHitInfoReco crvcoinc, float trkfit
       {
         if (crvcoinc.pos.Z() < -6300)
           {
-            if (min_dT > 20 && min_dT < 75)
+	    if (min_dT > min_dT_L_below0_before_ST - buffer && min_dT < max_dT_L_below0_before_ST + buffer)
+            // MDC2020aw L cut: if (min_dT > 20 && min_dT < 75)
               {
                 passCRV = false;
               }
           }
         else if (crvcoinc.pos.Z() >= -6300 && crvcoinc.pos.Z() < 1500)
           {
-            if (min_dT > 8 && min_dT < 110)
+	    if (min_dT > min_dT_L_below0_in_between - buffer && min_dT < max_dT_L_below0_in_between + buffer)
+            // MDC2020aw L cut: if (min_dT > 8 && min_dT < 110)
               {
                 passCRV = false;
               }
           }
 	else if (crvcoinc.pos.Z() > 1500)
           {
-            if (min_dT > 8 && min_dT < 146)
+	    if (min_dT > min_dT_L_below0_after_tracker - buffer && min_dT < max_dT_L_below0_after_tracker + buffer)
+            // MDC2020aw L cuts; if (min_dT > 8 && min_dT < 146)
               {
                	passCRV = false;
               }
           }
       }
-  else
+    else
       {
         if (crvcoinc.pos.Z() < -6300)
           {
-            if (min_dT > 35 && min_dT < 65)
+	    if (min_dT > min_dT_L_above0_before_ST - buffer && min_dT < max_dT_L_above0_before_ST + buffer)
+            // MDC2020aw L cuts: if (min_dT > 35 && min_dT < 65)
               {
                 passCRV = false;
               }
           }
+	else if (crvcoinc.pos.Z() > -6300 && crvcoinc.pos.Z() < 1500)
+	  {
+	    // no cut in MDC2020aw here, was merged with > 1500
+	    if (min_dT > min_dT_L_above0_in_between - buffer && min_dT < max_dT_L_above0_in_between + buffer)
+	      {
+		passCRV = false;
+	      }
+	  }
 	else
           {
-            if (min_dT > 18 && min_dT < 122)
+	    if (min_dT > min_dT_L_above0_after_tracker - buffer && min_dT < max_dT_L_above0_after_tracker + buffer)
+            // MDC2020aw L cuts: if (min_dT > 18 && min_dT < 122)
               {
                 passCRV = false;
               }
@@ -504,31 +655,75 @@ inline bool pass_sector_crv_time_cut(mu2e::CrvHitInfoReco crvcoinc, float trkfit
       }
   else if (crvcoinc.sectorType ==4 || crvcoinc.sectorType == 5)
     {
-      if (crvcoinc.angle > 0)
-        {
-          if (min_dT > 5 && min_dT < 90)
-            {
-              passCRV = false;
-            }
-        }
-      else
-        {
-          if (min_dT > -5 && min_dT < 122)
-            {
-              passCRV = false;
-            }
-        }
+      if (crvcoinc.pos.Z() < -5727.1)
+	{
+	  if (crvcoinc.angle < 0)
+	    {
+	      if (min_dT > min_dT_EU_below0_before_ST - buffer && min_dT < max_dT_EU_below0_before_ST + buffer)
+		{
+		  passCRV = false;
+		}
+	    }
+	  else
+	    {
+	      if (min_dT > min_dT_EU_above0_before_ST - buffer && min_dT < max_dT_EU_above0_before_ST + buffer)
+		{
+		  passCRV = false;
+		}
+	    }
+	}
     }
-  else if (crvcoinc.sectorType > 5)
+  else if (crvcoinc.sectorType == 6 || crvcoinc.sectorType == 9)
     {
-      if (min_dT > -5 && min_dT < 150)
-        {
-          passCRV = false;
-        }
+      if (crvcoinc.angle < 0)
+	{
+	  if (min_dT > min_dT_DC_below0_after_tracker - buffer && min_dT < max_dT_DC_below0_after_tracker + buffer)
+	    {
+	      passCRV = false;
+	    }
+	}
+      else
+	{
+	  if (min_dT > min_dT_DC_above0_after_tracker - buffer && min_dT < max_dT_DC_above0_after_tracker + buffer)
+	    {
+	      passCRV = false;
+	    }
+	}
+      
     }
   
+
+    }
+
   return passCRV;
   
 }
 
+// it was found in a plot of the minimum dT in all events passing selection criteria that most or all events fell
+// between 0 and 150 ns. Requiring at least one coincidence in each event has a dT between 0 < dT < 150 ns should
+// cover all vetoable events. 
+inline bool pass_sector_crv_time_cut_standard(std::vector<mu2e::CrvHitInfoReco> crvcoincs, float trkfit_time)
+{
+
+  bool passCRV = true;				
+
+
+  
+  
+  float min_dT_cut = 0;
+  float max_dT_cut = 150;
+
+  for (int crvcoinc_index = 0; crvcoinc_index < crvcoincs.size(); crvcoinc_index++)
+    {
+      float dT = trkfit_time - crvcoincs.at(crvcoinc_index).time;
+      if (dT > min_dT_cut && dT < max_dT_cut)
+	{
+	  passCRV = true;
+	}
+    }
+
+  return passCRV;
+
+}
+  
 #endif // DEFINES_HH

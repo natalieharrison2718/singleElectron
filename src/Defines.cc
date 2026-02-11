@@ -16,15 +16,6 @@
 #include <tbb/parallel_sort.h>
 using namespace std;
 
-// Define the DEBUG_MODE macro only if you want debug statements enabled
-#define DEBUG_MODE
-
-#ifdef DEBUG_MODE
-    #define DEBUG(msg) std::cerr << "[DEBUG] " << msg << std::endl
-#else
-    #define DEBUG(msg)  // Empty -- debug statements get compiled out
-#endif
-
 
 std::vector<mu2e::TrackEvent> makeTrackEvent(
                                              const std::vector<std::vector<mu2e::SimInfo>>& trkmcsim,
@@ -92,14 +83,44 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
     [&](const tbb::blocked_range<size_t>& r) {
       size_t threadIndex = tbb::this_task_arena::current_thread_index();
       auto& threadEvents = localResults[threadIndex]; // Thread-local `std::vector`.
+      
       for (size_t track = r.begin(); track < r.end(); ++track) {
+	
+        if (track_pdg.at(track) == 11) // e- fit                                                                                           
+          {
+	    const std::vector<mu2e::TrkSegInfo>& trkSegInfo = trkSegsInfo.at(track);
+	    
+	    for (int track_seg_num = 0; track_seg_num < trkSegInfo.size(); track_seg_num++)
+              {
+		
+                const auto& trkSeg = trkSegInfo.at(track_seg_num);
+		
+                if (trkSeg.sid >= 0 && trkSeg.sid <3)
+                  {
+		    
+                    if (trkSeg.mom.Z() < 0)
+                      {
+                        is_upstream = true;
+                      }
+		  }
+	      }
+	  }
+      }
+      
+   
+		    
+		    
+		    
+
+		    
+		    for (size_t track = r.begin(); track < r.end(); ++track) {
   
 	if (track_pdg.at(track) == 11) // e- fit
 	  {
 
 	    mu2e::TrackEvent trackEvent;
 
-	    const std::vector<mu2e::TrkSegInfo>& trkSegInfo = trkSegsInfo.at(track); \
+	    const std::vector<mu2e::TrkSegInfo>& trkSegInfo = trkSegsInfo.at(track); 
 
 
 	    bool atEntrance = false;
@@ -158,12 +179,12 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 		
 		if (trkSeg.sid >= 0 && trkSeg.sid <3)
 		  {
-		    
+		    /*
 		    if (trkSeg.mom.Z() < 0)
 		      {
 			is_upstream = true;
 		      }
-		    
+		    */
 		    if (trkSeg.sid == 0)
 		      {
 			t0err1 = loopHelix.t0err;
@@ -187,10 +208,10 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
                 }
 		
 	      }
-	    
+
 	    // check track is at all three surfaces of detector. 
-	    if (atEntrance == true && atCenter == true && atEnd == true)
-	      {
+	    // if (atEntrance == true && atCenter == true && atEnd == true)
+	    //{
 		
 #pragma omp parallel for
 		for (int track_seg_num = 0; track_seg_num < trkSegInfo.size(); track_seg_num++)
@@ -299,7 +320,7 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 			threadEvents.emplace_back(std::move(trackEvent));
 		      }
 		  }
-	      }
+		//}
 	  }
 	
       }
@@ -1495,3 +1516,72 @@ bool track_pass_all_crv_cut(std::vector<mu2e::CrvHitInfoReco> crvcoincs)
 
   
 */
+
+float findCRVPEThresholdCompare(mu2e::CrvHitInfoReco crvcoinc)
+{
+
+  float PE_threshold_compare = -1;
+
+  float PEsInSide0[4] = {0,0,0,0};
+  float PEsInSide1[4] = {0,0,0,0};
+  
+  for (int i_side = 0; i_side < mu2e::CRVId::nSidesPerBar; i_side++)
+    {
+      
+      for (int i_layer = 0; i_layer < mu2e::CRVId::nLayers; i_layer++)
+	{
+	  
+	  // Calculate layer/side index		\
+          
+	  int layerSideIndex = i_layer * mu2e::CRVId::nSidesPerBar + i_side;
+	  // Get sidePEsPerLayer		\
+          
+	  float sidePEsPerLayer = crvcoinc.sidePEsPerLayer[layerSideIndex];
+	  
+	  if(i_side==0)
+	    {
+	      PEsInSide0[i_layer] = sidePEsPerLayer;
+	    }
+	  else
+	    {
+	      PEsInSide1[i_layer] = sidePEsPerLayer;
+	    }
+	  
+	  // Get PEsPerLayer                                                                                    
+	  float PEsPerLayer = crvcoinc.PEsPerLayer[i_layer];
+	}
+    }
+  
+  int n0 = sizeof(PEsInSide0) / sizeof(PEsInSide0[0]);
+  int n1 = sizeof(PEsInSide1) / sizeof(PEsInSide1[0]);
+  
+  std::sort(PEsInSide0, PEsInSide0 + n0);
+  std::sort(PEsInSide1, PEsInSide1 + n1);
+  
+  /////////////////////////////////////                                                                         
+  
+  int sectorType = crvcoinc.sectorType;
+			
+
+  if (sectorType == 1 || sectorType == 2 || sectorType == 9)
+    {
+      PE_threshold_compare = std::max(PEsInSide0[1],PEsInSide1[1]);
+    }
+  else if (sectorType == 3)
+    {
+      if (crvcoinc.pos.Z() > -12351.1 && crvcoinc.pos.Z() < -9867.1)
+	{
+	  PE_threshold_compare = std::max(PEsInSide0[0],PEsInSide1[0]);
+	}
+      else
+	{
+	  PE_threshold_compare = std::max(PEsInSide0[1],PEsInSide1[1]);
+	}
+    }
+  else
+    {
+      PE_threshold_compare = std::max(PEsInSide0[0],PEsInSide1[0]);
+    }
+
+  return PE_threshold_compare;
+}
