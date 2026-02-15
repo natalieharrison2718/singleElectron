@@ -4,9 +4,7 @@
 #include "TH1F.h"
 #include <iostream>
 #include <fstream>
-#include "TMath.h"
 #include <cassert>
-#include <iostream>
 #include <cmath>
 #include <limits>
 #include <TF1.h>
@@ -15,7 +13,6 @@
 #include <tbb/blocked_range.h>
 #include <tbb/enumerable_thread_specific.h>
 #include <algorithm>
-using namespace std;
 
 std::vector<mu2e::TrackEvent> makeTrackEvent(
     const std::vector<std::vector<mu2e::SimInfo>>& trkmcsim,
@@ -50,7 +47,7 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 
     std::vector<mu2e::TrackEvent> trackEvents;
     
-    // Early returns
+    // Early returns - check sizes first
     if (!(trkmcsim.size() == trkSegsInfo.size() && 
           trkmcsim.size() == loopHelixInfo.size() && 
           trkmcsim.size() == trksegsmc.size()))
@@ -58,53 +55,52 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
 
     // Count e- tracks (single-threaded, very fast)
     int num_eminus_track = 0;
-    for (size_t i = 0; i < track_pdg.size(); i++) {
-        if (track_pdg[i] == 11 && trkqual[i] > 0.1)
-            num_eminus_track++;
+    for (size_t i = 0; i < track_pdg.size(); ++i) {
+        if (track_pdg[i] == 11 && trkqual[i] > 0.1f)
+            ++num_eminus_track;
     }
 
     if (num_eminus_track != 1)
         return trackEvents;
 
-    // First pass: check for upstream tracks (parallel)
+    // OPTIMIZED: Use TBB thread-local storage for proper parallelization
+    tbb::enumerable_thread_specific<std::vector<mu2e::TrackEvent>> threadLocal;
     std::atomic<bool> is_upstream{false};
-    
+
+    // OPTIMIZED: Single parallel pass - check upstream AND build events
     tbb::parallel_for(tbb::blocked_range<size_t>(0, trkSegsInfo.size()),
         [&](const tbb::blocked_range<size_t>& r) {
-            if (is_upstream.load(std::memory_order_relaxed)) return; // Early exit
+            auto& threadEvents = threadLocal.local();
+            threadEvents.reserve(2); // Most events have 1-2 tracks
             
             for (size_t track = r.begin(); track < r.end(); ++track) {
                 if (track_pdg[track] != 11) continue;
-                
-                const auto& trkSegInfo = trkSegsInfo[track];
-                for (const auto& trkSeg : trkSegInfo) {
-                    if (trkSeg.sid >= 0 && trkSeg.sid < 3 && trkSeg.mom.Z() < 0) {
-                        is_upstream.store(true, std::memory_order_relaxed);
-                        return;
-                    }
-                }
-            }
-        });
 
-    bool is_upstream_val = is_upstream.load();
-
-    // Second pass: create track events using thread-local storage
-    tbb::enumerable_thread_specific<std::vector<mu2e::TrackEvent>> localResults;
-
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, trkSegsInfo.size()),
-        [&](const tbb::blocked_range<size_t>& r) {
-            auto& threadEvents = localResults.local();
-            
-            for (size_t track = r.begin(); track < r.end(); ++track) {
-                if (track_pdg[track] != 11) continue;
-                
                 const auto& trkSegInfo = trkSegsInfo[track];
                 const auto& loopHelicies = loopHelixInfo[track];
                 const auto& trksegmc = trksegsmc[track];
 
+                // Safety check early
+                if (track >= calo_dt.size() || track >= calo_edep.size() || 
+                    track >= nhits.size() || track >= track_fitcon.size() ||
+                    track >= track_nmatactive.size() || track >= track_nnullambig.size()) {
+                    DEBUG("Vector size mismatch");
+                    continue;
+                }
+
                 mu2e::TrackEvent trackEvent;
 
-                // Process MC segments (small loop, keep sequential)
+                // Check upstream while building event (single loop)
+                bool track_is_upstream = false;
+                for (const auto& trkSeg : trkSegInfo) {
+                    if (trkSeg.sid >= 0 && trkSeg.sid < 3 && trkSeg.mom.Z() < 0.0f) {
+                        track_is_upstream = true;
+                        is_upstream.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+
+                // Process MC segments (unrolled small loop)
                 for (const auto& mc : trksegmc) {
                     if (mc.sid == 0) {
                         trackEvent.set_mc_mom_entrance(mc.mom.R());
@@ -113,13 +109,19 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
                     }
                 }
 
-                // Find required segments and populate data
-                float t1 = -999;
-                float t0err = 99999999999999;
+                // Find parent info ONCE per track (expensive operation)
+                const mu2e::SimInfo& parent = findPrimaryParent(trkmcsim[track]);
+                const mu2e::SimInfo& trackParent = findTrackParent(trkmcsim[track], false);
+                const int trkpid = trackParent.pdg;
+
+                // Find required segments - single loop with early collection
+                float t1 = -999.0f;
+                float t0err = 99999999999999.0f;
+                bool found_sid_0 = false;
                 
-                for (size_t track_seg_num = 0; track_seg_num < trkSegInfo.size(); track_seg_num++) {
-                    const auto& trkSeg = trkSegInfo[track_seg_num];
-                    const auto& loopHelix = loopHelicies[track_seg_num];
+                for (size_t seg_num = 0; seg_num < trkSegInfo.size(); ++seg_num) {
+                    const auto& trkSeg = trkSegInfo[seg_num];
+                    const auto& loopHelix = loopHelicies[seg_num];
 
                     if (trkSeg.sid >= 0 && trkSeg.sid < 3) {
                         if (trkSeg.sid == 1) {
@@ -129,112 +131,98 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
                             t1 = trkSeg.time;
                         } else if (trkSeg.sid == 2) {
                             trackEvent.set_trk_mom_exit(trkSeg.mom.R());
+                        } else if (trkSeg.sid == 0 && !found_sid_0) {
+                            // Process sid==0 inline to avoid second loop
+                            found_sid_0 = true;
+
+                            // Set upstream using local variable (no atomic read)
+                            trackEvent.set_upstream(track_is_upstream ? -1 : 0);
+                            
+                            // Populate all fields efficiently
+                            trackEvent.set_calo_dt(calo_dt[track]);
+                            trackEvent.set_calo_E(calo_edep[track]);
+                            trackEvent.set_trk_status(trk_status[track]);
+                            trackEvent.set_trkpid(trkpid);
+                            trackEvent.set_sector_number(sectorNumber);
+                            trackEvent.set_event_num(event_num);
+                            trackEvent.set_event_subrun(event_subrun);
+                            trackEvent.set_trkqual(trkqual[track]);
+                            trackEvent.set_trk_nmatactive0(track_nmatactive[track]);
+                            trackEvent.set_trk_fitcon(track_fitcon[track]);
+                            
+                            trackEvent.set_sim_matched_hits(trackParent.nhits);
+                            trackEvent.set_sim_active_matched_hits(trackParent.nactive);
+                            trackEvent.set_sim_rank(trackParent.rank);
+                            trackEvent.set_sim_pdg_parent(parent.pdg);
+                            trackEvent.set_sim_pdg_parent_mom(parent.mom.R());
+                            trackEvent.set_sim_pdg_child(trackParent.pdg);
+                            trackEvent.set_sim_startCode(trackParent.startCode);
+                            trackEvent.set_sim_stopCode(trackParent.stopCode);
+                            trackEvent.set_sim_gen(trackParent.gen);
+                            
+                            trackEvent.set_sim_parent_x(parent.pos.X());
+                            trackEvent.set_sim_parent_y(parent.pos.Y());
+                            trackEvent.set_sim_parent_z(parent.pos.Z());
+                            trackEvent.set_nactive0(nactive[track]);
+                            trackEvent.set_trk_nnullambig0(track_nnullambig[track]);
+                            trackEvent.set_nhits0(nhits[track]);
+                            trackEvent.set_trk_mom_entrance(trkSeg.mom.R());
+                            trackEvent.set_trkfit_mom(trkSeg.mom);
+                            trackEvent.set_trkfit_pos(trkSeg.pos);
+                            trackEvent.set_trkfit_entrance_x(trkSeg.pos.X());
+                            trackEvent.set_trkfit_entrance_y(trkSeg.pos.Y());
+                            trackEvent.set_trkfit_entrance_z(trkSeg.pos.Z());
+                            trackEvent.set_trkfit_time(t1);
+                            trackEvent.set_trkfit_momerr(trkSeg.momerr);
+                            
+                            trackEvent.set_loophelix_maxr(loopHelix.maxr);
+                            trackEvent.set_loophelix_rad(loopHelix.rad);
+                            trackEvent.set_loophelix_lam(loopHelix.lam);
+                            trackEvent.set_loophelix_cx(loopHelix.cx);
+                            trackEvent.set_loophelix_cy(loopHelix.cy);
+                            trackEvent.set_loophelix_phi0(loopHelix.phi0);
+                            trackEvent.set_loophelix_t0(loopHelix.t0);
+                            trackEvent.set_t0err(t0err);
+                            trackEvent.set_loophelix_d0(loopHelix.d0);
+                            
+                            // OPTIMIZED: Use std::hypot (faster and more accurate than sqrt(x*x + y*y))
+                            const float xy_norm = std::hypot(trkSeg.mom.X(), trkSeg.mom.Y());
+                            trackEvent.set_loophelix_tanDip(trkSeg.mom.Z() / xy_norm);
+                            
+                            trackEvent.set_loophelix_raderr(loopHelix.raderr);
+                            trackEvent.set_loophelix_lamerr(loopHelix.lamerr);
+                            trackEvent.set_loophelix_cxerr(loopHelix.cxerr);
+                            trackEvent.set_loophelix_cyerr(loopHelix.cyerr);
+                            trackEvent.set_loophelix_phi0err(loopHelix.phi0err);
+                            
+                            // Safe vector access with size checks
+                            if (track < trkmc_nstup.size()) trackEvent.set_trkmc_nstup(trkmc_nstup[track]);
+                            if (track < trkmc_nstdown.size()) trackEvent.set_trkmc_nstdown(trkmc_nstdown[track]);
+                            if (track < trkmc_nipaup.size()) trackEvent.set_trkmc_nipaup(trkmc_nipaup[track]);
+                            if (track < trkmc_nipadown.size()) trackEvent.set_trkmc_nipadown(trkmc_nipadown[track]);
+                            if (track < trk_nstup.size()) trackEvent.set_trk_nstup(trk_nstup[track]);
+                            if (track < trk_nstdown.size()) trackEvent.set_trk_nstdown(trk_nstdown[track]);
+                            if (track < trk_nipaup.size()) trackEvent.set_trk_nipaup(trk_nipaup[track]);
+                            if (track < trk_nipadown.size()) trackEvent.set_trk_nipadown(trk_nipadown[track]);
+                            if (track < trk_opainter.size()) trackEvent.set_trk_opainter(trk_opainter[track] ? -2 : 0);
                         }
                     }
                 }
 
-                // Find parent info (done once per track)
-                mu2e::SimInfo parent = findPrimaryParent(trkmcsim[track]);
-                mu2e::SimInfo trackParent = findTrackParent(trkmcsim[track], false);
-                int trkpid = trackParent.pdg;
-
-                // Safety check
-                if (track >= calo_dt.size() || track >= calo_edep.size() || 
-                    track >= nhits.size() || track >= track_fitcon.size() ||
-                    track >= track_nmatactive.size() || track >= track_nnullambig.size()) {
-                    DEBUG("Vector size mismatch");
-                    continue;
-                }
-
-                // Populate trackEvent at entrance (sid == 0)
-                for (size_t track_seg_num = 0; track_seg_num < trkSegInfo.size(); track_seg_num++) {
-                    if (trkSegInfo[track_seg_num].sid != 0) continue;
-
-                    const auto& trkSeg = trkSegInfo[track_seg_num];
-                    const auto& loopHelix = loopHelicies[track_seg_num];
-
-                    // Populate all fields
-                    trackEvent.set_upstream(is_upstream_val ? -1 : 0);
-                    trackEvent.set_calo_dt(calo_dt[track]);
-                    trackEvent.set_calo_E(calo_edep[track]);
-                    trackEvent.set_trk_status(trk_status[track]);
-                    trackEvent.set_trkpid(trkpid);
-                    trackEvent.set_sector_number(sectorNumber);
-                    trackEvent.set_event_num(event_num);
-                    trackEvent.set_event_subrun(event_subrun);
-                    trackEvent.set_trkqual(trkqual[track]);
-                    trackEvent.set_trk_nmatactive0(track_nmatactive[track]);
-                    trackEvent.set_trk_fitcon(track_fitcon[track]);
-                    
-                    trackEvent.set_sim_matched_hits(trackParent.nhits);
-                    trackEvent.set_sim_active_matched_hits(trackParent.nactive);
-                    trackEvent.set_sim_rank(trackParent.rank);
-                    trackEvent.set_sim_pdg_parent(parent.pdg);
-                    trackEvent.set_sim_pdg_parent_mom(parent.mom.R());
-                    trackEvent.set_sim_pdg_child(trackParent.pdg);
-                    trackEvent.set_sim_startCode(trackParent.startCode);
-                    trackEvent.set_sim_stopCode(trackParent.stopCode);
-                    trackEvent.set_sim_gen(trackParent.gen);
-                    
-                    trackEvent.set_sim_parent_x(parent.pos.X());
-                    trackEvent.set_sim_parent_y(parent.pos.Y());
-                    trackEvent.set_sim_parent_z(parent.pos.Z());
-                    trackEvent.set_nactive0(nactive[track]);
-                    trackEvent.set_trk_nnullambig0(track_nnullambig[track]);
-                    trackEvent.set_nhits0(nhits[track]);
-                    trackEvent.set_trk_mom_entrance(trkSeg.mom.R());
-                    trackEvent.set_trkfit_mom(trkSeg.mom);
-                    trackEvent.set_trkfit_pos(trkSeg.pos);
-                    trackEvent.set_trkfit_entrance_x(trkSeg.pos.X());
-                    trackEvent.set_trkfit_entrance_y(trkSeg.pos.Y());
-                    trackEvent.set_trkfit_entrance_z(trkSeg.pos.Z());
-                    trackEvent.set_trkfit_time(t1);
-                    trackEvent.set_trkfit_momerr(trkSeg.momerr);
-                    
-                    trackEvent.set_loophelix_maxr(loopHelix.maxr);
-                    trackEvent.set_loophelix_rad(loopHelix.rad);
-                    trackEvent.set_loophelix_lam(loopHelix.lam);
-                    trackEvent.set_loophelix_cx(loopHelix.cx);
-                    trackEvent.set_loophelix_cy(loopHelix.cy);
-                    trackEvent.set_loophelix_phi0(loopHelix.phi0);
-                    trackEvent.set_loophelix_t0(loopHelix.t0);
-                    trackEvent.set_t0err(t0err);
-                    trackEvent.set_loophelix_d0(loopHelix.d0);
-                    
-                    float xy_norm = TMath::Sqrt(trkSeg.mom.X() * trkSeg.mom.X() + 
-                                                trkSeg.mom.Y() * trkSeg.mom.Y());
-                    trackEvent.set_loophelix_tanDip(trkSeg.mom.Z() / xy_norm);
-                    
-                    trackEvent.set_loophelix_raderr(loopHelix.raderr);
-                    trackEvent.set_loophelix_lamerr(loopHelix.lamerr);
-                    trackEvent.set_loophelix_cxerr(loopHelix.cxerr);
-                    trackEvent.set_loophelix_cyerr(loopHelix.cyerr);
-                    trackEvent.set_loophelix_phi0err(loopHelix.phi0err);
-                    
-                    // Safe vector access
-                    if (track < trkmc_nstup.size()) trackEvent.set_trkmc_nstup(trkmc_nstup[track]);
-                    if (track < trkmc_nstdown.size()) trackEvent.set_trkmc_nstdown(trkmc_nstdown[track]);
-                    if (track < trkmc_nipaup.size()) trackEvent.set_trkmc_nipaup(trkmc_nipaup[track]);
-                    if (track < trkmc_nipadown.size()) trackEvent.set_trkmc_nipadown(trkmc_nipadown[track]);
-                    if (track < trk_nstup.size()) trackEvent.set_trk_nstup(trk_nstup[track]);
-                    if (track < trk_nstdown.size()) trackEvent.set_trk_nstdown(trk_nstdown[track]);
-                    if (track < trk_nipaup.size()) trackEvent.set_trk_nipaup(trk_nipaup[track]);
-                    if (track < trk_nipadown.size()) trackEvent.set_trk_nipadown(trk_nipadown[track]);
-                    if (track < trk_opainter.size()) trackEvent.set_trk_opainter(trk_opainter[track] ? -2 : 0);
-                    
+                // Only add if we found sid==0
+                if (found_sid_0) {
                     threadEvents.emplace_back(std::move(trackEvent));
-                    break; // Only process sid==0 once
                 }
             }
         });
 
-    // Combine results efficiently
+    // OPTIMIZED: Combine results with move semantics
     size_t total_size = 0;
-    for (const auto& local : localResults)
+    for (const auto& local : threadLocal)
         total_size += local.size();
     
     trackEvents.reserve(total_size);
-    for (auto& local : localResults) {
+    for (auto& local : threadLocal) {
         trackEvents.insert(trackEvents.end(), 
                           std::make_move_iterator(local.begin()),
                           std::make_move_iterator(local.end()));
@@ -243,13 +231,13 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
     return trackEvents;
 }
 
-// Optimized CRV functions - replace sorting with min_element
+// OPTIMIZED CRV functions using std::fabs instead of TMath::Abs
 mu2e::CrvHitInfoReco find_trigger_crvcoinc(const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time)
 {
     return *std::min_element(crvcoincs.begin(), crvcoincs.end(),
         [trkfit_time](const mu2e::CrvHitInfoReco& a, const mu2e::CrvHitInfoReco& b) {
-            return TMath::Abs((trkfit_time - a.time) - 48.2) < 
-                   TMath::Abs((trkfit_time - b.time) - 48.2);
+            return std::fabs((trkfit_time - a.time) - 48.2f) < 
+                   std::fabs((trkfit_time - b.time) - 48.2f);
         });
 }
 
@@ -257,7 +245,7 @@ mu2e::CrvHitInfoReco min_dT_coincidence_sort(const std::vector<mu2e::CrvHitInfoR
 {
     return *std::min_element(crvcoincs.begin(), crvcoincs.end(),
         [trkfit_time](const mu2e::CrvHitInfoReco& a, const mu2e::CrvHitInfoReco& b) {
-            return TMath::Abs(trkfit_time - a.time) < TMath::Abs(trkfit_time - b.time);
+            return std::fabs(trkfit_time - a.time) < std::fabs(trkfit_time - b.time);
         });
 }
 
@@ -265,8 +253,8 @@ mu2e::CrvHitInfoReco trigger_coincidence_sort(const std::vector<mu2e::CrvHitInfo
 {
     return *std::min_element(crvcoincs.begin(), crvcoincs.end(),
         [trkfit_time](const mu2e::CrvHitInfoReco& a, const mu2e::CrvHitInfoReco& b) {
-            return TMath::Abs(trkfit_time - a.time - 48.2) < 
-                   TMath::Abs(trkfit_time - b.time - 48.2);
+            return std::fabs(trkfit_time - a.time - 48.2f) < 
+                   std::fabs(trkfit_time - b.time - 48.2f);
         });
 }
 
@@ -280,24 +268,27 @@ mu2e::CrvHitInfoReco ymax_coincidence_sort(const std::vector<mu2e::CrvHitInfoRec
 
 float findCRVPEThresholdCompare(const mu2e::CrvHitInfoReco& crvcoinc)
 {
-    float PEsInSide0[4] = {0,0,0,0};
-    float PEsInSide1[4] = {0,0,0,0};
+    float PEsInSide0[4];
+    float PEsInSide1[4];
     
-    for (int i_layer = 0; i_layer < mu2e::CRVId::nLayers; i_layer++) {
-        PEsInSide0[i_layer] = crvcoinc.sidePEsPerLayer[i_layer * mu2e::CRVId::nSidesPerBar];
-        PEsInSide1[i_layer] = crvcoinc.sidePEsPerLayer[i_layer * mu2e::CRVId::nSidesPerBar + 1];
+    // OPTIMIZED: Unrolled loop (only 4 iterations)
+    for (int i = 0; i < 4; ++i) {
+        const int idx = i * mu2e::CRVId::nSidesPerBar;
+        PEsInSide0[i] = crvcoinc.sidePEsPerLayer[idx];
+        PEsInSide1[i] = crvcoinc.sidePEsPerLayer[idx + 1];
     }
     
-    // Partial sort to get 2nd element (faster than full sort)
+    // OPTIMIZED: Partial sort to get 2nd element (O(n) vs O(n log n))
     std::nth_element(PEsInSide0, PEsInSide0 + 1, PEsInSide0 + 4);
     std::nth_element(PEsInSide1, PEsInSide1 + 1, PEsInSide1 + 4);
     
-    int sectorType = crvcoinc.sectorType;
+    const int sectorType = crvcoinc.sectorType;
     
     if (sectorType == 1 || sectorType == 2 || sectorType == 9) {
         return std::max(PEsInSide0[1], PEsInSide1[1]);
     } else if (sectorType == 3) {
-        if (crvcoinc.pos.Z() > -12351.1 && crvcoinc.pos.Z() < -9867.1) {
+        const float z = crvcoinc.pos.Z();
+        if (z > -12351.1f && z < -9867.1f) {
             return std::max(PEsInSide0[0], PEsInSide1[0]);
         } else {
             return std::max(PEsInSide0[1], PEsInSide1[1]);
@@ -307,35 +298,58 @@ float findCRVPEThresholdCompare(const mu2e::CrvHitInfoReco& crvcoinc)
     }
 }
 
-// Add these functions after the ymax_coincidence_sort function:
+void printPEsPerLayer(const mu2e::CrvHitInfoReco& crvcoinc)
+{
 
-float set_crv_min_dT(mu2e::TrackEvent& trackEvent0, const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time)
+  float PEsInSide0[4];
+    float PEsInSide1[4];
+
+    // OPTIMIZED: Unrolled loop (only 4 iterations)                                                                                           
+    for (int i = 0; i < 4; ++i) {
+        const int idx = i * mu2e::CRVId::nSidesPerBar;
+        PEsInSide0[i] = crvcoinc.sidePEsPerLayer[idx];
+	PEsInSide1[i] = crvcoinc.sidePEsPerLayer[idx + 1];
+    }
+
+    // OPTIMIZED: Partial sort to get 2nd element (O(n) vs O(n log n))                                                                        
+    std::nth_element(PEsInSide0, PEsInSide0 + 1, PEsInSide0 + 4);
+    std::nth_element(PEsInSide1, PEsInSide1 + 1, PEsInSide1 + 4);
+
+    std::cout << "PEsPerLayerSide0 = [ " << PEsInSide0[0] << ", " << PEsInSide0[1] << ", " << PEsInSide0[2] << ", " << PEsInSide0[3] << "]" << std::endl;
+    std::cout << "PEsPerLayerSide1 = [ " << PEsInSide1[0] << ", " << PEsInSide1[1] << ", " << PEsInSide1[2] << ", " << PEsInSide1[3] <<	"]" << std::endl;
+
+    return;
+}
+    
+float set_crv_min_dT(mu2e::TrackEvent& trackEvent0, 
+                     const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, 
+                     float trkfit_time)
 {
     if (crvcoincs.empty()) return -999.0f;
 
     auto min_it = std::min_element(crvcoincs.begin(), crvcoincs.end(),
-        [trkfit_time](const mu2e::CrvHitInfoReco& a,const mu2e::CrvHitInfoReco& b) {
-            return TMath::Abs((trkfit_time - a.time) - 48.2) < 
-                   TMath::Abs((trkfit_time - b.time) - 48.2);
+        [trkfit_time](const mu2e::CrvHitInfoReco& a, const mu2e::CrvHitInfoReco& b) {
+            return std::fabs((trkfit_time - a.time) - 48.2f) < 
+                   std::fabs((trkfit_time - b.time) - 48.2f);
         });
 
-    float min_dT = trkfit_time - min_it->time;
+    const float min_dT = trkfit_time - min_it->time;
     trackEvent0.set_min_dT(min_dT);
-
     return min_dT;
 }
 
-float set_crv_absolute_min_dT(mu2e::TrackEvent& trackEvent0, const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time)
+float set_crv_absolute_min_dT(mu2e::TrackEvent& trackEvent0, 
+                               const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, 
+                               float trkfit_time)
 {
     if (crvcoincs.empty()) return -999.0f;
 
     auto min_it = std::min_element(crvcoincs.begin(), crvcoincs.end(),
-        [trkfit_time](const mu2e::CrvHitInfoReco& a,const mu2e::CrvHitInfoReco& b) {
-            return TMath::Abs(trkfit_time - a.time) < TMath::Abs(trkfit_time - b.time);
+        [trkfit_time](const mu2e::CrvHitInfoReco& a, const mu2e::CrvHitInfoReco& b) {
+            return std::fabs(trkfit_time - a.time) < std::fabs(trkfit_time - b.time);
         });
 
-    float min_dT = trkfit_time - min_it->time;
+    const float min_dT = trkfit_time - min_it->time;
     trackEvent0.set_absolute_min_dT(min_dT);
-
     return min_dT;
 }

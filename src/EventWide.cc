@@ -579,7 +579,7 @@ EventWide::EventWide(std::shared_ptr<ROOT::RDF::RNode> rootdf,
 						  if (crvcoincs.size() == 0)
 						    return true;
 						  else
-						    return pass_sector_crv_time_cut(crvcoinc,trkfit_time);
+						    return pass_sector_crv_time_cut(crvcoincs,trkfit_time);
 						},{"crvcoincs_reco","trigger_crvcoinc","trkfit_time"},{"pass crv timing"})
 						.Filter([](float trkfit_mom_R)-> bool { return (trkfit_mom_R > 85); },{"trkfit_mom_R"},{"pass widest mom"})
 						.Filter([](float trkfit_mom_R)-> bool { return (trkfit_mom_R > 100 && trkfit_mom_R < 110); },{"trkfit_mom_R"},{"pass ext sig mom"})
