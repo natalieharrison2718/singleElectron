@@ -16,7 +16,7 @@
 #include <cstdlib>
 #include <ctime>
 // Options
-uint32_t nthreads=4; // on Natalie's laptop. More threads = more memory utilization. 
+//uint32_t nthreads=4; // on Natalie's laptop. More threads = more memory utilization. 
 
 using namespace mu2e;
 
@@ -42,25 +42,54 @@ int main(int argc, char* argv[])
   std::string output_name(argv[2]);
   std::string track_Type = "electron";
   std::string selection(argv[3]);
+  std::string cuts(argv[4]);
 
+
+  
   std::string crvTimeSelection = "dt150";
   std::cout << "Input file is: " << input << std::endl;
   std::cout << "Selection is: " << selection << std::endl;
   
-  // allows multipule threads; 
+  // allows multipule threads;
+  int nthreads = std::thread::hardware_concurrency();
   ROOT::EnableImplicitMT(nthreads);  // if you us Range, you must disable this
   
   std::map<std::string, std::shared_ptr<ROOT::RDF::RNode> EventWide2025::*> dataFrameMap;
   
-  std::vector<std::string> branchList = {"trkfit_mom_R","trkfit_time","t0err","nactive","nhits","NST","NOPA","trkquality","fitcon","calo_E","calo_dt","calo_E_over_tracker_p","crvcoincs_reco","crvcoincs_mc","pdg_parent","pdg_child","event_num","event_subrun","sector_number","UpstreamRecoZ","UpstreamTrackerOnlyMCZ","UpstreamTrackerOnlyRecoZ","UpstreamMCZ","pdg_parent_mom","pdg_parent_x","pdg_parent_y","pdg_parent_z","plane_pos_x","plane_pos_y","plane_pos_z","plane_primary_x","plane_primary_y","plane_primary_z","trigger_crvcoinc","min_dT"};
+  std::vector<std::string> branchList = {"trkfit_mom_R","trkfit_time","t0err","nactive","nhits","lh_maxr","lh_d0","lh_tandip","trkquality","fitcon","calo_E","calo_dt","calo_E_over_tracker_p","crvcoincs_reco","crvcoincs_mc","pdg_parent","pdg_child","event_num","event_subrun","sector_number","pdg_parent_mom","plane_pos_x","plane_pos_y","plane_pos_z","plane_primary_x","plane_primary_y","plane_primary_z","trigger_crvcoinc","min_dT","absolute_min_dT","vetoed_coincs_standard","vetoed_coincs_sector"};
 
+
+  std::string noCut = "none";
+  std::string allCut = "all";
+  std::string timeCut = "time";
+
+  size_t found_none = cuts.find(noCut);
+  size_t found_all = cuts.find(allCut);
+  size_t found_time = cuts.find(timeCut);
+  if(found_none!=std::string::npos){
+    dataFrameMap["all"]=&EventWide2025::df_pass_trk_cuts;
+  }
+  else if (found_time!=std::string::npos){
+    dataFrameMap["all"]=&EventWide2025::df_pass_trk_cuts_coinc_time_cuts;
+  }
+  else
+    {
+      dataFrameMap["all"]=&EventWide2025::df_pass_trk_cuts_coinc_cuts;
+    }
   
-  dataFrameMap["all"]=&EventWide2025::df_pass_trk_cuts;
+  //df_pass_trk_cuts;
+  //  std::shared_ptr<ROOT::RDF::RNode> df_pass_trk_cuts_coinc_cuts;  
+  
+  //  dataFrameMap["all"]=&EventWide2025::df_lh_maxr;
   dataFrameMap["all2"]=&EventWide2025::df_pass_all_cuts;
-  
+ 
+
   TChain chain("EventNtuple/ntuple");
 
+  /*
   std::ifstream infile(input.c_str());
+
+ 
   std::string filename;
 
   while (std::getline(infile, filename)) {
@@ -69,15 +98,33 @@ int main(int argc, char* argv[])
     }
   }
 
+  */
+
+  std::vector<std::string> filenames; // Vector to store filenames
+  std::ifstream infile(input.c_str());
+  std::string filename;
+  
+  while (std::getline(infile, filename)) {
+    if (!filename.empty()) {
+      filenames.push_back(filename);
+    }
+  }
+
+#pragma omp parallel for
+  for (size_t i = 0; i < filenames.size(); i++) {
+    chain.Add(filenames[i].c_str());
+  }
+  
+  
   if (chain.GetNtrees() == 0) {
     std::cerr << "Error: TChain has no files. Check input list contents." << std::endl;
     return 3;
   }
   
   ROOT::RDataFrame d(chain);
-  //auto dRange = d.Range(100000); // only if you want to run a subset of events. Must turn off multithreading to use this. 
+  //  auto dRange = d.Range(100000); // only if you want to run a subset of events. Must turn off multithreading to use this. 
 
-  std::shared_ptr<ROOT::RDF::RNode> df = std::make_shared<ROOT::RDF::RNode>(d);//Range); 
+  std::shared_ptr<ROOT::RDF::RNode> df = std::make_shared<ROOT::RDF::RNode>(d); 
   std::string outDir="../output_dir";//argv[optind++]; 
   std::string outTree="outTree";
 
@@ -87,9 +134,9 @@ int main(int argc, char* argv[])
   hists.push_back({"trkfit_mom_R","trkfit_momR",3000,0,300}); // track fit momentum
   hists.push_back({"trkfit_momerr","trkfit_momerr",3000,0,30}); // error on track fit momentum
   hists.push_back({"t0err","t0_err",200,0,5}); // error on t0 at center of tracker
-  //  hists.push_back({"lh_maxr","lh_maxR",200,0,1000}); // loop helix maxr
-  //hists.push_back({"lh_d0","lh_d0",200,0,600}); // loop helix d0
-  //hists.push_back({"lh_tandip","lh_tandip",200,0,4}); // loop helix tandip
+  hists.push_back({"lh_maxr","lh_maxR",200,0,1000}); // loop helix maxr
+  hists.push_back({"lh_d0","lh_d0",200,0,600}); // loop helix d0
+  hists.push_back({"lh_tandip","lh_tandip",200,0,4}); // loop helix tandip
   hists.push_back({"nactive","nactive",100,0,100}); // number of active hits in the tracker
   hists.push_back({"trkfit_time","trkfit_time",200,0,1700}); // t0 of the track fit at the entrance of the tracker
   hists.push_back({"nhits","nhits",150,0,150}); // number of hits in the tracker
@@ -104,9 +151,7 @@ int main(int argc, char* argv[])
   hists.push_back({"calo_E","calo_E",200,0,300}); // calorimeter hit energy deposition
   hists.push_back({"calo_dt","calo_dt",200,-10,10}); // calorimeter hit dt for e- hyp (?)
   hists.push_back({"calo_E_over_tracker_p","calo_E_over_tracker_p",200,0,1}); // calorimeter hit edep / trkfit momentum.
-  hists.push_back({"NST","NST",20,0,20});
-  hists.push_back({"NOPA","NOPA",3,-2,1});
-  
+
   std::vector<std::string> cachelist={"w"};
 
   std::transform(hists.begin(),hists.end(),std::back_inserter(cachelist),[](const ROOT::RDF::TH1DModel& histDef) { return histDef.fName.Data(); });
@@ -123,8 +168,8 @@ int main(int argc, char* argv[])
   std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
 
   
-  std::string outFileSelectTreePrefix=outDir+"/" + track_Type + "_" + selection + "_2025_" + output_name.c_str();
-  std::string outFilePreselectHistPrefix=outDir+"/" + track_Type + "_" + "preselect_hist_2025_" + selection + output_name.c_str();
+  std::string outFileSelectTreePrefix=outDir+"/" + track_Type + "_" + selection + "_" + output_name.c_str();
+  std::string outFilePreselectHistPrefix=outDir+"/" + track_Type + "_" + "preselect_hist_" + selection + output_name.c_str();
   
   (a.*(dataFrameMap["all"]))->Snapshot(outTree,outFileSelectTreePrefix,branchList);
 
@@ -178,14 +223,18 @@ int main(int argc, char* argv[])
     fout_hist_preselect->Close();
     delete fout_hist_preselect;
   }
+
   */
 
-  std::string outname = "rdf_report_truth_PDG_" + selection + "_" + output_name;
+
+  std::string outname = "rdf_report_truth_PDG_" + selection + output_name;
 
 
   freopen(outname.c_str(), "w", stdout);
   report->Print();
   fclose(stdout);
+  
+
 
 
 std::time_t after_currentTime2 = std::time(nullptr);

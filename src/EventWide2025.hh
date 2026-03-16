@@ -18,6 +18,8 @@ public:
   // Different nodes
   std::shared_ptr<ROOT::RDF::RNode> df_root;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_trk_cuts;
+  std::shared_ptr<ROOT::RDF::RNode> df_pass_trk_cuts_coinc_cuts;
+  std::shared_ptr<ROOT::RDF::RNode> df_pass_trk_cuts_coinc_time_cuts;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_all_cuts;
   std::shared_ptr<ROOT::RDF::RNode> df_root_range;
   std::shared_ptr<ROOT::RDF::RNode> df_cuts;

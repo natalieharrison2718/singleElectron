@@ -169,7 +169,7 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf,
                                       nhits, nactive, trkqual, trk_status,
                                       event_num, event_run, event_subrun, track_pdg,
                                       sectorNumber, track_fitcon, track_nmatactive,
-					  track_nnullambig, calo_edep, calo_dt, trkmc_nstup, trkmc_nstdown, trkmc_nipaup, trkmc_nipadown,trk_nstup, trk_nstdown, trk_nipaup, trk_nipadown, trk_opainter,plane_primary_x, plane_primary_y, plane_primary_z, plane_pos_x, plane_pos_y, plane_pos_z);
+                                      track_nnullambig, calo_edep, calo_dt,trkmc_nstup, trkmc_nstdown, trkmc_nipaup, trkmc_nipadown,trk_nstup, trk_nstdown, trk_nipaup, trk_nipadown, trk_opainter);
             },
             {"trkmcsim", "trksegsmc", "trksegs", "trksegpars_lh",
              "trk.nhits", "trk.nactive", "trkqual.result", "trk.status",
@@ -188,10 +188,10 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf,
     */
 
 
-    // Determine total events for progress reporting. This triggers a Count() action.
     uint64_t total_events = 0;
     try {
-        // df_root points to the initial RNode (wrapped RDataFrame)
+      std::cout << "B1" << std::endl;
+        // df_root points to the initial RNode (wrapped RDataFrame)                                                                           
         total_events = df_root->Count().GetValue();
         if (total_events == 0) {
             std::cerr << "Warning: total event count is 0; percentage progress will be disabled." << std::endl;
@@ -205,42 +205,27 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf,
         total_events = 0;
     }
 
-    // Shared atomic to store the last printed percentage milestone to avoid duplicate prints across threads
-    auto last_print_pct = std::make_shared<std::atomic<int>>( -1 );
-
-    // A printout statement changed to print percentage every 10% (only once per 10% milestone).
-    df_event->Foreach([total_events, last_print_pct](int event_number){
-        if (total_events > 0) {
-            int pct = static_cast<int>((100ULL * static_cast<uint64_t>(event_number)) / total_events);
-            if (pct % 10 == 0) {
-                int prev = last_print_pct->load(std::memory_order_relaxed);
-                if (pct != prev) {
-                    // Attempt to claim this percentage for printing
-                    if (last_print_pct->compare_exchange_strong(prev, pct, std::memory_order_relaxed)) {
-                        std::cout << "Processing: " << pct << "% (" << event_number << " / " << total_events << ")\n";
-                    }
-                }
-            }
-        } else {
-            // Fallback: original periodic print if we couldn't determine total_events
-            if (event_number % 100000 == 0) {
-                std::cout << "Processing event: " << event_number << std::endl;
-            }
-        }
-    }, {"event_number"});
-
+    std::cout << "B2" << std::endl;
     
-    // progressive filters and definitions (preserve original RDF pipeline)
+std::atomic<int> eventCounter(0);
+    int progressPercentage = 5; // Update every 5% of events.     
+#pragma omp parallel for
+    for (int i = 0; i < total_events; i++) {
+      int current = ++eventCounter;
+      if (current % (total_events / 100 * progressPercentage) == 0) {
+        std::cout << "Processed " << (100 * current / total_events) << "% of events...\n";
+      }
+    }
+    
+      // progressive filters and definitions (preserve original RDF pipeline)
     df_pass_upstream = std::make_shared<ROOT::RDF::RNode>((*df_event)
-							  .Define("tracksEvent_pass_upstream", [](const std::vector<mu2e::TrackEvent>& tracksEvent, float upstream_cut) -> std::vector<mu2e::TrackEvent> {
-							      if (upstream_cut < 0.5f)
-								return tracks_pass_upstream(tracksEvent);
-							      else
-								return tracksEvent;
-	  }, {"tracksEvent","upstream_cut"})
+							    .Define("tracksEvent_pass_upstream", [](const std::vector<mu2e::TrackEvent>& tracksEvent) -> std::vector<mu2e::TrackEvent> {
+            return tracks_pass_upstream(tracksEvent);
+        }, {"tracksEvent"})
         .Filter([](const std::vector<mu2e::TrackEvent>& tracksEvent) -> bool { return tracksEvent.size() > 0; },
                 {"tracksEvent_pass_upstream"}, {"pass_upstream"})
     );
+
 
     df_pass_trkpid = std::make_shared<ROOT::RDF::RNode>((*df_pass_upstream)
         .Define("tracksEvent_pass_trkpid", [](const std::vector<mu2e::TrackEvent>& tracksEvent, int requested_trkpid, float trkpid_cut) -> std::vector<mu2e::TrackEvent> {
@@ -327,6 +312,20 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf,
 						     .Define("plane_primary_x",[](mu2e::TrackEvent trackEvent0)->float { return trackEvent0.get_plane_primary_x();},{"trackEvent0"})
 						     .Define("plane_primary_y",[](mu2e::TrackEvent trackEvent0)->float { return trackEvent0.get_plane_primary_y();},{"trackEvent0"})
 						     .Define("plane_primary_z",[](mu2e::TrackEvent trackEvent0)->float { return trackEvent0.get_plane_primary_z();},{"trackEvent0"})
+						     .Define("vetoed_coincs_sector",[](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time)->std::vector<mu2e::CrvHitInfoReco> {
+                                                         return vetoed_coincidences_sector(crvcoincs,trkfit_time); },{"crvcoincs","trkfit_time"})
+
+                                                     .Define("absolute_min_dT",[](mu2e::TrackEvent trackEvent0, const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time)-> float {
+
+                                                           if (crvcoincs.size() == 0)
+                                                             return -9999;
+                                                           else
+                                                             return set_crv_absolute_min_dT(trackEvent0, crvcoincs, trkfit_time);
+
+                                                     },{"trackEvent0","crvcoincs","trkfit_time"})
+						     .Define("vetoed_coincs_standard",[](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time)->std::vector<mu2e::CrvHitInfoReco> {
+                                                         return vetoed_coincidences_standard(crvcoincs,trkfit_time); },{"crvcoincs","trkfit_time"})
+
 						     );
 
     // N-1 filter nodes (preserving logic)
@@ -458,21 +457,79 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf,
 							    else
 							      return NOPA == ((int) NOPA_cut);
 							  }, {"NOPA", "NOPA_cut"}, {"pass_NOPA"})
-							  .Filter([](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time) -> bool {
-
-							    if (crvcoincs.size() == 0)
-							      return true;
-							    else
-							      {
-								mu2e::CrvHitInfoReco crvcoinc = find_trigger_crvcoinc(crvcoincs,trkfit_time);
-
-								return track_pass_quality_cut(crvcoincs);
-							      }
-
-							  },
-
-							    {"crvcoincs_reco","trkfit_time"},{"pass crv quality"})
 							  );
+
+df_pass_trk_cuts_coinc_time_cuts = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
+                                                                     .Filter([](float trkquality, float trkqual_cut) -> bool { return trkquality > trkqual_cut; }, {"trkquality", "trkqual_cut"}, {"pass_trkqual"})
+                                                                     .Filter([](float trkfit_time, float demfit_t0_min_cut, float demfit_t0_max_cut) -> bool {
+                                                                       return (trkfit_time > demfit_t0_min_cut) && (trkfit_time < demfit_t0_max_cut);
+                                                                     }, {"trkfit_time", "demfit_t0_min_cut", "demfit_t0_max_cut"}, {"pass_t0"})
+                                                                     .Filter([](float t0err, float t0err_cut) -> bool { return t0err < t0err_cut; }, {"t0err", "t0err_cut"}, {"pass_t0err"})
+                                                                     .Filter([](int nactive, float nactive_cut) -> bool { return nactive > nactive_cut; }, {"nactive", "nactive_cut"}, {"pass_nactive"})
+                                                                     // NST                                                                   
+                                                                     // NOPA                                                                  
+                                                                     .Filter([](int NST, float NST_cut) -> bool { return NST > NST_cut; }, {"NST", "NST_cut"}, {"pass_NST"})
+                                                                     .Filter([](int NOPA, float NOPA_cut) -> bool {
+
+                                                                       if (((int) NOPA_cut) < -0.5)
+                                                                         return true;
+                                                                       else
+                                                                         return NOPA ==((int) NOPA_cut);
+                                                                     }, {"NOPA", "NOPA_cut"}, {"pass_NOPA"})
+								 .Filter([](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time) -> bool{
+                                                                       if (crvcoincs.size() == 0)
+                                                                         return true;
+                                                                       else
+                                                                         {
+                                                                           return all_coinc_pass_crv_start_end_time_cut(crvcoincs);
+                                                                         }
+
+                                                                     },
+                                                                       {"crvcoincs_reco","trkfit_time"},{"pass crv start and end time cuts"})
+                                                                     );
+
+
+
+    df_pass_trk_cuts_coinc_cuts = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
+								     .Filter([](float trkquality, float trkqual_cut) -> bool { return trkquality > trkqual_cut; }, {"trkquality", "trkqual_cut"}, {"pass_trkqual"})
+								     .Filter([](float trkfit_time, float demfit_t0_min_cut, float demfit_t0_max_cut) -> bool {
+								       return (trkfit_time > demfit_t0_min_cut) && (trkfit_time < demfit_t0_max_cut);
+								     }, {"trkfit_time", "demfit_t0_min_cut", "demfit_t0_max_cut"}, {"pass_t0"})
+								     .Filter([](float t0err, float t0err_cut) -> bool { return t0err < t0err_cut; }, {"t0err", "t0err_cut"}, {"pass_t0err"})
+								     .Filter([](int nactive, float nactive_cut) -> bool { return nactive > nactive_cut; }, {"nactive", "nactive_cut"}, {"pass_nactive"})
+								     // NST             
+								     // NOPA            
+								     .Filter([](int NST, float NST_cut) -> bool { return NST > NST_cut; }, {"NST", "NST_cut"}, {"pass_NST"})
+								     .Filter([](int NOPA, float NOPA_cut) -> bool {
+								       
+								       if (((int) NOPA_cut) < -0.5)
+									 return true;
+								       else
+									 return NOPA ==((int) NOPA_cut);
+								     }, {"NOPA", "NOPA_cut"}, {"pass_NOPA"})
+								     .Filter([](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time) -> bool {
+								       if (crvcoincs.size() == 0)
+									 return true;
+								       else
+									 {
+									   mu2e::CrvHitInfoReco crvcoinc = find_trigger_crvcoinc(crvcoincs,trkfit_time);
+									   
+									   return coinc_pass_crv_quality_cut(crvcoinc);
+									 }
+								       
+								     },
+								       {"crvcoincs_reco","trkfit_time"},{"pass crv quality cuts"})
+								     .Filter([](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time) -> bool{
+								       if (crvcoincs.size() == 0)
+									 return true;
+								       else
+									 {
+									   return all_coinc_pass_crv_start_end_time_cut(crvcoincs);
+									 }
+								       
+								     },
+								       {"crvcoincs_reco","trkfit_time"},{"pass crv start and end time cuts"})
+								     );
 
 df_pass_all_cuts = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
 						      .Filter([](float trkquality, float trkqual_cut) -> bool { return trkquality > trkqual_cut; }, {"trkquality", "trkqual_cut"}, {"pass_trkqual"})
@@ -489,29 +546,29 @@ df_pass_all_cuts = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
 							else
 							  return NOPA == ((int) NOPA_cut);
 						      }, {"NOPA", "NOPA_cut"}, {"pass_NOPA"})
-						      
-						      .Filter([](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time) -> bool {
-							
+						      .Filter([](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time) -> bool{
 							if (crvcoincs.size() == 0)
 							  return true;
 							else
 							  {
 							    mu2e::CrvHitInfoReco crvcoinc = find_trigger_crvcoinc(crvcoincs,trkfit_time);
 							    
-							    return track_pass_quality_cut(crvcoincs);
+							    return coinc_pass_crv_quality_cut(crvcoinc);
 							  }
-
+							
 						      },
-
-							{"crvcoincs_reco","trkfit_time"},{"pass crv quality"})
+							{"crvcoincs_reco","trkfit_time"},{"pass crv quality cuts"})
+						      .Filter([](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time) -> bool{
+							if (crvcoincs.size() == 0)
+							  return true;
+							else
+							  {
+							    return all_coinc_pass_crv_start_end_time_cut(crvcoincs);
+							  }
+							
+						      },
+							{"crvcoincs_reco","trkfit_time"},{"pass crv start and end time cuts"})
 						      
-						      .Filter([](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time, mu2e::TrackEvent trackEvent0) -> bool {
-                                                        if (crvcoincs.size() == 0)
-                                                          return true;
-                                                        else
-                                                          return track_pass_time_crv(crvcoincs,trkfit_time, trackEvent0);
-                                                },{"crvcoincs_reco","trkfit_time","trackEvent0"},{"pass crv timing"})
-
 						      .Filter([](float trkfit_mom_R)-> bool { return (trkfit_mom_R > 85); },{"trkfit_mom_R"},{"pass widest mom"})
 						      .Filter([](float trkfit_mom_R)-> bool { return (trkfit_mom_R > 100 && trkfit_mom_R < 110); },{"trkfit_mom_R"},{"pass ext sig mom"})
 						      .Filter([](float trkfit_mom_R)-> bool { return (trkfit_mom_R > 103.6 && trkfit_mom_R < 104.9); },{"trkfit_mom_R"},{"pass signal mom"})

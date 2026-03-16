@@ -42,7 +42,10 @@ int main(int argc, char* argv[])
   std::string output_name(argv[2]);
   std::string track_Type = "electron";
   std::string selection(argv[3]);
+  std::string cuts(argv[4]);
 
+
+  
   std::string crvTimeSelection = "dt150";
   std::cout << "Input file is: " << input << std::endl;
   std::cout << "Selection is: " << selection << std::endl;
@@ -53,11 +56,27 @@ int main(int argc, char* argv[])
   
   std::map<std::string, std::shared_ptr<ROOT::RDF::RNode> EventWide::*> dataFrameMap;
   
-  std::vector<std::string> branchList = {"trkfit_mom_R","trkfit_time","t0err","nactive","nhits","lh_maxr","lh_d0","lh_tandip","trkquality","fitcon","calo_E","calo_dt","calo_E_over_tracker_p","crvcoincs_reco","crvcoincs_mc","pdg_parent","pdg_child","event_num","event_subrun","sector_number","pdg_parent_mom","plane_pos_x","plane_pos_y","plane_pos_z","plane_primary_x","plane_primary_y","plane_primary_z","trigger_crvcoinc","min_dT","absolute_min_dT"};
+  std::vector<std::string> branchList = {"trkfit_mom_R","trkfit_time","t0err","nactive","nhits","lh_maxr","lh_d0","lh_tandip","trkquality","fitcon","calo_E","calo_dt","calo_E_over_tracker_p","crvcoincs_reco","crvcoincs_mc","pdg_parent","pdg_child","event_num","event_subrun","sector_number","pdg_parent_mom","plane_pos_x","plane_pos_y","plane_pos_z","plane_primary_x","plane_primary_y","plane_primary_z","trigger_crvcoinc","min_dT","absolute_min_dT","vetoed_coincs_standard","vetoed_coincs_sector"};
 
-  dataFrameMap["all"]=&EventWide::df_lh_maxr;
-  dataFrameMap["all2"]=&EventWide::df_all;
+
+  std::string noCut = "none";
+  std::string allCut = "all";
+
+  size_t found_none = cuts.find(noCut);
+  size_t found_all = cuts.find(allCut);
+  if(found_none!=std::string::npos){
+    dataFrameMap["all"]=&EventWide::df_lh_maxr;
+  }
+  else
+    {
+      dataFrameMap["all"]=&EventWide::df_lh_maxr_after_cuts;
+    }
   
+  
+  
+  //  dataFrameMap["all"]=&EventWide::df_lh_maxr;
+  dataFrameMap["all2"]=&EventWide::df_all;
+ 
 
   TChain chain("EventNtuple/ntuple");
 

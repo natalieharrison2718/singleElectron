@@ -49,7 +49,30 @@ int main(int argc, char* argv[])
   
   ofstream print;
   print.open(fileout_printname.c_str());
+  
+  ofstream info_85_200;
 
+  std::string file_out_85_200 = "run1a_info_85_200_unvetoed_" + fileout + ".txt";
+  info_85_200.open(file_out_85_200.c_str());
+
+  info_85_200 << "Event Num\tEvent Subrun\tTrkfit mom (MeV/c)\tCosmic PDG\tCrvcoincs size\tcrvcoinc dt" << std::endl;
+
+
+  ofstream info_100_110;
+
+  std::string file_out_100_110 = "run1a_info_100_110_unvetoed_" + fileout + ".txt";
+  info_100_110.open(file_out_100_110.c_str());
+
+  info_100_110 << "Event Num\tEvent Subrun\tTrkfit mom (MeV/c)\tCosmic PDG\tCrvcoincs size\tcrvcoinc dt" << std::endl;
+
+
+  ofstream info_signal;
+
+  std::string file_out_signal = "run1a_info_signal_unvetoed_" + fileout + ".txt";
+  info_signal.open(file_out_signal.c_str());
+
+  info_signal << "Event Num\tEvent Subrun\tTrkfit mom (MeV/c)\tCosmic PDG\tCrvcoincs size\tcrvcoinc dt" << std::endl;
+  
   //  ofstream print2;
   //print2.open(fileout_printname.c_str());
   
@@ -328,10 +351,45 @@ int main(int argc, char* argv[])
 		    else if ((passCRV == true) || (passCRV == false && hasCoinc == false)) 
 		      { 
 			total_nevents_all_no_mom_cut_unveto[mom_range_index]->Fill(threshold);
+
+
+			if (mom_range_index == 2 && threshold == 8)
+                          {
+
+                            if (crvcoincs.size() == 0)
+                              {
+                                info_signal << event_num << "\t" << event_subrun << "\t" << trkfit_mom_R << "\t" << pdg_parent << "\t" << crvcoincs.size()<< "\t" << " ---- "  << "\t" << std::endl;
+                              }
+                            else
+                              {
+                               	info_signal << event_num << "\t" << event_subrun << "\t" << trkfit_mom_R << "\t" << pdg_parent << "\t" << crvcoincs.size() << "\t" << -crvcoincs.at(0).time - trkfit_time << "\t" << std::endl;
+                              }
+                          }
 			
+			if (mom_range_index == 1 && threshold == 8)
+                          {
+
+                            if (crvcoincs.size() == 0)
+                              {
+                                info_100_110 << event_num << "\t" << event_subrun << "\t" << trkfit_mom_R << "\t" << pdg_parent << "\t" << crvcoincs.size()<< "\t" << " ---- "  << "\t" << std::endl;
+                              }
+                            else
+                              {
+                               	info_100_110 << event_num << "\t" << event_subrun << "\t" << trkfit_mom_R << "\t" << pdg_parent << "\t" << crvcoincs.size() << "\t" << -crvcoincs.at(0).time - trkfit_time << "\t" << std::endl;
+                              }
+			  }			
 			if (mom_range_index == 0 && threshold == 8)
 			  {
 
+			    if (crvcoincs.size() == 0)
+			      {
+				info_85_200 << event_num << "\t" << event_subrun << "\t" << trkfit_mom_R << "\t" << pdg_parent << "\t" << crvcoincs.size()<< "\t" << " ---- "  << "\t" << std::endl;
+			      }
+			    else
+			      {
+				info_85_200 << event_num << "\t" << event_subrun << "\t" << trkfit_mom_R << "\t" << pdg_parent << "\t" << crvcoincs.size() << "\t" << -crvcoincs.at(0).time - trkfit_time << "\t" << std::endl;
+			      }
+			    
 			    std::cout << "Event = " << event_num << "\tsubrun = " << event_subrun << "\tmom = " << trkfit_mom_R << "\tparent pdg =" << pdg_parent << "\tcrvcoinc size = " << crvcoincs.size() << std::endl;
 			    if (crvcoincs.size() > 0)
 
@@ -496,7 +554,9 @@ int main(int argc, char* argv[])
 	}
     }      
   print.close();
-
+  info_85_200.close();
+  info_100_110.close();
+  info_signal.close();
  
   //    print2 << "Inclusive       & 85 - 200 MeV/c      & " <<
 

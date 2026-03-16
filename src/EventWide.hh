@@ -30,6 +30,7 @@ public:
   std::shared_ptr<ROOT::RDF::RNode> df_pass_t0;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_t0err;
   std::shared_ptr<ROOT::RDF::RNode> df_lh_maxr;
+  std::shared_ptr<ROOT::RDF::RNode> df_lh_maxr_after_cuts;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_d0;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_tandip;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_pre_trkqual;
@@ -48,6 +49,11 @@ public:
   std::shared_ptr<ROOT::RDF::RNode> df_Nmin1_tandip;
   std::shared_ptr<ROOT::RDF::RNode> df_Nmin1_maxr;
   std::shared_ptr<ROOT::RDF::RNode> df_Nmin1_other;
+
+
+  std::shared_ptr<ROOT::RDF::RNode> df_lh_maxr_coinc_time_cuts;
+  
+
   
 };
 

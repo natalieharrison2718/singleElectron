@@ -338,6 +338,11 @@ EventWide::EventWide(std::shared_ptr<ROOT::RDF::RNode> rootdf,
         .Define("frac_hits_nmatactive", [](int nmatactive, int nhits)->float { return nhits ? static_cast<float>(nmatactive) / nhits : -1.0f; }, {"nmatactive", "nhits"})
         .Define("crvcoincs_reco", [](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs)->std::vector<mu2e::CrvHitInfoReco> { return crvcoincs; }, {"crvcoincs"})
         .Define("crvcoincs_mc", [](const std::vector<mu2e::CrvHitInfoMC>& crvcoincsmc)->std::vector<mu2e::CrvHitInfoMC> { return crvcoincsmc; }, {"crvcoincsmc"})
+						     .Define("vetoed_coincs_standard",[](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time)->std::vector<mu2e::CrvHitInfoReco> {
+							 return vetoed_coincidences_standard(crvcoincs,trkfit_time); },{"crvcoincs","trkfit_time"})
+						     .Define("vetoed_coincs_sector",[](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time)->std::vector<mu2e::CrvHitInfoReco> {
+                                                         return vetoed_coincidences_sector(crvcoincs,trkfit_time); },{"crvcoincs","trkfit_time"})
+							 
 						     .Define("min_dT",[](mu2e::TrackEvent trackEvent0, const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time)-> float { 
 
 							   if (crvcoincs.size() == 0)
@@ -530,18 +535,62 @@ EventWide::EventWide(std::shared_ptr<ROOT::RDF::RNode> rootdf,
                                                         return true;
                                                       else
                                                         {
-                                                          mu2e::CrvHitInfoReco crvcoinc = find_trigger_crvcoinc(crvcoincs,trkfit_time);
-							  
-                                                          return coinc_pass_crv_start_end_time_cut(crvcoinc);
+							  return all_coinc_pass_crv_start_end_time_cut(crvcoincs);
                                                         }
 
                                                     },  
 						      
 						      {"crvcoincs_reco","trkfit_time"},{"pass crv start and end time cuts"})
 						    */						    
+						    
 );
 
+    df_lh_maxr_coinc_time_cuts = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
+								    .Filter([](float trkquality, float trkqual_cut, float trkfit_time, float demfit_t0_min_cut, float demfit_t0_max_cut, float t0err, float t0err_cut, int nactive, float nactive_cut, float d0, float d0_cut, float tandip, float tandip_min_cut, float tandip_max_cut, float lh_maxr, float lh_maxr_min_cut, float lh_maxr_max_cut)->bool{
+                                                      return (trkquality > trkqual_cut) && ((trkfit_time > demfit_t0_min_cut) && (trkfit_time < demfit_t0_max_cut)) && (t0err < t0err_cut) && (nactive > nactive_cut) && (d0 < d0_cut) && (tandip > tandip_min_cut) && (tandip < tandip_max_cut) && (lh_maxr > lh_maxr_min_cut) && (lh_maxr < lh_maxr_max_cut);},
+                                                      {"trkquality", "trkqual_cut","trkfit_time", "demfit_t0_min_cut", "demfit_t0_max_cut","t0err", "t0err_cut","nactive", "nactive_cut","lh_d0", "d0_cut","lh_tandip", "tandip_min_cut", "tandip_max_cut","lh_maxr", "lh_maxr_min_cut", "lh_maxr_max_cut"})
+								    .Filter([](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time) -> bool {
+                                                      if (crvcoincs.size() == 0)
+                                                        return true;
+                                                      else
+                                                        {
+                                                          return all_coinc_pass_crv_start_end_time_cut(crvcoincs);
+                                                        }
 
+                                                    },
+                                                      {"crvcoincs_reco","trkfit_time"},{"pass crv start and end time cuts"})
+                                                               );
+
+    df_lh_maxr_after_cuts = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
+                                                    .Filter([](float trkquality, float trkqual_cut, float trkfit_time, float demfit_t0_min_cut, float demfit_t0_max_cut, float t0err, float t0err_cut, int nactive, float nactive_cut, float d0, float d0_cut, float tandip, float tandip_min_cut, float tandip_max_cut, float lh_maxr, float lh_maxr_min_cut, float lh_maxr_max_cut)->bool{
+                                                      return (trkquality > trkqual_cut) && ((trkfit_time > demfit_t0_min_cut) && (trkfit_time < demfit_t0_max_cut)) && (t0err < t0err_cut) && (nactive > nactive_cut) && (d0 < d0_cut) && (tandip > tandip_min_cut) && (tandip < tandip_max_cut) && (lh_maxr > lh_maxr_min_cut) && (lh_maxr < lh_maxr_max_cut);},
+                                                      {"trkquality", "trkqual_cut","trkfit_time", "demfit_t0_min_cut", "demfit_t0_max_cut","t0err", "t0err_cut","nactive", "nactive_cut","lh_d0", "d0_cut","lh_tandip", "tandip_min_cut", "tandip_max_cut","lh_maxr", "lh_maxr_min_cut", "lh_maxr_max_cut"})
+
+                                                    .Filter([](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time) -> bool {
+                                                      if (crvcoincs.size() == 0)
+                                                        return true;
+                                                      else
+                                                        {
+                                                          mu2e::CrvHitInfoReco crvcoinc = find_trigger_crvcoinc(crvcoincs,trkfit_time);
+
+                                                          return coinc_pass_crv_quality_cut(crvcoinc);
+                                                        }
+
+                                                    },
+                                                      {"crvcoincs_reco","trkfit_time"},{"pass crv quality cuts"})
+                                                    .Filter([](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time) -> bool {
+                                                      if (crvcoincs.size() == 0)
+                                                        return true;
+                                                      else
+                                                        {
+                                                          return all_coinc_pass_crv_start_end_time_cut(crvcoincs);
+                                                        }
+
+                                                    },
+                                                      {"crvcoincs_reco","trkfit_time"},{"pass crv start and end time cuts"})    
+							       );
+
+    
     df_all = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
         .Filter([](float trkquality, float trkqual_cut) -> bool { return trkquality > trkqual_cut; }, {"trkquality", "trkqual_cut"}, {"pass_trkqual"})
         .Filter([](float trkfit_time, float demfit_t0_min_cut, float demfit_t0_max_cut) -> bool {

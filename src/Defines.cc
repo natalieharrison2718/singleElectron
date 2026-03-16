@@ -13,6 +13,9 @@
 #include <tbb/blocked_range.h>
 #include <tbb/enumerable_thread_specific.h>
 #include <algorithm>
+#include <map>
+#include <array>
+
 
 std::vector<mu2e::TrackEvent> makeTrackEvent(
     const std::vector<std::vector<mu2e::SimInfo>>& trkmcsim,
@@ -353,3 +356,33 @@ float set_crv_absolute_min_dT(mu2e::TrackEvent& trackEvent0,
     trackEvent0.set_absolute_min_dT(min_dT);
     return min_dT;
 }
+
+std::map<std::array<float, 4>, std::array<float, 4>> find_PEsPerLayer(mu2e::CrvHitInfoReco crvcoinc)
+{
+  std::map<std::array<float, 4>, std::array<float, 4>> PEsInSides;
+
+  std::array<float, 4> PEsInSide0 = {0,0,0,0};
+  std::array<float, 4> PEsInSide1 = {0,0,0,0};
+
+  for (int i_side = 0; i_side < mu2e::CRVId::nSidesPerBar; i_side++)
+    {
+      for (int i_layer = 0; i_layer < mu2e::CRVId::nLayers; i_layer++)
+        {
+          // Calculate layer/side index
+          int layerSideIndex = i_layer * mu2e::CRVId::nSidesPerBar + i_side;
+          // Get sidePEsPerLayer
+          float sidePEsPerLayer = crvcoinc.sidePEsPerLayer[layerSideIndex];
+
+          if(i_side == 0)
+            PEsInSide0[i_layer] = sidePEsPerLayer;
+          else
+            PEsInSide1[i_layer] = sidePEsPerLayer;
+        }
+    }
+
+  // Insert once, after both arrays are fully populated
+  PEsInSides.insert(std::make_pair(PEsInSide0, PEsInSide1));
+
+  return PEsInSides;
+}
+  
