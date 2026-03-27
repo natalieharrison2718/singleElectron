@@ -44,6 +44,83 @@ namespace mu2e {
   class TrackEvent;
 }
 
+// ---------------------------------------------------------------------------
+// SectorBox: lightweight rectangular-volume descriptor
+// ---------------------------------------------------------------------------
+#include "SectorModuleBoundaries_2.hh"
+#include <string>
+#include <optional>
+
+struct SectorBox {
+    std::string name;       // human-readable label, e.g. "R1", "T3"
+    int         sectorType; // matches CrvHitInfoReco::sectorType
+
+    float xmin, xmax;
+    float ymin, ymax;
+    float zmin, zmax;
+
+    bool contains(float x, float y, float z) const {
+        return x > xmin && x < xmax
+            && y > ymin && y < ymax
+            && z > zmin && z < zmax;
+    }
+};
+
+/// Build the full sector lookup table from SectorModuleBoundaries_2.hh.
+/// Call this ONCE before your event loop and keep the result as a const.
+inline std::vector<SectorBox> buildSectorTable() {
+    using namespace SectorBoundary;
+    return {
+        // ---- R sectors (sectorType = 1) ----
+        { "R1", 1, S0_xmin(), S0_xmax(), S0_ymin(), S0_ymax(), S0_zmin(), S0_zmax() },
+        { "R2", 1, S1_xmin(), S1_xmax(), S1_ymin(), S1_ymax(), S1_zmin(), S1_zmax() },
+        { "R3", 1, S2_xmin(), S2_xmax(), S2_ymin(), S2_ymax(), S2_zmin(), S2_zmax() },
+        { "R4", 1, S3_xmin(), S3_xmax(), S3_ymin(), S3_ymax(), S3_zmin(), S3_zmax() },
+        { "R5", 1, S4_xmin(), S4_xmax(), S4_ymin(), S4_ymax(), S4_zmin(), S4_zmax() },
+        { "R6", 1, S5_xmin(), S5_xmax(), S5_ymin(), S5_ymax(), S5_zmin(), S5_zmax() },
+        // ---- L sectors (sectorType = 2) ----
+        { "L1", 2, S6_xmin(),  S6_xmax(),  S6_ymin(),  S6_ymax(),  S6_zmin(),  S6_zmax()  },
+        { "L2", 2, S7_xmin(),  S7_xmax(),  S7_ymin(),  S7_ymax(),  S7_zmin(),  S7_zmax()  },
+        { "L3", 2, S8_xmin(),  S8_xmax(),  S8_ymin(),  S8_ymax(),  S8_zmin(),  S8_zmax()  },
+        // ---- T sectors (sectorType = 3) ----
+        { "T1", 3, S9_xmin(),  S9_xmax(),  S9_ymin(),  S9_ymax(),  S9_zmin(),  S9_zmax()  },
+        { "T2", 3, S10_xmin(), S10_xmax(), S10_ymin(), S10_ymax(), S10_zmin(), S10_zmax() },
+        { "T3", 3, S11_xmin(), S11_xmax(), S11_ymin(), S11_ymax(), S11_zmin(), S11_zmax() },
+        { "T4", 3, S12_xmin(), S12_xmax(), S12_ymin(), S12_ymax(), S12_zmin(), S12_zmax() },
+        { "T5", 3, S13_xmin(), S13_xmax(), S13_ymin(), S13_ymax(), S13_zmin(), S13_zmax() },
+        // ---- E sectors (sectorType = 4) ----
+        { "E1", 4, S14_xmin(), S14_xmax(), S14_ymin(), S14_ymax(), S14_zmin(), S14_zmax() },
+        { "E2", 4, S15_xmin(), S15_xmax(), S15_ymin(), S15_ymax(), S15_zmin(), S15_zmax() },
+        // ---- U sector (sectorType = 5) ----
+        { "U1", 5, S16_xmin(), S16_xmax(), S16_ymin(), S16_ymax(), S16_zmin(), S16_zmax() },
+        // ---- D sectors (sectorType = 6) ----
+        { "D1", 6, S17_xmin(), S17_xmax(), S17_ymin(), S17_ymax(), S17_zmin(), S17_zmax() },
+        { "D2", 6, S18_xmin(), S18_xmax(), S18_ymin(), S18_ymax(), S18_zmin(), S18_zmax() },
+        { "D3", 6, S19_xmin(), S19_xmax(), S19_ymin(), S19_ymax(), S19_zmin(), S19_zmax() },
+        { "D4", 6, S20_xmin(), S20_xmax(), S20_ymin(), S20_ymax(), S20_zmin(), S20_zmax() },
+        // ---- C sectors (sectorType = 9) ----
+        { "C1", 9, S21_xmin(), S21_xmax(), S21_ymin(), S21_ymax(), S21_zmin(), S21_zmax() },
+        { "C2", 9, S22_xmin(), S22_xmax(), S22_ymin(), S22_ymax(), S22_zmin(), S22_zmax() },
+        { "C3", 9, S23_xmin(), S23_xmax(), S23_ymin(), S23_ymax(), S23_zmin(), S23_zmax() },
+        { "C4", 9, S24_xmin(), S24_xmax(), S24_ymin(), S24_ymax(), S24_zmin(), S24_zmax() },
+    };
+}
+
+/// Look up which named sector a coincidence position belongs to.
+/// Returns the SectorBox name (e.g. "R3") or an empty optional if unmatched.
+inline std::optional<std::string> findSectorName(
+    const std::vector<SectorBox>& table,
+    int sectorType, float x, float y, float z)
+{
+    for (const auto& box : table) {
+        if (box.sectorType == sectorType && box.contains(x, y, z))
+            return box.name;
+    }
+    return std::nullopt;
+}
+
+
+
 // Helper function to print out vector size and contents for debugging
 template <typename T>
 inline void debugPrintVectorVec(const std::vector<T>& vec, const std::string& name) {
@@ -306,6 +383,7 @@ inline bool track_pass_all_crv_cut(const std::vector<mu2e::CrvHitInfoReco>& crvc
 
 inline bool coinc_pass_sector_crv_time_cut(mu2e::CrvHitInfoReco& crvcoinc, float trkfit_time)
 {
+
   constexpr float buffer = 5.0f;
   bool passCRV = true;
 
@@ -314,8 +392,9 @@ inline bool coinc_pass_sector_crv_time_cut(mu2e::CrvHitInfoReco& crvcoinc, float
   float z = crvcoinc.pos.Z();
   int sectorType = crvcoinc.sectorType;
   bool neg_angle = crvcoinc.angle < 0;
+
   
-  // Determine z-region
+    // Determine z-region
   int region;
   if (sectorType == 3) {
     region = (z < -5727.1f) ? 0 : (z < 1500.0f) ? 1 : 2;
@@ -326,11 +405,144 @@ inline bool coinc_pass_sector_crv_time_cut(mu2e::CrvHitInfoReco& crvcoinc, float
   } else {
     region = 2;
   }
-  
+
   // Define cuts based on sector type, region, and angle
   float min_cut = -9999.0f, max_cut = -9999.0f;
   
-  if (sectorType == 3) { // T sectors
+  if (sectorType == 3)
+    { // T sectors
+      if (region == 0)
+	{ // BEFORE_ST
+	  if (neg_angle)
+	    {
+	      min_cut = (z > -8211.1f) ? -2.0f : 12.0f;
+	      max_cut = (z > -8211.1f) ? 100.0f : 102.0f;
+	    }
+	  else {
+
+	    min_cut = 0.0f;
+	    max_cut = 94.0f;
+	  }
+	}
+      else if (region == 1)
+	{ // IN_BETWEEN
+	  min_cut = neg_angle ? -10.0f : 8.0f;
+	  max_cut = neg_angle ? 134.0f : 118.0f;
+	}
+      else
+	{ // AFTER_TRACKER (region == 2)
+	  min_cut = 16.0f;
+	  max_cut = neg_angle ? 162.0f : 148.0f;
+	}
+    }
+  else if (sectorType == 1)
+    { // R sector
+      if (region == 0)
+	{ // BEFORE_ST
+	  min_cut = neg_angle ? 8.0f : 24.0f;
+	  max_cut = neg_angle ? 92.0f : 74.0f;
+	}
+      else if (region == 1)
+	{ // IN_BETWEEN
+	  min_cut = neg_angle ? 14.0f : 6.0f;
+	  max_cut = neg_angle ? 124.0f : 146.0f;
+	}
+      else
+	{ // AFTER_TRACKER (region == 2)
+	  min_cut = neg_angle ? 44.0f : 80.0f;
+	  max_cut = 146.0f;
+	}
+    }
+  else if (sectorType == 2)
+    { // L sector
+      if (region == 0)
+	{
+	// BEFORE_ST
+	  min_cut = neg_angle ? 28.0f : 8.0f;
+	  max_cut = neg_angle ? 70.0f : 58.0f;
+	}
+      else if (region == 1)
+	{ // IN_BETWEEN
+	  min_cut = neg_angle ? 8.0f : 10.0f;
+	  max_cut = neg_angle ? 92.0f : 114.0f;
+	}
+      else
+	{ // AFTER_TRACKER (region == 2)
+	  min_cut = neg_angle ? 34.0f : 96.0f;
+	  max_cut = neg_angle ? 124.0f : 124.0f;
+	}
+    }
+  else if (sectorType == 4 || sectorType == 5)
+    { // EU sectors
+      if (region == 0)
+	{ // BEFORE_ST
+	  min_cut = neg_angle ? -2.0f : -4.0f;
+	  max_cut = neg_angle ? 106.0f : 116.0f;
+	}
+      else
+	{
+	  min_cut = neg_angle ? 0.0f : 0.0f;
+	  max_cut = neg_angle ? 0.0f : 0.0f;
+	}
+    // region 1: no cuts (min_cut and max_cut remain -9999)
+    }
+  else if (sectorType == 6 || sectorType == 9)
+    { // DC sectors
+    // Only relevant in region 2 (AFTER_TRACKER)
+      if (region == 2)
+	{
+	  min_cut = neg_angle ? 56.0f : 72.0f;
+	  max_cut = neg_angle ? 126.0f : 162.0f;
+	}
+      else
+	{
+	  min_cut	= neg_angle ? 0.0f : 0.0f;
+	  max_cut	= neg_angle ? 0.0f : 0.0f;
+	}
+    }
+  
+  // Apply cuts with buffer
+  if (min_cut > -9000.0f && min_dT > min_cut - buffer && min_dT < max_cut + buffer) {
+    passCRV = false;
+  }
+    
+
+  return passCRV;
+}
+    
+    
+    
+// OPTIMIZED: Lookup table approach for sector cuts
+inline bool pass_sector_crv_time_cut(const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, const std::vector<mu2e::CrvHitInfoMC>& crvcoincsmc, float trkfit_time)
+{
+    constexpr float buffer = 5.0f;
+  bool passCRV = true;
+
+  for (int coinc_index = 0; coinc_index < crvcoincs.size(); coinc_index++)
+    {
+      mu2e::CrvHitInfoReco crvcoinc = crvcoincs.at(coinc_index);
+      mu2e::CrvHitInfoMC crvcoincmc = crvcoincsmc.at(coinc_index);
+      float min_dT = trkfit_time - crvcoinc.time;
+      float z = crvcoincmc.pos.Z();
+      int sectorType = crvcoinc.sectorType;
+      bool neg_angle = crvcoinc.angle < 0;
+      
+      // Determine z-region
+      int region;
+      if (sectorType == 3) {
+	region = (z < -5727.1f) ? 0 : (z < 1500.0f) ? 1 : 2;
+      } else if (sectorType == 1 || sectorType == 2) {
+	region = (z < -6300.0f) ? 0 : (z < 1500.0f) ? 1 : 2;
+      } else if (sectorType == 4 || sectorType == 5) {
+	region = (z < -5727.1f) ? 0 : 1;
+      } else {
+	region = 2;
+      }
+
+    // Define cuts based on sector type, region, and angle
+      float min_cut = -9999.0f, max_cut = -9999.0f;
+
+      if (sectorType == 3) { // T sectors
     if (region == 0) { // BEFORE_ST
       if (neg_angle) {
 	min_cut = (z > -8211.1f) ? -2.0f : 12.0f;
@@ -365,10 +577,10 @@ inline bool coinc_pass_sector_crv_time_cut(mu2e::CrvHitInfoReco& crvcoinc, float
       min_cut = neg_angle ? 8.0f : 10.0f;
       max_cut = neg_angle ? 92.0f : 114.0f;
     } else { // AFTER_TRACKER (region == 2)
-      min_cut = neg_angle ? 34.0f : 96.0f;
+      min_cut = neg_angle ? 14.0f : 96.0f;
       max_cut = neg_angle ? 124.0f : 124.0f;
     }
-  } else if (sectorType == 4 || sectorType == 5) { // EU sectors
+    } else if (sectorType == 4 || sectorType == 5) { // EU sectors
     if (region == 0) { // BEFORE_ST
         min_cut = neg_angle ? -2.0f : -4.0f;
         max_cut = neg_angle ? 106.0f : 116.0f;
@@ -381,99 +593,9 @@ inline bool coinc_pass_sector_crv_time_cut(mu2e::CrvHitInfoReco& crvcoinc, float
     max_cut = neg_angle ? 126.0f : 162.0f;
     }
   }
-  
-  // Apply cuts with buffer
-  if (min_cut > -9000.0f && min_dT > min_cut - buffer && min_dT < max_cut + buffer) {
-    passCRV = false;
-  }
-    
 
-  return passCRV;
-}
-    
-    
-    
-// OPTIMIZED: Lookup table approach for sector cuts
-inline bool pass_sector_crv_time_cut(const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float trkfit_time)
-{
-    constexpr float buffer = 5.0f;
-  bool passCRV = true;
 
-  for (int coinc_index = 0; coinc_index < crvcoincs.size(); coinc_index++)
-  {
-    mu2e::CrvHitInfoReco crvcoinc = crvcoincs.at(coinc_index);
-    float min_dT = trkfit_time - crvcoinc.time;
-    float z = crvcoinc.pos.Z();
-    int sectorType = crvcoinc.sectorType;
-    bool neg_angle = crvcoinc.angle < 0;
-
-    // Determine z-region
-    int region;
-    if (sectorType == 3) {
-      region = (z < -5727.1f) ? 0 : (z < 1500.0f) ? 1 : 2;
-    } else if (sectorType == 1 || sectorType == 2) {
-      region = (z < -6300.0f) ? 0 : (z < 1500.0f) ? 1 : 2;
-    } else if (sectorType == 4 || sectorType == 5) {
-      region = (z < -5727.1f) ? 0 : 1;
-    } else {
-      region = 2;
-    }
-
-    // Define cuts based on sector type, region, and angle
-    float min_cut = -9999.0f, max_cut = -9999.0f;
-
-    if (sectorType == 3) { // T sectors
-      if (region == 0) { // BEFORE_ST
-        if (neg_angle) {
-          min_cut = (z > -8211.1f) ? -2.0f : 12.0f;
-          max_cut = (z > -8211.1f) ? 100.0f : 102.0f;
-        } else {
-          min_cut = 0.0f;
-          max_cut = 94.0f;
-        }
-      } else if (region == 1) { // IN_BETWEEN
-        min_cut = neg_angle ? -10.0f : 8.0f;
-        max_cut = neg_angle ? 134.0f : 118.0f;
-      } else { // AFTER_TRACKER (region == 2)
-        min_cut = 16.0f;
-        max_cut = neg_angle ? 162.0f : 148.0f;
-      }
-    } else if (sectorType == 1) { // R sector
-      if (region == 0) { // BEFORE_ST
-        min_cut = neg_angle ? 8.0f : 24.0f;
-        max_cut = neg_angle ? 92.0f : 74.0f;
-      } else if (region == 1) { // IN_BETWEEN
-        min_cut = neg_angle ? 14.0f : 6.0f;
-        max_cut = neg_angle ? 124.0f : 146.0f;
-      } else { // AFTER_TRACKER (region == 2)
-        min_cut = neg_angle ? 44.0f : 80.0f;
-        max_cut = 146.0f;
-      }
-    } else if (sectorType == 2) { // L sector
-      if (region == 0) { // BEFORE_ST
-        min_cut = neg_angle ? 28.0f : 8.0f;
-        max_cut = neg_angle ? 70.0f : 58.0f;
-      } else if (region == 1) { // IN_BETWEEN
-        min_cut = neg_angle ? 8.0f : 10.0f;
-        max_cut = neg_angle ? 92.0f : 114.0f;
-      } else { // AFTER_TRACKER (region == 2)
-        min_cut = neg_angle ? 34.0f : 96.0f;
-        max_cut = neg_angle ? 124.0f : 124.0f;
-      }
-    } else if (sectorType == 4 || sectorType == 5) { // EU sectors
-      if (region == 0) { // BEFORE_ST
-        min_cut = neg_angle ? -2.0f : -4.0f;
-        max_cut = neg_angle ? 106.0f : 116.0f;
-      }
-      // region 1: no cuts (min_cut and max_cut remain -9999)
-    } else if (sectorType == 6 || sectorType == 9) { // DC sectors
-      // Only relevant in region 2 (AFTER_TRACKER)
-      if (region == 2) {
-      min_cut = neg_angle ? 56.0f : 72.0f;
-      max_cut = neg_angle ? 126.0f : 162.0f;
-      }
-    }
-
+      
     // Apply cuts with buffer
     if (min_cut > -9000.0f && min_dT > min_cut - buffer && min_dT < max_cut + buffer) {
       passCRV = false;
