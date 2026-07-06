@@ -46,7 +46,10 @@
 #include <iomanip>
 #include <fstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <functional>
+#include <sstream>
+#include <set>
 #include <stdexcept>
 
 using namespace mu2e;
@@ -74,7 +77,13 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf,
   float upstream_cut = -1;
   float NST_cut = -1;
   float NOPA_cut = -1;
-  
+
+  // cut name -> JSON spec for configurable variable/operator/value
+  std::unordered_map<std::string, json> trk_cut_specs;
+
+  auto fmt_num = [](double x) {
+    std::ostringstream os; os << std::setprecision(16) << x; return os.str();
+  };
 
   std::vector<std::string> trk_cut_order = {
     "trkqual",
@@ -113,6 +122,20 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf,
       upstream_cut = config.value("cut_upstream", upstream_cut);
       NST_cut = config.value("cut_NST", NST_cut);
       NOPA_cut = config.value("cut_NOPA", NOPA_cut);
+
+      // Optional: configurable cut definitions for df_pass_trk_cuts
+      // "trk_cuts": { "trkqual": {"var":"trkquality","op":">","value_var":"trkqual_cut","label":"pass_trkqual"}, ... }
+      if (config.contains("trk_cuts") && config["trk_cuts"].is_object()) {
+        trk_cut_specs.clear();
+        for (auto it = config["trk_cuts"].begin(); it != config["trk_cuts"].end(); ++it) {
+          if (!it.value().is_object()) {
+            throw std::runtime_error("trk_cuts['" + it.key() + "'] must be an object.");
+          }
+          trk_cut_specs[it.key()] = it.value();
+        }
+    
+
+
       // Optional: configurable order for df_pass_trk_cuts
       // Example in JSON:
 	// "trk_cut_order": ["trkqual","trkpid","nactive","t0err","NST","NOPA","t0"]
@@ -131,7 +154,7 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf,
       std::cerr << "Error parsing cuts JSON '" << jsonName << "': " << e.what()
 		<< ". Using default (permissive) cuts." << std::endl;
     }
-  }
+
   
   // Print chosen cuts (concise)
   std::cout << "Cuts loaded for selection '" << selection << "': "
@@ -483,56 +506,107 @@ df_Nmin1_NST_and_NOPA = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
 
 
 
-
-
-// Build df_pass_trk_cuts with configurable ordering
-ROOT::RDF::RNode trkcuts_node = *df_var_defn;
-
-std::unordered_map<std::string, std::function<ROOT::RDF::RNode(ROOT::RDF::RNode)>> trk_cut_map;
-trk_cut_map["trkqual"] = [](ROOT::RDF::RNode d) {
-  return d.Filter([](float trkquality, float trkqual_cut) -> bool { return trkquality > trkqual_cut; },
-		  {"trkquality", "trkqual_cut"}, {"pass_trkqual"});
- };
-trk_cut_map["trkpid"] = [](ROOT::RDF::RNode d) {
-  return d.Filter([](float trkpid, float trkpid_cut) -> bool { return trkpid > trkpid_cut; },
-                        {"trkpid", "trkpid_cut"}, {"pass_trkpid"});
- };
-trk_cut_map["nactive"] = [](ROOT::RDF::RNode d) {
-        return d.Filter([](int nactive, float nactive_cut) -> bool { return nactive > nactive_cut; },
-                        {"nactive", "nactive_cut"}, {"pass_nactive"});
-    };
-    trk_cut_map["t0err"] = [](ROOT::RDF::RNode d) {
-        return d.Filter([](float t0err, float t0err_cut) -> bool { return t0err < t0err_cut; },
-                        {"t0err", "t0err_cut"}, {"pass_t0err"});
-    };
-    trk_cut_map["NST"] = [](ROOT::RDF::RNode d) {
-        return d.Filter([](int NST, float NST_cut) -> bool { return NST > NST_cut; },
-                        {"NST", "NST_cut"}, {"pass_NST"});
-    };
-    trk_cut_map["NOPA"] = [](ROOT::RDF::RNode d) {
-        return d.Filter([](int NOPA, float NOPA_cut) -> bool {
-                            if (((int) NOPA_cut) < -0.5) return true;
-                            return NOPA == ((int) NOPA_cut);
-                        },
-                        {"NOPA", "NOPA_cut"}, {"pass_NOPA"});
-    };
-    trk_cut_map["t0"] = [](ROOT::RDF::RNode d) {
-        return d.Filter([](float trkfit_time, float demfit_t0_min_cut, float demfit_t0_max_cut) -> bool {
-                            return (trkfit_time > demfit_t0_min_cut) && (trkfit_time < demfit_t0_max_cut);
-                        },
-                        {"trkfit_time", "demfit_t0_min_cut", "demfit_t0_max_cut"}, {"pass_t0"});
-    };
-
-    for (const auto& cut_name : trk_cut_order) {
-        auto it = trk_cut_map.find(cut_name);
-        if (it == trk_cut_map.end()) {
-            throw std::runtime_error("Unknown cut name in trk_cut_order: " + cut_name);
-        }
-        trkcuts_node = it->second(trkcuts_node);
-    }
+ ROOT::RDF::RNode trkcuts_node = *df_var_defn;
  
+ // Allowlist of columns/operators for safety and typo protection
+ const std::unordered_set<std::string> allowed_vars = {
+   "trkquality", "trkpid", "nactive", "t0err", "NST", "NOPA", "trkfit_time",
+   "demfit_t0_min_cut", "demfit_t0_max_cut", "trkqual_cut", "trkpid_cut",
+   "nactive_cut", "t0err_cut", "NST_cut", "NOPA_cut"
+ };
+ const std::unordered_set<std::string> allowed_ops = {"<", "<=", ">", ">=", "==", "!=", "between"};
+ 
+ struct DefaultCut { std::string expr; std::string label; };
+ const std::unordered_map<std::string, DefaultCut> default_cuts = {
+   {"trkqual", {"trkquality > trkqual_cut", "pass_trkqual"}},
+   {"trkpid",  {"trkpid > trkpid_cut", "pass_trkpid"}},
+   {"nactive", {"nactive > nactive_cut", "pass_nactive"}},
+   {"t0err",   {"t0err < t0err_cut", "pass_t0err"}},
+   {"NST",     {"NST > NST_cut", "pass_NST"}},
+   {"NOPA",    {"(((int)NOPA_cut) < -0.5) || (NOPA == ((int)NOPA_cut))", "pass_NOPA"}},
+   {"t0",      {"(trkfit_time > demfit_t0_min_cut) && (trkfit_time < demfit_t0_max_cut)", "pass_t0"}}
+ };
+ 
+ auto build_expr_from_spec = [&](const std::string& cut_name, const json& spec) -> std::pair<std::string,std::string> {
+   if (!spec.contains("var") || !spec["var"].is_string()) {
+     throw std::runtime_error("trk_cuts['" + cut_name + "'] missing string field 'var'");
+   }
+   if (!spec.contains("op") || !spec["op"].is_string()) {
+     throw std::runtime_error("trk_cuts['" + cut_name + "'] missing string field 'op'");  
+   }
 
-    df_pass_trk_cuts = std::make_shared<ROOT::RDF::RNode>(trkcuts_node);
+   std::string var = spec["var"].get<std::string>();
+   std::string op  = spec["op"].get<std::string>();
+   std::string label = spec.value("label", std::string("pass_") + cut_name);
+   if (!allowed_vars.count(var)) {
+     throw std::runtime_error("trk_cuts['" + cut_name + "'].var not allowed: " + var);
+   }
+   if (!allowed_ops.count(op)) {
+     throw std::runtime_error("trk_cuts['" + cut_name + "'].op not supported: " + op);    }
+   const bool allow_any_if_negative = spec.value("allow_any_if_negative", false);
+   const std::string control_var = spec.value("control_var", std::string(var) + "_cut");
+   
+   std::string expr;
+   if (op == "between") {
+     if (!spec.contains("min") || !spec.contains("max")) {
+       throw std::runtime_error("trk_cuts['" + cut_name + "'] with op='between' requires 'min' and 'max'");
+     }
+     const double mn = spec["min"].get<double>();
+     const double mx = spec["max"].get<double>();
+     expr = "(" + var + " > " + fmt_num(mn) + ") && (" + var + " < " + fmt_num(mx) + ")";
+   } else if (allow_any_if_negative) {
+     std::string rhs;
+     if (spec.contains("value_var")) {
+       if (!spec["value_var"].is_string()) {
+	 throw std::runtime_error("trk_cuts['" + cut_name + "'].value_var must be string");
+       }
+       const std::string value_var = spec["value_var"].get<std::string>();
+       if (!allowed_vars.count(value_var)) {
+	 throw std::runtime_error("trk_cuts['" + cut_name + "'].value_var not allowed: " + value_var);
+       }
+        rhs = "((int)" + value_var + ")";
+     } else if (spec.contains("value")) {
+       rhs = fmt_num(spec["value"].get<double>());
+     } else {
+       throw std::runtime_error("trk_cuts['" + cut_name + "'] requires 'value' or 'value_var'");
+     }
+     expr = "(((int)" + control_var + ") < -0.5) || (" + var + " " + op + " " + rhs + ")";
+   } else {
+     std::string rhs;
+     if (spec.contains("value_var")) {
+        if (!spec["value_var"].is_string()) {
+          throw std::runtime_error("trk_cuts['" + cut_name + "'].value_var must be string");
+        }
+        const std::string value_var = spec["value_var"].get<std::string>();
+        if (!allowed_vars.count(value_var)) {
+          throw std::runtime_error("trk_cuts['" + cut_name + "'].value_var not allowed: " + value_var);
+        }
+        rhs = value_var;
+     } else if (spec.contains("value")) {
+       rhs = fmt_num(spec["value"].get<double>());
+     } else {
+       throw std::runtime_error("trk_cuts['" + cut_name + "'] requires 'value' or 'value_var'");
+     }
+      expr = var + " " + op + " " + rhs;
+   }
+   return {expr, label};
+ };
+
+ for (const auto& cut_name : trk_cut_order) {
+   if (!trk_cut_specs.empty() && trk_cut_specs.count(cut_name)) {
+     auto [expr, label] = build_expr_from_spec(cut_name, trk_cut_specs.at(cut_name));
+     trkcuts_node = trkcuts_node.Filter(expr, label);
+     continue;
+    }
+   auto it = default_cuts.find(cut_name);
+   if (it == default_cuts.end()) {
+     throw std::runtime_error("Unknown cut name in trk_cut_order (and no trk_cuts spec): " + cut_name);
+    }
+   trkcuts_node = trkcuts_node.Filter(it->second.expr, it->second.label);
+ }
+ 
+ 
+ df_pass_trk_cuts = std::make_shared<ROOT::RDF::RNode>(trkcuts_node);
 
 
 df_pass_trk_cuts_coinc_time_cuts = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
