@@ -45,175 +45,204 @@
 #include <ctime>
 #include <iomanip>
 #include <fstream>
+#include <unordered_map>
+#include <functional>
+#include <stdexcept>
 
 using namespace mu2e;
 using nlohmann::json;
 
 EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf,
-                     std::string track_Type,
-                     std::string selection)
+			     std::string track_Type,
+			     std::string selection)
 {
-    gErrorIgnoreLevel = kError;
+  gErrorIgnoreLevel = kError;
+  
+  
+  // initial RNode
+  df_root = rootdf;
+  
+  // default cut values
+  float nactive_cut = -1;
+  float demfit_t0_min_cut = -999;
+  float demfit_t0_max_cut = -999;
+  float trkqual_cut = -999;
+  float trkpid_cut = -1;
+  float t0err_cut = 9999;
+  float sig_mom_cut = -1;
+  float ext_mom_cut = -1;
+  float upstream_cut = -1;
+  float NST_cut = -1;
+  float NOPA_cut = -1;
+  
 
-
-    // initial RNode
-    df_root = rootdf;
-
-    // default cut values
-    float nactive_cut = -1;
-    float demfit_t0_min_cut = -999;
-    float demfit_t0_max_cut = -999;
-    float trkqual_cut = -999;
-    float trkpid_cut = -1;
-    float t0err_cut = 9999;
-    float sig_mom_cut = -1;
-    float ext_mom_cut = -1;
-    float upstream_cut = -1;
-    float NST_cut = -1;
-    float NOPA_cut = -1;
-
-    // Build JSON filename and attempt to open
-    std::string jsonName = "../cuts/" + selection + ".json";
-    std::ifstream ifs(jsonName);
-    if (!ifs) {
-        std::cerr << "Warning: could not open cuts JSON file '" << jsonName << "'. Using default (permissive) cuts." << std::endl;
-    } else {
-        try {
-            json j = json::parse(ifs);
-
-            // Allow either top-level object with keys, or an entry keyed by the selection name.
-            json config = j;
-            if (j.contains(selection) && j[selection].is_object()) {
-                config = j[selection];
-            }
-
-            // Read values with defaults (value(key, default))
-            nactive_cut = config.value("cut_nactive", nactive_cut);
-            demfit_t0_min_cut = config.value("cut_demfit_t0_min", demfit_t0_min_cut);
-            demfit_t0_max_cut = config.value("cut_demfit_t0_max", demfit_t0_max_cut);
-            t0err_cut = config.value("cut_t0err", t0err_cut);
-            trkqual_cut = config.value("cut_trkqual", trkqual_cut);
-            trkpid_cut = config.value("cut_trkpid", trkpid_cut);
-            upstream_cut = config.value("cut_upstream", upstream_cut);
-	    NST_cut = config.value("cut_NST", NST_cut);
-	    NOPA_cut = config.value("cut_NOPA", NOPA_cut);
-
-        } catch (const std::exception& e) {
-            std::cerr << "Error parsing cuts JSON '" << jsonName << "': " << e.what()
-                      << ". Using default (permissive) cuts." << std::endl;
-        }
+  std::vector<std::string> trk_cut_order = {
+    "trkqual",
+    "trkpid",
+    "nactive",
+    "t0err",
+    "NST",
+        "NOPA",
+        "t0"
+  };
+  
+  
+    
+  // Build JSON filename and attempt to open
+  std::string jsonName = "../cuts/" + selection + ".json";
+  std::ifstream ifs(jsonName);
+  if (!ifs) {
+    std::cerr << "Warning: could not open cuts JSON file '" << jsonName << "'. Using default (permissive) cuts." << std::endl;
+  } else {
+    try {
+      json j = json::parse(ifs);
+      
+      // Allow either top-level object with keys, or an entry keyed by the selection name.
+      json config = j;
+      if (j.contains(selection) && j[selection].is_object()) {
+	config = j[selection];
+      }
+      
+      // Read values with defaults (value(key, default))
+      nactive_cut = config.value("cut_nactive", nactive_cut);
+      demfit_t0_min_cut = config.value("cut_demfit_t0_min", demfit_t0_min_cut);
+      demfit_t0_max_cut = config.value("cut_demfit_t0_max", demfit_t0_max_cut);
+      t0err_cut = config.value("cut_t0err", t0err_cut);
+      trkqual_cut = config.value("cut_trkqual", trkqual_cut);
+      trkpid_cut = config.value("cut_trkpid", trkpid_cut);
+      upstream_cut = config.value("cut_upstream", upstream_cut);
+      NST_cut = config.value("cut_NST", NST_cut);
+      NOPA_cut = config.value("cut_NOPA", NOPA_cut);
+      // Optional: configurable order for df_pass_trk_cuts
+      // Example in JSON:
+	// "trk_cut_order": ["trkqual","trkpid","nactive","t0err","NST","NOPA","t0"]
+      if (config.contains("trk_cut_order") && config["trk_cut_order"].is_array()) {
+	trk_cut_order.clear();
+	for (const auto& c : config["trk_cut_order"]) {
+	  if (c.is_string()) trk_cut_order.push_back(c.get<std::string>());
+	}
+	
+	if (trk_cut_order.empty()) {
+	  throw std::runtime_error("trk_cut_order is present but empty.");
+	  }
+      }
+      
+    } catch (const std::exception& e) {
+      std::cerr << "Error parsing cuts JSON '" << jsonName << "': " << e.what()
+		<< ". Using default (permissive) cuts." << std::endl;
     }
-
-    // Print chosen cuts (concise)
-    std::cout << "Cuts loaded for selection '" << selection << "': "
-              << "nactive>=" << nactive_cut << ", t0_min=" << demfit_t0_min_cut
-              << ", t0_max=" << demfit_t0_max_cut << ", t0err<" << t0err_cut
-              << ", trkqual>=" << trkqual_cut << ", NST>" << NST_cut << ", NOPA==" << NOPA_cut << std::endl;
-       
-
-    // Determine track pid to request
-    int track_pid = -1;
-    if (track_Type == "muon") track_pid = 13;
-    else if (track_Type == "electron") track_pid = 11;
-
-    // Node for custom cuts: define cut constants on the RDF node
-    df_cuts = std::make_shared<ROOT::RDF::RNode>((*df_root)
+  }
+  
+  // Print chosen cuts (concise)
+  std::cout << "Cuts loaded for selection '" << selection << "': "
+	    << "nactive>=" << nactive_cut << ", t0_min=" << demfit_t0_min_cut
+	    << ", t0_max=" << demfit_t0_max_cut << ", t0err<" << t0err_cut
+	    << ", trkqual>=" << trkqual_cut << ", NST>" << NST_cut << ", NOPA==" << NOPA_cut << std::endl;
+  
+  
+  // Determine track pid to request
+  int track_pid = -1;
+  if (track_Type == "muon") track_pid = 13;
+  else if (track_Type == "electron") track_pid = 11;
+  
+  // Node for custom cuts: define cut constants on the RDF node
+  df_cuts = std::make_shared<ROOT::RDF::RNode>((*df_root)
         .Define("nactive_cut", [nactive_cut] { return nactive_cut; })
-        .Define("demfit_t0_min_cut", [demfit_t0_min_cut] { return demfit_t0_min_cut; })
-        .Define("demfit_t0_max_cut", [demfit_t0_max_cut] { return demfit_t0_max_cut; })
-        .Define("t0err_cut", [t0err_cut] { return t0err_cut; })
-        .Define("trkqual_cut", [trkqual_cut] { return trkqual_cut; })
-        .Define("trkpid_cut", [trkpid_cut] { return trkpid_cut; })
-        .Define("sig_mom_cut", [sig_mom_cut] { return sig_mom_cut; })
-        .Define("ext_mom_cut", [ext_mom_cut] { return ext_mom_cut; })
-        .Define("upstream_cut", [upstream_cut] { return upstream_cut; })
-        .Define("NST_cut", [NST_cut] { return NST_cut; })
-        .Define("NOPA_cut", [NOPA_cut] { return NOPA_cut; })
-        .Define("requested_trkpid", [track_pid] { return track_pid; })
-    );
+					       .Define("demfit_t0_min_cut", [demfit_t0_min_cut] { return demfit_t0_min_cut; })
+					       .Define("demfit_t0_max_cut", [demfit_t0_max_cut] { return demfit_t0_max_cut; })
+					       .Define("t0err_cut", [t0err_cut] { return t0err_cut; })
+					       .Define("trkqual_cut", [trkqual_cut] { return trkqual_cut; })
+					       .Define("trkpid_cut", [trkpid_cut] { return trkpid_cut; })
+					       .Define("sig_mom_cut", [sig_mom_cut] { return sig_mom_cut; })
+					       .Define("ext_mom_cut", [ext_mom_cut] { return ext_mom_cut; })
+					       .Define("upstream_cut", [upstream_cut] { return upstream_cut; })
+					       .Define("NST_cut", [NST_cut] { return NST_cut; })
+					       .Define("NOPA_cut", [NOPA_cut] { return NOPA_cut; })
+					       .Define("requested_trkpid", [track_pid] { return track_pid; })
+					       );
+  
+  
 
-
-
-    df_pass_trigger_bits = std::make_shared<ROOT::RDF::RNode>((*df_cuts)
-                                                      .Filter([](bool trig_cpr_TrkDe_80m70p, bool trig_apr_TrkDe_80m70p, bool trig_tpr_TrkDe_80m70p)-> bool { return trig_cpr_TrkDe_80m70p && trig_tpr_TrkDe_80m70p && trig_apr_TrkDe_80m70p; }, {"trig_cpr_TrkDe_80m70p","trig_apr_TrkDe_80m70p","trig_apr_TrkDe_80m70p"},{"pass trigger bits"}));
-
-    // Build tracksEvent and subsequent filters/nodes (preserve original logic)
-    df_event = std::make_shared<ROOT::RDF::RNode>((*df_pass_trigger_bits)
-        .Define("w", []()->float { return 1.0f; }, {})
-        .Define("event_number", []() { static int current_event = 0; return current_event++; })
-        .Define("tracksEvent",
-            [](const std::vector<std::vector<mu2e::SimInfo>>& trkmcsim,
-               const std::vector<std::vector<mu2e::SurfaceStepInfo>>& trksegsmc,
-               const std::vector<std::vector<mu2e::TrkSegInfo>>& trkSegsInfo,
-               const std::vector<std::vector<mu2e::LoopHelixInfo>>& loopHelixInfo,
-               const ROOT::VecOps::RVec<Int_t>& nhits,
-               const ROOT::VecOps::RVec<Int_t>& nactive,
-               const ROOT::VecOps::RVec<Float_t>& trkqual,
-               const ROOT::VecOps::RVec<Int_t>& trk_status,
-               int event_num,
-               int event_run,
-               int event_subrun,
-               const ROOT::VecOps::RVec<Int_t>& track_pdg,
-               int sectorNumber,
-               const ROOT::VecOps::RVec<Float_t>& track_fitcon,
-               const ROOT::VecOps::RVec<Int_t>& track_nmatactive,
-               const ROOT::VecOps::RVec<Int_t>& track_nnullambig,
-               const ROOT::VecOps::RVec<Float_t>& calo_edep,
-               const ROOT::VecOps::RVec<Float_t>& calo_dt,
-	       const ROOT::VecOps::RVec<Int_t>& trkmc_nstup,
-	       const ROOT::VecOps::RVec<Int_t>& trkmc_nstdown,
-	       const ROOT::VecOps::RVec<Int_t>& trkmc_nipaup,
-	       const ROOT::VecOps::RVec<Int_t>& trkmc_nipadown,
-	       const ROOT::VecOps::RVec<Int_t>& trk_nstup,
-               const ROOT::VecOps::RVec<Int_t>& trk_nstdown,
-               const ROOT::VecOps::RVec<Int_t>& trk_nipaup,
-               const ROOT::VecOps::RVec<Int_t>& trk_nipadown,
-               const ROOT::VecOps::RVec<Bool_t>& trk_opainter,const ROOT::VecOps::RVec<Float_t>& plane_primary_x, const ROOT::VecOps::RVec<Float_t>& plane_primary_y, const ROOT::VecOps::RVec<Float_t>& plane_primary_z, const ROOT::VecOps::RVec<Float_t>& plane_pos_x, const ROOT::VecOps::RVec<Float_t>& plane_pos_y, const ROOT::VecOps::RVec<Float_t>& plane_pos_z
-	       ) -> std::vector<mu2e::TrackEvent> {
-
-                return makeTrackEvent(trkmcsim, trksegsmc, trkSegsInfo, loopHelixInfo,
-                                      nhits, nactive, trkqual, trk_status,
-                                      event_num, event_run, event_subrun, track_pdg,
-                                      sectorNumber, track_fitcon, track_nmatactive,
-                                      track_nnullambig, calo_edep, calo_dt,trkmc_nstup, trkmc_nstdown, trkmc_nipaup, trkmc_nipadown,trk_nstup, trk_nstdown, trk_nipaup, trk_nipadown, trk_opainter);
-            },
-            {"trkmcsim", "trksegsmc", "trksegs", "trksegpars_lh",
-             "trk.nhits", "trk.nactive", "trkqual.result", "trk.status",
-             "event", "run", "subrun", "trk.pdg", "crvsummarymc.sectorNumber",
-             "trk.fitcon", "trk.nmatactive", "trk.nnullambig",
-             "trkcalohit.edep", "trkcalohit.dt","trkmc.nstup","trkmc.nstdown","trkmc.nipaup","trkmc.nipadown","trk.nstup","trk.nstdown","trk.nipaup","trk.nipadown","trk.opainter","crvcoincsmcplane.primary.fCoordinates.fX","crvcoincsmcplane.primary.fCoordinates.fY","crvcoincsmcplane.primary.fCoordinates.fZ","crvcoincsmcplane.pos.fCoordinates.fX","crvcoincsmcplane.pos.fCoordinates.fY","crvcoincsmcplane.pos.fCoordinates.fZ"})
-        .Filter([](const std::vector<mu2e::TrackEvent>& tracksEvent) -> bool { return tracksEvent.size() > 0; },
-                {"tracksEvent"}, {"passEntrance_And_EMinusFit"})
-    );
-
+  df_pass_trigger_bits = std::make_shared<ROOT::RDF::RNode>((*df_cuts)
+							    .Filter([](bool trig_cpr_TrkDe_80m70p, bool trig_apr_TrkDe_80m70p, bool trig_tpr_TrkDe_80m70p)-> bool { return trig_cpr_TrkDe_80m70p && trig_tpr_TrkDe_80m70p && trig_apr_TrkDe_80m70p; }, {"trig_cpr_TrkDe_80m70p","trig_apr_TrkDe_80m70p","trig_apr_TrkDe_80m70p"},{"pass trigger bits"}));
+  
+  // Build tracksEvent and subsequent filters/nodes (preserve original logic)
+  df_event = std::make_shared<ROOT::RDF::RNode>((*df_pass_trigger_bits)
+						.Define("w", []()->float { return 1.0f; }, {})
+						.Define("event_number", []() { static int current_event = 0; return current_event++; })
+						.Define("tracksEvent",
+							[](const std::vector<std::vector<mu2e::SimInfo>>& trkmcsim,
+							   const std::vector<std::vector<mu2e::SurfaceStepInfo>>& trksegsmc,
+							   const std::vector<std::vector<mu2e::TrkSegInfo>>& trkSegsInfo,
+							   const std::vector<std::vector<mu2e::LoopHelixInfo>>& loopHelixInfo,
+							   const ROOT::VecOps::RVec<Int_t>& nhits,
+							   const ROOT::VecOps::RVec<Int_t>& nactive,
+							   const ROOT::VecOps::RVec<Float_t>& trkqual,
+							   const ROOT::VecOps::RVec<Int_t>& trk_status,
+							   int event_num,
+							   int event_run,
+							   int event_subrun,
+							   const ROOT::VecOps::RVec<Int_t>& track_pdg,
+							   int sectorNumber,
+							   const ROOT::VecOps::RVec<Float_t>& track_fitcon,
+							   const ROOT::VecOps::RVec<Int_t>& track_nmatactive,
+							   const ROOT::VecOps::RVec<Int_t>& track_nnullambig,
+							   const ROOT::VecOps::RVec<Float_t>& calo_edep,
+							   const ROOT::VecOps::RVec<Float_t>& calo_dt,
+							   const ROOT::VecOps::RVec<Int_t>& trkmc_nstup,
+							   const ROOT::VecOps::RVec<Int_t>& trkmc_nstdown,
+							   const ROOT::VecOps::RVec<Int_t>& trkmc_nipaup,
+							   const ROOT::VecOps::RVec<Int_t>& trkmc_nipadown,
+							   const ROOT::VecOps::RVec<Int_t>& trk_nstup,
+							   const ROOT::VecOps::RVec<Int_t>& trk_nstdown,
+							   const ROOT::VecOps::RVec<Int_t>& trk_nipaup,
+							   const ROOT::VecOps::RVec<Int_t>& trk_nipadown,
+							   const ROOT::VecOps::RVec<Bool_t>& trk_opainter,const ROOT::VecOps::RVec<Float_t>& plane_primary_x, const ROOT::VecOps::RVec<Float_t>& plane_primary_y, const ROOT::VecOps::RVec<Float_t>& plane_primary_z, const ROOT::VecOps::RVec<Float_t>& plane_pos_x, const ROOT::VecOps::RVec<Float_t>& plane_pos_y, const ROOT::VecOps::RVec<Float_t>& plane_pos_z
+							   ) -> std::vector<mu2e::TrackEvent> {
+							  
+							  return makeTrackEvent(trkmcsim, trksegsmc, trkSegsInfo, loopHelixInfo,
+										nhits, nactive, trkqual, trk_status,
+										event_num, event_run, event_subrun, track_pdg,
+										sectorNumber, track_fitcon, track_nmatactive,
+										track_nnullambig, calo_edep, calo_dt,trkmc_nstup, trkmc_nstdown, trkmc_nipaup, trkmc_nipadown,trk_nstup, trk_nstdown, trk_nipaup, trk_nipadown, trk_opainter);
+							},
+							{"trkmcsim", "trksegsmc", "trksegs", "trksegpars_lh",
+							 "trk.nhits", "trk.nactive", "trkqual.result", "trk.status",
+							 "event", "run", "subrun", "trk.pdg", "crvsummarymc.sectorNumber",
+							 "trk.fitcon", "trk.nmatactive", "trk.nnullambig",
+							 "trkcalohit.edep", "trkcalohit.dt","trkmc.nstup","trkmc.nstdown","trkmc.nipaup","trkmc.nipadown","trk.nstup","trk.nstdown","trk.nipaup","trk.nipadown","trk.opainter","crvcoincsmcplane.primary.fCoordinates.fX","crvcoincsmcplane.primary.fCoordinates.fY","crvcoincsmcplane.primary.fCoordinates.fZ","crvcoincsmcplane.pos.fCoordinates.fX","crvcoincsmcplane.pos.fCoordinates.fY","crvcoincsmcplane.pos.fCoordinates.fZ"})
+						.Filter([](const std::vector<mu2e::TrackEvent>& tracksEvent) -> bool { return tracksEvent.size() > 0; },
+							{"tracksEvent"}, {"passEntrance_And_EMinusFit"})
+						);
+  
     /*
     // Print progress per many events
     df_event->Foreach([](int event_number) {
-        if (event_number % 100000 == 0) std::cout << "Processing event: " << event_number << std::endl;
+    if (event_number % 100000 == 0) std::cout << "Processing event: " << event_number << std::endl;
     }, {"event_number"});
     */
+  
 
-
-    uint64_t total_events = 0;
-    try {
-      std::cout << "B1" << std::endl;
-        // df_root points to the initial RNode (wrapped RDataFrame)                                                                           
+  uint64_t total_events = 0;
+  try {
+    std::cout << "B1" << std::endl;
+    // df_root points to the initial RNode (wrapped RDataFrame)                                                                           
         total_events = df_root->Count().GetValue();
         if (total_events == 0) {
-            std::cerr << "Warning: total event count is 0; percentage progress will be disabled." << std::endl;
+	  std::cerr << "Warning: total event count is 0; percentage progress will be disabled." << std::endl;
         }
-    } catch (const std::exception& e) {
-        std::cerr << "Warning: exception while counting total events: " << e.what()
-                  << ". Percentage progress will be disabled." << std::endl;
-        total_events = 0;
-    } catch (...) {
-        std::cerr << "Warning: unknown exception while counting total events. Percentage progress will be disabled." << std::endl;
-        total_events = 0;
-    }
-
+  } catch (const std::exception& e) {
+    std::cerr << "Warning: exception while counting total events: " << e.what()
+	      << ". Percentage progress will be disabled." << std::endl;
+    total_events = 0;
+  } catch (...) {
+    std::cerr << "Warning: unknown exception while counting total events. Percentage progress will be disabled." << std::endl;
+    total_events = 0;
+  }
+  
     std::cout << "B2" << std::endl;
     
-std::atomic<int> eventCounter(0);
+    std::atomic<int> eventCounter(0);
     int progressPercentage = 5; // Update every 5% of events.     
 #pragma omp parallel for
     for (int i = 0; i < total_events; i++) {
@@ -222,16 +251,16 @@ std::atomic<int> eventCounter(0);
         std::cout << "Processed " << (100 * current / total_events) << "% of events...\n";
       }
     }
-
-
+    
+    
     /*
-    df_pass_trigger_bits = std::make_shared<ROOT::RDF::RNode>((*df_event)
-						      .Filter([](bool trig_cpr_TrkDe_80m70p, bool trig_apr_TrkDe_80m70p, bool trig_tpr_TrkDe_80m70p)-> bool { return trig_cpr_TrkDe_80m70p && trig_tpr_TrkDe_80m70p && trig_apr_TrkDe_80m70p; }, {"trig_cpr_TrkDe_80m70p","trig_apr_TrkDe_80m70p","trig_apr_TrkDe_80m70p"},{"pass trigger bits"}));
+      df_pass_trigger_bits = std::make_shared<ROOT::RDF::RNode>((*df_event)
+      .Filter([](bool trig_cpr_TrkDe_80m70p, bool trig_apr_TrkDe_80m70p, bool trig_tpr_TrkDe_80m70p)-> bool { return trig_cpr_TrkDe_80m70p && trig_tpr_TrkDe_80m70p && trig_apr_TrkDe_80m70p; }, {"trig_cpr_TrkDe_80m70p","trig_apr_TrkDe_80m70p","trig_apr_TrkDe_80m70p"},{"pass trigger bits"}));
     */
     
       // progressive filters and definitions (preserve original RDF pipeline)
     df_pass_upstream = std::make_shared<ROOT::RDF::RNode>((*df_event)
-							    .Define("tracksEvent_pass_upstream", [](const std::vector<mu2e::TrackEvent>& tracksEvent) -> std::vector<mu2e::TrackEvent> {
+							  .Define("tracksEvent_pass_upstream", [](const std::vector<mu2e::TrackEvent>& tracksEvent) -> std::vector<mu2e::TrackEvent> {
             return tracks_pass_upstream(tracksEvent);
         }, {"tracksEvent"})
         .Filter([](const std::vector<mu2e::TrackEvent>& tracksEvent) -> bool { return tracksEvent.size() > 0; },
@@ -341,7 +370,7 @@ std::atomic<int> eventCounter(0);
 						     );
 
     // N-1 filter nodes (preserving logic)
-    df_Nmin1_trkqual = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
+df_Nmin1_trkqual = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
         .Filter([](float trkfit_time, float demfit_t0_min_cut, float demfit_t0_max_cut, float trkquality, float trkqual_cut,
                    float t0err, float t0err_cut, int nactive, float nactive_cut, int NST, float NST_cut, int NOPA, float NOPA_cut,
                    float trkfit_mom_R, float cut_ext_mom) -> bool {
@@ -421,26 +450,26 @@ std::atomic<int> eventCounter(0);
          "nactive", "nactive_cut", "NST","NST_cut","NOPA","NOPA_cut", "trkfit_mom_R", "ext_mom_cut"})
     );
 
-    df_Nmin1_NOPA = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
-	   .Filter([](float trkfit_time, float demfit_t0_min_cut, float demfit_t0_max_cut, float trkquality, float trkqual_cut,
-		      float t0err, float t0err_cut, int nactive, float nactive_cut, int NST, float NST_cut, int NOPA, float NOPA_cut,
-                   float trkfit_mom_R, float cut_ext_mom) -> bool {
+df_Nmin1_NOPA = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
+						   .Filter([](float trkfit_time, float demfit_t0_min_cut, float demfit_t0_max_cut, float trkquality, float trkqual_cut,
+							      float t0err, float t0err_cut, int nactive, float nactive_cut, int NST, float NST_cut, int NOPA, float NOPA_cut,
+							      float trkfit_mom_R, float cut_ext_mom) -> bool {
+						     
+						     
+						     bool passFirst = (trkquality > trkqual_cut) && (trkfit_time > demfit_t0_min_cut && trkfit_time < demfit_t0_max_cut) &&
+						       (t0err < t0err_cut) && (nactive > nactive_cut) && (NST > NST_cut);
+						     
+						     bool passMom = (cut_ext_mom < 0.5) && (trkfit_mom_R > 85 && trkfit_mom_R < 200);
+						     return passFirst && passMom;
+						   },
+							   {"trkfit_time", "demfit_t0_min_cut", "demfit_t0_max_cut", "trkquality", "trkqual_cut", "t0err", "t0err_cut",
+							    "nactive", "nactive_cut", "NST","NST_cut","NOPA","NOPA_cut", "trkfit_mom_R", "ext_mom_cut"})
+						   );
 
-
-            bool passFirst = (trkquality > trkqual_cut) && (trkfit_time > demfit_t0_min_cut && trkfit_time < demfit_t0_max_cut) &&
-	      (t0err < t0err_cut) && (nactive > nactive_cut) && (NST > NST_cut);
-
-            bool passMom = (cut_ext_mom < 0.5) && (trkfit_mom_R > 85 && trkfit_mom_R < 200);
-            return passFirst && passMom;
-        },
-{"trkfit_time", "demfit_t0_min_cut", "demfit_t0_max_cut", "trkquality", "trkqual_cut", "t0err", "t0err_cut",
-         "nactive", "nactive_cut", "NST","NST_cut","NOPA","NOPA_cut", "trkfit_mom_R", "ext_mom_cut"})
-    );
-
-    df_Nmin1_NST_and_NOPA = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
-	  .Filter([](float trkfit_time, float demfit_t0_min_cut, float demfit_t0_max_cut, float trkquality, float trkqual_cut,
-		     float t0err, float t0err_cut, int nactive, float nactive_cut, int NST, float NST_cut, int NOPA, float NOPA_cut,
-                   float trkfit_mom_R, float cut_ext_mom) -> bool {
+df_Nmin1_NST_and_NOPA = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
+							   .Filter([](float trkfit_time, float demfit_t0_min_cut, float demfit_t0_max_cut, float trkquality, float trkqual_cut,
+								      float t0err, float t0err_cut, int nactive, float nactive_cut, int NST, float NST_cut, int NOPA, float NOPA_cut,
+								      float trkfit_mom_R, float cut_ext_mom) -> bool {
 
             bool passFirst = (trkquality > trkqual_cut) && (trkfit_time > demfit_t0_min_cut && trkfit_time < demfit_t0_max_cut) &&
 	      (t0err < t0err_cut) && (nactive > nactive_cut); 
@@ -448,29 +477,63 @@ std::atomic<int> eventCounter(0);
             bool passMom = (cut_ext_mom < 0.5) && (trkfit_mom_R > 85 && trkfit_mom_R < 200);
             return passFirst && passMom;
         },
-{"trkfit_time", "demfit_t0_min_cut", "demfit_t0_max_cut", "trkquality", "trkqual_cut", "t0err", "t0err_cut",
- "nactive", "nactive_cut", "NST","NST_cut","NOPA","NOPA_cut", "trkfit_mom_R", "ext_mom_cut"})
+		  {"trkfit_time", "demfit_t0_min_cut", "demfit_t0_max_cut", "trkquality", "trkqual_cut", "t0err", "t0err_cut",
+		   "nactive", "nactive_cut", "NST","NST_cut","NOPA","NOPA_cut", "trkfit_mom_R", "ext_mom_cut"})
 							       );
 
-    df_pass_trk_cuts = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
-							  .Filter([](float trkquality, float trkqual_cut) -> bool { return trkquality > trkqual_cut; }, {"trkquality", "trkqual_cut"}, {"pass_trkqual"})
-							  .Filter([](float trkpid, float trkpid_cut) -> bool { return trkpid > trkpid_cut; }, {"trkpid","trkpid_cut"},{"pass_trkpid"})
-							  .Filter([](int nactive, float nactive_cut) -> bool { return nactive > nactive_cut; }, {"nactive", "nactive_cut"}, {"pass_nactive"})
-							  .Filter([](float t0err, float t0err_cut) -> bool { return t0err < t0err_cut; }, {"t0err", "t0err_cut"}, {"pass_t0err"})
-							  // NST
-							  // NOPA
-							  .Filter([](int NST, float NST_cut) -> bool { return NST > NST_cut; }, {"NST", "NST_cut"}, {"pass_NST"})
-							  .Filter([](int NOPA, float NOPA_cut) -> bool {
-							    if (((int) NOPA_cut) < -0.5)
-							      return true;
-							    else
-							      return NOPA == ((int) NOPA_cut);
-							  }, {"NOPA", "NOPA_cut"}, {"pass_NOPA"})
-							  .Filter([](float trkfit_time, float demfit_t0_min_cut, float demfit_t0_max_cut) -> bool {
-  return (trkfit_time > demfit_t0_min_cut)&& (trkfit_time < demfit_t0_max_cut);
- }, {"trkfit_time", "demfit_t0_min_cut", "demfit_t0_max_cut"}, {"pass_t0"})
 
-							  );
+
+
+
+// Build df_pass_trk_cuts with configurable ordering
+ROOT::RDF::RNode trkcuts_node = *df_var_defn;
+
+std::unordered_map<std::string, std::function<ROOT::RDF::RNode(ROOT::RDF::RNode)>> trk_cut_map;
+trk_cut_map["trkqual"] = [](ROOT::RDF::RNode d) {
+  return d.Filter([](float trkquality, float trkqual_cut) -> bool { return trkquality > trkqual_cut; },
+		  {"trkquality", "trkqual_cut"}, {"pass_trkqual"});
+ };
+trk_cut_map["trkpid"] = [](ROOT::RDF::RNode d) {
+  return d.Filter([](float trkpid, float trkpid_cut) -> bool { return trkpid > trkpid_cut; },
+                        {"trkpid", "trkpid_cut"}, {"pass_trkpid"});
+ };
+trk_cut_map["nactive"] = [](ROOT::RDF::RNode d) {
+        return d.Filter([](int nactive, float nactive_cut) -> bool { return nactive > nactive_cut; },
+                        {"nactive", "nactive_cut"}, {"pass_nactive"});
+    };
+    trk_cut_map["t0err"] = [](ROOT::RDF::RNode d) {
+        return d.Filter([](float t0err, float t0err_cut) -> bool { return t0err < t0err_cut; },
+                        {"t0err", "t0err_cut"}, {"pass_t0err"});
+    };
+    trk_cut_map["NST"] = [](ROOT::RDF::RNode d) {
+        return d.Filter([](int NST, float NST_cut) -> bool { return NST > NST_cut; },
+                        {"NST", "NST_cut"}, {"pass_NST"});
+    };
+    trk_cut_map["NOPA"] = [](ROOT::RDF::RNode d) {
+        return d.Filter([](int NOPA, float NOPA_cut) -> bool {
+                            if (((int) NOPA_cut) < -0.5) return true;
+                            return NOPA == ((int) NOPA_cut);
+                        },
+                        {"NOPA", "NOPA_cut"}, {"pass_NOPA"});
+    };
+    trk_cut_map["t0"] = [](ROOT::RDF::RNode d) {
+        return d.Filter([](float trkfit_time, float demfit_t0_min_cut, float demfit_t0_max_cut) -> bool {
+                            return (trkfit_time > demfit_t0_min_cut) && (trkfit_time < demfit_t0_max_cut);
+                        },
+                        {"trkfit_time", "demfit_t0_min_cut", "demfit_t0_max_cut"}, {"pass_t0"});
+    };
+
+    for (const auto& cut_name : trk_cut_order) {
+        auto it = trk_cut_map.find(cut_name);
+        if (it == trk_cut_map.end()) {
+            throw std::runtime_error("Unknown cut name in trk_cut_order: " + cut_name);
+        }
+        trkcuts_node = it->second(trkcuts_node);
+    }
+ 
+
+    df_pass_trk_cuts = std::make_shared<ROOT::RDF::RNode>(trkcuts_node);
+
 
 df_pass_trk_cuts_coinc_time_cuts = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
                                                                      .Filter([](float trkquality, float trkqual_cut) -> bool { return trkquality > trkqual_cut; }, {"trkquality", "trkqual_cut"}, {"pass_trkqual"})
