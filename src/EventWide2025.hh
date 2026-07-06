@@ -24,6 +24,7 @@ public:
   std::shared_ptr<ROOT::RDF::RNode> df_root_range;
   std::shared_ptr<ROOT::RDF::RNode> df_cuts;
   std::shared_ptr<ROOT::RDF::RNode> df_event;
+  std::shared_ptr<ROOT::RDF::RNode> df_pass_trigger_bits;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_upstream;
   std::shared_ptr<ROOT::RDF::RNode> df_var_defn;
   std::shared_ptr<ROOT::RDF::RNode> df_goodRunSubrun;

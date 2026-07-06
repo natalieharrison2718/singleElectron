@@ -132,8 +132,13 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf,
         .Define("requested_trkpid", [track_pid] { return track_pid; })
     );
 
+
+
+    df_pass_trigger_bits = std::make_shared<ROOT::RDF::RNode>((*df_cuts)
+                                                      .Filter([](bool trig_cpr_TrkDe_80m70p, bool trig_apr_TrkDe_80m70p, bool trig_tpr_TrkDe_80m70p)-> bool { return trig_cpr_TrkDe_80m70p && trig_tpr_TrkDe_80m70p && trig_apr_TrkDe_80m70p; }, {"trig_cpr_TrkDe_80m70p","trig_apr_TrkDe_80m70p","trig_apr_TrkDe_80m70p"},{"pass trigger bits"}));
+
     // Build tracksEvent and subsequent filters/nodes (preserve original logic)
-    df_event = std::make_shared<ROOT::RDF::RNode>((*df_cuts)
+    df_event = std::make_shared<ROOT::RDF::RNode>((*df_pass_trigger_bits)
         .Define("w", []()->float { return 1.0f; }, {})
         .Define("event_number", []() { static int current_event = 0; return current_event++; })
         .Define("tracksEvent",
@@ -163,7 +168,8 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf,
                const ROOT::VecOps::RVec<Int_t>& trk_nstdown,
                const ROOT::VecOps::RVec<Int_t>& trk_nipaup,
                const ROOT::VecOps::RVec<Int_t>& trk_nipadown,
-               const ROOT::VecOps::RVec<Bool_t>& trk_opainter,const ROOT::VecOps::RVec<Float_t>& plane_primary_x, const ROOT::VecOps::RVec<Float_t>& plane_primary_y, const ROOT::VecOps::RVec<Float_t>& plane_primary_z, const ROOT::VecOps::RVec<Float_t>& plane_pos_x, const ROOT::VecOps::RVec<Float_t>& plane_pos_y, const ROOT::VecOps::RVec<Float_t>& plane_pos_z) -> std::vector<mu2e::TrackEvent> {
+               const ROOT::VecOps::RVec<Bool_t>& trk_opainter,const ROOT::VecOps::RVec<Float_t>& plane_primary_x, const ROOT::VecOps::RVec<Float_t>& plane_primary_y, const ROOT::VecOps::RVec<Float_t>& plane_primary_z, const ROOT::VecOps::RVec<Float_t>& plane_pos_x, const ROOT::VecOps::RVec<Float_t>& plane_pos_y, const ROOT::VecOps::RVec<Float_t>& plane_pos_z
+	       ) -> std::vector<mu2e::TrackEvent> {
 
                 return makeTrackEvent(trkmcsim, trksegsmc, trkSegsInfo, loopHelixInfo,
                                       nhits, nactive, trkqual, trk_status,
@@ -216,6 +222,12 @@ std::atomic<int> eventCounter(0);
         std::cout << "Processed " << (100 * current / total_events) << "% of events...\n";
       }
     }
+
+
+    /*
+    df_pass_trigger_bits = std::make_shared<ROOT::RDF::RNode>((*df_event)
+						      .Filter([](bool trig_cpr_TrkDe_80m70p, bool trig_apr_TrkDe_80m70p, bool trig_tpr_TrkDe_80m70p)-> bool { return trig_cpr_TrkDe_80m70p && trig_tpr_TrkDe_80m70p && trig_apr_TrkDe_80m70p; }, {"trig_cpr_TrkDe_80m70p","trig_apr_TrkDe_80m70p","trig_apr_TrkDe_80m70p"},{"pass trigger bits"}));
+    */
     
       // progressive filters and definitions (preserve original RDF pipeline)
     df_pass_upstream = std::make_shared<ROOT::RDF::RNode>((*df_event)
@@ -442,21 +454,22 @@ std::atomic<int> eventCounter(0);
 
     df_pass_trk_cuts = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
 							  .Filter([](float trkquality, float trkqual_cut) -> bool { return trkquality > trkqual_cut; }, {"trkquality", "trkqual_cut"}, {"pass_trkqual"})
-							  .Filter([](float trkfit_time, float demfit_t0_min_cut, float demfit_t0_max_cut) -> bool {
-							    return (trkfit_time > demfit_t0_min_cut) && (trkfit_time < demfit_t0_max_cut);
-							  }, {"trkfit_time", "demfit_t0_min_cut", "demfit_t0_max_cut"}, {"pass_t0"})
-							  .Filter([](float t0err, float t0err_cut) -> bool { return t0err < t0err_cut; }, {"t0err", "t0err_cut"}, {"pass_t0err"})
+							  .Filter([](float trkpid, float trkpid_cut) -> bool { return trkpid > trkpid_cut; }, {"trkpid","trkpid_cut"},{"pass_trkpid"})
 							  .Filter([](int nactive, float nactive_cut) -> bool { return nactive > nactive_cut; }, {"nactive", "nactive_cut"}, {"pass_nactive"})
+							  .Filter([](float t0err, float t0err_cut) -> bool { return t0err < t0err_cut; }, {"t0err", "t0err_cut"}, {"pass_t0err"})
 							  // NST
 							  // NOPA
 							  .Filter([](int NST, float NST_cut) -> bool { return NST > NST_cut; }, {"NST", "NST_cut"}, {"pass_NST"})
 							  .Filter([](int NOPA, float NOPA_cut) -> bool {
-							    
 							    if (((int) NOPA_cut) < -0.5)
 							      return true;
 							    else
 							      return NOPA == ((int) NOPA_cut);
 							  }, {"NOPA", "NOPA_cut"}, {"pass_NOPA"})
+							  .Filter([](float trkfit_time, float demfit_t0_min_cut, float demfit_t0_max_cut) -> bool {
+  return (trkfit_time > demfit_t0_min_cut)&& (trkfit_time < demfit_t0_max_cut);
+ }, {"trkfit_time", "demfit_t0_min_cut", "demfit_t0_max_cut"}, {"pass_t0"})
+
 							  );
 
 df_pass_trk_cuts_coinc_time_cuts = std::make_shared<ROOT::RDF::RNode>((*df_var_defn)
