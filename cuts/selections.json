@@ -1,0 +1,34 @@
+{
+  "selection": "SU2020b",
+  "cut_nactive": 20,
+  "cut_lh_maxr_min": 0,
+  "cut_lh_maxr_max": 10000,
+  "cut_d0": 10000,
+  "cut_t0err": 0.9,
+  "cut_min_tandip": 0.5,
+  "cut_max_tandip": 0.95,
+  "cut_trkqual": 0.2,
+  "cut_trkpid": 0.67,
+  "cut_upstream": 0,
+  "cut_sig_mom": 0,
+  "cut_ext_mom": 0,
+  "cut_mc_momentum_front_end_diff": 2,
+  "cut_goodmomres": 0.25
+  "trk_cut_order": ["trkqual", "trkpid", "nactive", "t0err", "NST", "NOPA", "t0"],
+  "trk_cuts": {
+    "trkqual": { "var": "trkquality", "op": ">", "value_var": "trkqual_cut", "label": "pass_trkqual" },
+    "trkpid":  { "var": "trkpid",     "op": ">", "value_var": "trkpid_cut",  "label": "pass_trkpid"  },
+    "nactive": { "var": "nactive",    "op": ">", "value_var": "nactive_cut", "label": "pass_nactive" },
+    "t0err":   { "var": "t0err",      "op": "<", "value_var": "t0err_cut",   "label": "pass_t0err"   },
+    "NST":     { "var": "NST",        "op": ">", "value_var": "NST_cut",     "label": "pass_NST"     },
+    "NOPA": {
+      "var": "NOPA",
+      "op": "==",
+      "value_var": "NOPA_cut",
+      "allow_any_if_negative": true,
+      "control_var": "NOPA_cut",
+      "label": "pass_NOPA"
+    },
+    "t0": { "var": "trkfit_time", "op": "between", "min": 640, "max": 1650, "label": "pass_t0" }
+  }
+}
