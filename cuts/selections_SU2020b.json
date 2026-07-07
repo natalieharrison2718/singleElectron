@@ -1,0 +1,29 @@
+{
+  "selection": "SU2020b",
+  "cut_nactive": 20,
+  "cut_lh_maxr_min": 0,
+  "cut_lh_maxr_max": 680,
+  "cut_d0": 100,
+  "cut_t0err": 0.9,
+  "cut_min_tandip": 0.5,
+  "cut_max_tandip": 1,
+  "cut_trkqual": 0.2,
+  "cut_trkpid": 0,
+  "cut_upstream": 0,
+  "cut_sig_mom": 0,
+  "cut_ext_mom": 0,
+  "cut_demfit_t0_min": 640,
+  "cut_demfit_t0_max": 1650,
+  "cut_mc_momentum_front_end_diff": 2,
+  "cut_goodmomres": 0.25,
+  "trk_cut_order": ["trkqual", "nactive", "t0err", "NST", "NOPA", "t0"],
+  "trk_cuts": {
+    "trkqual": { "var": "trkquality", "op": ">", "value_var": "trkqual_cut", "label": "pass_trkqual" },
+    "t0": { "var": "trkfit_time", "op": "between", "min": "demfit_t0_min_cut", "max": "demfit_t0_max_cut", "label": "pass_t0" },
+    "t0err":   { "var": "t0err",      "op": "<", "value_var": "t0err_cut",   "label": "pass_t0err"   },
+    "nactive": { "var": "nactive",    "op": ">", "value_var": "nactive_cut", "label": "pass_nactive" },
+    "d0":   { "var": "lh_d0",      "op": "<", "value_var": "lh_d0_cut",   "label": "pass_d0"   },
+    "tandip":   { "var": "lh_tandip",    "op": "between", "min": "tandip_min_cut", "max": "tandip_max_cut", "label": "pass_tandip"},
+    "maxr":   { "var": "lh_maxr",      "op": "between", "min": "lh_maxr_min_cut", "max": "lh_maxr_max_cut",   "label": "pass_maxr"   }
+  }
+}
