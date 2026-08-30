@@ -51,12 +51,22 @@ int main(int argc, char* argv[])
   std::cout << "Selection is: " << selection << std::endl;
   
   // allows multipule threads;
-  int nthreads = std::thread::hardware_concurrency();
+  unsigned int nthreads = std::thread::hardware_concurrency();
+  if (nthreads == 0) nthreads = 1;
+  // Optional override:
+  //   export SE_NTHREADS=8
+  if (const char* env_p = std::getenv("SE_NTHREADS")) {
+    int parsed = std::atoi(env_p);
+    if (parsed > 0) nthreads = static_cast<unsigned int>(parsed);
+  }
+  std::cout << "Using ROOT implicit MT threads: " << nthreads << std::endl;
   ROOT::EnableImplicitMT(nthreads);  // if you us Range, you must disable this
   
   std::map<std::string, std::shared_ptr<ROOT::RDF::RNode> EventWide2025::*> dataFrameMap;
+  dataFrameMap["all"] = nullptr;
+  dataFrameMap["all2"] = nullptr;
   
-  std::vector<std::string> branchList = {"trkfit_mom_R","trkfit_time","t0err","nactive","nhits","lh_maxr","lh_d0","lh_tandip","trkquality","fitcon","calo_E","calo_dt","calo_E_over_tracker_p","crvcoincs_reco","crvcoincs_mc","pdg_parent","pdg_child","event_num","event_subrun","sector_number","pdg_parent_mom","plane_pos_x","plane_pos_y","plane_pos_z","plane_primary_x","plane_primary_y","plane_primary_z","trigger_crvcoinc","min_dT","absolute_min_dT","vetoed_coincs_standard","vetoed_coincs_sector"};
+  std::vector<std::string> branchList = {"trkfit_mom_R","trkfit_time","t0err","nactive","nhits","lh_maxr","lh_d0","lh_tandip","trkquality","fitcon","calo_E","calo_dt","calo_E_over_tracker_p","crvcoincs_reco","crvcoincs_mc","pdg_parent","pdg_child","event_num","event_subrun","sector_number","pdg_parent_mom","plane_pos_x","plane_pos_y","plane_pos_z","plane_primary_x","plane_primary_y","plane_primary_z","trigger_crvcoinc","min_dT","absolute_min_dT","vetoed_coincs_standard","vetoed_coincs_sector","trkpid_score"};
 
 
   std::string noCut = "none";
@@ -86,19 +96,6 @@ int main(int argc, char* argv[])
 
   TChain chain("EventNtuple/ntuple");
 
-  /*
-  std::ifstream infile(input.c_str());
-
- 
-  std::string filename;
-
-  while (std::getline(infile, filename)) {
-    if (!filename.empty()) {
-        chain.Add(filename.c_str());
-    }
-  }
-
-  */
 
   std::vector<std::string> filenames; // Vector to store filenames
   std::ifstream infile(input.c_str());
@@ -110,9 +107,12 @@ int main(int argc, char* argv[])
     }
   }
 
-#pragma omp parallel for
-  for (size_t i = 0; i < filenames.size(); i++) {
-    chain.Add(filenames[i].c_str());
+
+
+  filenames.shrink_to_fit();
+  
+  for (const auto& f : filenames) {
+    chain.Add(f.c_str());
   }
   
   
@@ -122,7 +122,7 @@ int main(int argc, char* argv[])
   }
   
   ROOT::RDataFrame d(chain);
-  //  auto dRange = d.Range(100000); // only if you want to run a subset of events. Must turn off multithreading to use this. 
+  //auto dRange = d.Range(100000); // only if you want to run a subset of events. Must turn off multithreading to use this. 
 
   std::shared_ptr<ROOT::RDF::RNode> df = std::make_shared<ROOT::RDF::RNode>(d); 
   std::string outDir="../output_dir";//argv[optind++]; 
@@ -182,12 +182,12 @@ int main(int argc, char* argv[])
   std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
   auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - begin).count();
   if (elapsed_ms > 0) {
-    std::cout << "\t\t" << elapsed_ms << " ms, " << (static_cast<double>(nevents) / static_cast<double>(elapsed_ms)) << " kHz" << std::endl;
+    std::cout << "\t\t" << elapsed_ms << " ms" << std::endl;
   } else {
     std::cout << "\t\t" << elapsed_ms << " ms, rate N/A" << std::endl;
   }
   auto report =  (a.*(dataFrameMap["all2"]))->Report();
-  std::cout << "processed " << nevents << " events" << std::endl;
+  std::cout << "Selection pipeline finished." << std::endl;
 
 
   /*
