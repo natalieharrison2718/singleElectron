@@ -17,6 +17,7 @@ public:
   
   // Different nodes
   std::shared_ptr<ROOT::RDF::RNode> df_root;
+  std::shared_ptr<ROOT::RDF::RNode> df_pass_crv;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_trk_cuts;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_trk_cuts_coinc_cuts;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_trk_cuts_coinc_time_cuts;
@@ -25,7 +26,12 @@ public:
   std::shared_ptr<ROOT::RDF::RNode> df_cuts;
   std::shared_ptr<ROOT::RDF::RNode> df_event;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_trigger_bits;
-  std::shared_ptr<ROOT::RDF::RNode> df_pass_upstream;
+  std::shared_ptr<ROOT::RDF::RNode> df_pass_upstream_veto;
+  std::shared_ptr<ROOT::RDF::RNode> df_pass_downstream;
+  std::shared_ptr<ROOT::RDF::RNode> df_pass_charge;
+  std::shared_ptr<ROOT::RDF::RNode> df_pass_entrance;
+  std::shared_ptr<ROOT::RDF::RNode> df_is_electron;
+  std::shared_ptr<ROOT::RDF::RNode> df_pass_multitrk_veto;
   std::shared_ptr<ROOT::RDF::RNode> df_var_defn;
   std::shared_ptr<ROOT::RDF::RNode> df_goodRunSubrun;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_trkpid;

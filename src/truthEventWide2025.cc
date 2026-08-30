@@ -455,7 +455,8 @@ truthEventWide2025::truthEventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf,
        }
        const std::string value_var = spec["value_var"].get<std::string>();
        if (!allowed_vars.count(value_var)) {
-	 throw std::runtime_error("trk_cuts['" + cut_name + "'].value_var not allowed: " + value_var);
+
+       throw std::runtime_error("trk_cuts['" + cut_name + "'].value_var not allowed: " + value_var);
        }
         rhs = "((int)" + value_var + ")";
      } else if (spec.contains("value")) {
@@ -474,7 +475,8 @@ truthEventWide2025::truthEventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf,
         if (!allowed_vars.count(value_var)) {
           throw std::runtime_error("trk_cuts['" + cut_name + "'].value_var not allowed: " + value_var);
         }
-        rhs = value_var;
+
+	rhs = value_var;
      } else if (spec.contains("value")) {
        rhs = fmt_num(spec["value"].get<double>());
      } else {
@@ -538,6 +540,13 @@ df_pass_trk_cuts_coinc_time_cuts = std::make_shared<ROOT::RDF::RNode>((*df_pass_
 
                                                                      },
                                                                        {"crvcoincs_reco","trkfit_time"},{"pass crv start and end time cuts"})
+								      .Filter([](const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, mu2e::CrvHitInfoReco crvcoinc, std::vector<mu2e::CrvHitInfoMC>& crvcoincsmc, float trkfit_time) -> bool {
+                                                                        if (crvcoincs.size() == 0)
+                                                                          return true;
+                                                                        else
+                                                                          return pass_sector_crv_time_cut_standard(crvcoincs,trkfit_time);
+                                                                      },{"crvcoincs_reco","trigger_crvcoinc","crvcoincs_mc","trkfit_time"},{"pass crv timing"})
+
                                                                      );
 
 

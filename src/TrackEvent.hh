@@ -10,10 +10,21 @@ namespace mu2e {
     
   public:
 
+    int m_no_multi_trk_veto;
+    void set_no_multi_trk_veto(int no_multi_trk_veto) { m_no_multi_trk_veto = no_multi_trk_veto; }
+    int get_no_multi_trk_veto() const { return m_no_multi_trk_veto; }
+    
     float m_min_dT;
     void set_min_dT(float min_dT) { m_min_dT = min_dT; }
     float get_min_dT() const { return m_min_dT; }
 
+    int m_track_pdg;
+    void set_track_pdg(int track_pdg) { m_track_pdg = track_pdg; }
+    int get_track_pdg() const { return m_track_pdg; }
+
+    int m_pass_entrance;
+    void set_pass_entrance(int pass_entrance) { m_pass_entrance = pass_entrance; }
+    int get_pass_entrance() const { return m_pass_entrance; }
 
     float m_absolute_min_dT;
     void set_absolute_min_dT(float absolute_min_dT) { m_absolute_min_dT = absolute_min_dT; }
@@ -255,6 +266,11 @@ namespace mu2e {
     int m_upstream = -1;
     void set_upstream(int upstream) { m_upstream = upstream; }
     int get_upstream() const { return m_upstream; }
+
+
+    int m_upstream_veto = -1;
+    void set_upstream_veto(int upstream_veto) { m_upstream_veto = upstream_veto; }
+    int get_upstream_veto() const { return m_upstream_veto; }
     
     // siminfo
     int m_sim_matched_hits = -1;
@@ -439,6 +455,11 @@ namespace mu2e {
     int m_crv_pass = -1;
     void set_crv_pass(int crv_pass) { m_crv_pass = crv_pass; }
     int get_crv_pass() const { return m_crv_pass; }
+
+    bool m_passCRV = false;
+    void set_passCRV(bool passCRV) { m_passCRV = passCRV; }
+    bool get_passCRV() const { return m_passCRV; }
+    
     
     // calo
     float m_calo_dt = -999;
