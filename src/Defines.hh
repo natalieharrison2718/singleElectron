@@ -41,6 +41,8 @@ enum class TrackDirection {
     Unknown
 };
 
+
+
 static inline bool is_upstream_python_like_mid(const std::vector<mu2e::TrkSegInfo>& trkSegInfo)
 {
     for (const auto& seg : trkSegInfo) {
@@ -134,13 +136,66 @@ static inline float earliest_tt_front_time(const std::vector<mu2e::TrkSegInfo>& 
     return found ? tmin : std::numeric_limits<float>::quiet_NaN();
 }
 
-std::vector<bool> compute_no_multi_trk_veto_per_track(
+
+static inline std::vector<bool> compute_no_multi_trk_veto_per_track(
     const std::vector<std::vector<mu2e::TrkSegInfo>>& trkSegsInfo,
-    const ROOT::VecOps::RVec<Int_t>& track_pdg,
-    const ROOT::VecOps::RVec<Int_t>& trk_status,
-    const ROOT::VecOps::RVec<Int_t>& track_goodfit,
-    bool is_minus_sign_analysis,
-    float dt_threshold_ns);
+    const ROOT::VecOps::RVec<Int_t>& track_pdg,         // FitPDG equivalent
+    const ROOT::VecOps::RVec<Int_t>& trk_status,        // IsGood part 1
+    const ROOT::VecOps::RVec<Float_t>& track_goodfit,   // IsGood part 2 (!=0)
+    bool is_minus_sign_analysis = true,                 // match your pipeline behavior
+    float dt_threshold_ns = 150.0f)
+{
+    const size_t n = trkSegsInfo.size();
+    std::vector<bool> pass(n, true);
+
+    // Match your existing policy: no multi-track veto in plus mode
+    if (!is_minus_sign_analysis) return pass;
+
+    if (track_pdg.size() < n || trk_status.size() < n || track_goodfit.size() < n) {
+        return pass; // safe fallback
+    }
+
+    std::vector<TrackDirection> dir(n, TrackDirection::Unknown);
+    std::vector<float> tfront(n, std::numeric_limits<float>::quiet_NaN());
+    std::vector<bool> is_good(n, false);
+    std::vector<bool> alt_ele(n, false); // abs(FitPDG)==11 && PZFront()>0
+
+    for (size_t i = 0; i < n; ++i) {
+        dir[i] = classify_track_direction_tt_front_earliest(trkSegsInfo[i]);
+        tfront[i] = earliest_tt_front_time(trkSegsInfo[i]);
+        const bool valid_time = std::isfinite(tfront[i]);
+
+        is_good[i] = (trk_status[i] >= 0) && (track_goodfit[i] != 0.0f) && valid_time;
+        alt_ele[i] = (std::abs(track_pdg[i]) == 11) && (dir[i] == TrackDirection::Downstream);
+    }
+
+    for (size_t itrk = 0; itrk < n; ++itrk) {
+        // If main track itself is not "good", leave as pass (same practical behavior as skipping)
+        if (!is_good[itrk]) {
+            pass[itrk] = true;
+            continue;
+        }
+
+        bool multi_trk = true;
+
+        for (size_t i = 0; i < n; ++i) {
+            if (i == itrk) continue;          // skip self
+            if (!is_good[i]) continue;        // alt_trk->IsGood()
+
+            // other_hel is disabled in your reference snippet: false && ...
+            // so only alt_ele branch applies
+            if (alt_ele[i]) {
+                const float dt = tfront[itrk] - tfront[i];
+                multi_trk &= (std::fabs(dt) > dt_threshold_ns);
+                if (!multi_trk) break; // early exit once vetoed
+            }
+        }
+
+        pass[itrk] = multi_trk; // true = pass, false = veto
+    }
+
+    return pass;
+}
 
 std::vector<bool> compute_upstream_veto_per_track(
     const std::vector<std::vector<mu2e::TrkSegInfo>>& trkSegsInfo,

@@ -165,7 +165,7 @@ int main(int argc, char* argv[])
   std::string outFileSelectTreePrefix=outDir+"/" + track_Type + "_" + selection + "_" + output_name.c_str();
   std::string outFilePreselectHistPrefix=outDir+"/" + track_Type + "_" + "preselect_hist_" + selection + output_name.c_str();
   
-  (a.*(dataFrameMap["all"]))->Snapshot(outTree,outFileSelectTreePrefix,branchList);
+  //  (a.*(dataFrameMap["all"]))->Snapshot(outTree,outFileSelectTreePrefix,branchList);
 
 
   std::time_t after_currentTime = std::time(nullptr);

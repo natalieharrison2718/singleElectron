@@ -332,20 +332,22 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf,
     df_pass_trigger_bits = std::make_shared<ROOT::RDF::RNode>((*df_pass_downstream)                                            .Filter([](bool trig_cpr_TrkDe_80m70p, bool trig_apr_TrkDe_80m70p, bool trig_tpr_TrkDe_80m70p)-> bool { return trig_cpr_TrkDe_80m70p && trig_tpr_TrkDe_80m70p && trig_apr_TrkDe_80m70p; }, {"trig_cpr_TrkDe_80m70p","trig_apr_TrkDe_80m70p","trig_tpr_TrkDe_80m70p"},{"pass trigger bits"}));
     */
 
-
+    /*
+    
     df_pass_trigger_bits = std::make_shared<ROOT::RDF::RNode>(
 							      (*df_pass_downstream)
 							      .Filter(
-								      [](bool trig_cpr_TrkDe_80m70p, bool trig_apr_TrkDe_80m70p, bool /*trig_tpr_TrkDe_80m70p*/) -> bool {
+								      [](bool trig_cpr_TrkDe_80m70p, bool trig_apr_TrkDe_80m70p) -> bool {
 									return trig_cpr_TrkDe_80m70p || trig_apr_TrkDe_80m70p;
 								      },
-								      {"trig_cpr_TrkDe_80m70p", "trig_apr_TrkDe_80m70p", "trig_tpr_TrkDe_80m70p"},
+								      {"trig_cpr_TrkDe_80m70p", "trig_apr_TrkDe_80m70p"},
 								      {"pass trigger bits"}
 								      )
 							      );
     
-
-    df_pass_upstream_veto = std::make_shared<ROOT::RDF::RNode>((*df_pass_trigger_bits)
+    */
+    //    df_pass_upstream_veto = std::make_shared<ROOT::RDF::RNode>((*df_pass_trigger_bits)
+    df_pass_upstream_veto = std::make_shared<ROOT::RDF::RNode>((*df_pass_downstream)
 							       .Define("tracksEvent_pass_upstream_veto",[](const std::vector<mu2e::TrackEvent>& tracksEvent) -> std::vector<mu2e::TrackEvent> { 
 								   return tracks_pass_upstream_veto(tracksEvent);
 								 },{"tracksEvent_pass_downstream"})

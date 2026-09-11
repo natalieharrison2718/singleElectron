@@ -16,7 +16,7 @@
 #include <map>
 #include <array>
 
-
+/*
 std::vector<bool> compute_no_multi_trk_veto_per_track(
     const std::vector<std::vector<mu2e::TrkSegInfo>>& trkSegsInfo,
     const ROOT::VecOps::RVec<Int_t>& track_pdg,
@@ -88,6 +88,9 @@ std::vector<bool> compute_no_multi_trk_veto_per_track(
 
     return pass;
 }
+*/
+
+
 
 std::vector<bool> compute_upstream_veto_per_track(
     const std::vector<std::vector<mu2e::TrkSegInfo>>& trkSegsInfo,
@@ -189,7 +192,10 @@ std::vector<mu2e::TrackEvent> makeTruthTrackEvent(
     if (!(trkmcsim.size() == trkSegsInfo.size() &&
           trkmcsim.size() == loopHelixInfo.size() &&
           trkmcsim.size() == trksegsmc.size()))
-        return trackEvents;
+      {
+	std::cout << "event mismatch. event num = " << event_num << "\tevent subrun = " << event_subrun << std::endl;
+      }
+      return trackEvents;
 
     // Count e- tracks (single-threaded, very fast)
 
@@ -436,8 +442,16 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
     // Early returns - check sizes first
     if (!(trkmcsim.size() == trkSegsInfo.size() && 
           trkmcsim.size() == loopHelixInfo.size() && 
-          trkmcsim.size() == trksegsmc.size()))
+          trkmcsim.size() == trksegsmc.size()
+	  ))
+      {
+	std::cout << "size mismatch. event = " << event_num << "\t, subrun = " << event_subrun << std::endl;
+	std::cout << "trkmcsim.size() = " << trkmcsim.size() << std::endl;
+	std::cout << "trkSegsInfo.size() = " << trkSegsInfo.size() << std::endl;
+	std::cout << "loopHelixInfo.size() = " << loopHelixInfo.size() << std::endl;
+	std::cout << "trksegmc.size() = " << trksegsmc.size() << std::endl;
         return trackEvents;
+      }
 
     // Count e- tracks (single-threaded, very fast)
     int num_eminus_track = 0;
