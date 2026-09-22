@@ -23,8 +23,12 @@ public:
   std::shared_ptr<ROOT::RDF::RNode> df_pass_trk_cuts_coinc_time_cuts;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_all_cuts;
   std::shared_ptr<ROOT::RDF::RNode> df_root_range;
+  std::shared_ptr<ROOT::RDF::RNode> df_pass_one_track;
   std::shared_ptr<ROOT::RDF::RNode> df_cuts;
+  std::shared_ptr<ROOT::RDF::RNode> df_input_consistent;
   std::shared_ptr<ROOT::RDF::RNode> df_event;
+  std::shared_ptr<ROOT::RDF::RNode> df_has_track;
+  std::shared_ptr<ROOT::RDF::RNode> df_pass_goodfit_status;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_trigger_bits;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_upstream_veto;
   std::shared_ptr<ROOT::RDF::RNode> df_pass_downstream;

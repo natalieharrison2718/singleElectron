@@ -71,8 +71,16 @@ float getTrackCutVariable(
         return static_cast<float>(track.get_trk_nstup() + track.get_trk_nstdown());
     }
 
+    if (variable == "st_boundary") {
+        return track.get_st_boundary() ? 1.0f : 0.0f;
+    }
+
     if (variable == "NOPA") {
         return static_cast<float>(track.get_trk_opainter());
+    }
+
+    if (variable == "TSDA") {
+        return static_cast<float>(track.get_trk_tsdainter());
     }
 
     if (variable == "trkfit_time") {
@@ -215,6 +223,7 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
     float upstream_cut = -1.0f;
     float NST_cut = -1.0f;
     float NOPA_cut = -1.0f;
+    float TSDA_cut = -1.0f;
     float lh_maxr_min_cut = -999.0f;
     float lh_maxr_max_cut = -999.0f;
     float lh_d0_min_cut = -99999.0f;
@@ -223,7 +232,7 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
     float coincidence_cut = -999.0f;
 
     std::unordered_map<std::string, json> trk_cut_specs;
-    std::vector<std::string> trk_cut_order = {"trkqual", "trkpid_score", "nactive", "t0err", "NST", "NOPA", "trkfit_time", "lh_tandip", "lh_d0", "lh_maxr"};
+    std::vector<std::string> trk_cut_order = {"trkqual", "trkpid_score", "nactive", "t0err", "NST", "NOPA", "TSDA","trkfit_time", "lh_tandip", "lh_d0", "lh_maxr"};
 
     const std::string jsonName = "../cuts/" + selection + ".json";
     std::ifstream input(jsonName);
@@ -249,7 +258,8 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
             upstream_cut = config.value("cut_upstream", upstream_cut);
             NST_cut = config.value("cut_NST", NST_cut);
             NOPA_cut = config.value("cut_NOPA", NOPA_cut);
-            lh_maxr_min_cut = config.value("cut_lh_maxr_min", lh_maxr_min_cut);
+	    TSDA_cut = config.value("cut_TSDA", TSDA_cut);
+	    lh_maxr_min_cut = config.value("cut_lh_maxr_min", lh_maxr_min_cut);
             lh_maxr_max_cut = config.value("cut_lh_maxr_max", lh_maxr_max_cut);
             lh_d0_min_cut = config.value("cut_lh_d0_min", lh_d0_min_cut);
             lh_d0_max_cut = config.value("cut_lh_d0_max", lh_d0_max_cut);
@@ -300,6 +310,7 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         .Define("upstream_cut", [upstream_cut]{ return upstream_cut; })
         .Define("NST_cut", [NST_cut]{ return NST_cut; })
         .Define("NOPA_cut", [NOPA_cut]{ return NOPA_cut; })
+	.Define("TSDA_cut", [TSDA_cut]{ return TSDA_cut; })
         .Define("requested_trkpid", [requestedTrackPid]{ return requestedTrackPid; })
         .Define("lh_maxr_min_cut", [lh_maxr_min_cut]{ return lh_maxr_min_cut; })
         .Define("lh_maxr_max_cut", [lh_maxr_max_cut]{ return lh_maxr_max_cut; })
@@ -351,18 +362,19 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
             const ROOT::VecOps::RVec<Int_t>& trk_nipaup,
             const ROOT::VecOps::RVec<Int_t>& trk_nipadown,
             const ROOT::VecOps::RVec<Bool_t>& trk_opainter,
+	    const ROOT::VecOps::RVec<Bool_t>& trk_tsdainter,
             const ROOT::VecOps::RVec<Float_t>& trkpid) -> TrackVector {
                 return makeTrackEvent(trkmcsim, trksegsmc, trkSegsInfo, loopHelixInfo,
                     nhits, nactive, trkqual, trk_status, event_num, event_run, event_subrun,
                     track_pdg, sectorNumber, track_fitcon, track_goodfit, track_nmatactive,
                     track_nnullambig, calo_edep, calo_dt, trkmc_nstup, trkmc_nstdown,
                     trkmc_nipaup, trkmc_nipadown, trk_nstup, trk_nstdown, trk_nipaup,
-                    trk_nipadown, trk_opainter, trkpid);
+				      trk_nipadown, trk_opainter, trk_tsdainter, trkpid);
             },
             {"trkmcsim", "trksegsmc", "trksegs", "trksegpars_lh", "trk.nhits", "trk.nactive", "trkqual.result", "trk.status",
              "event", "run", "subrun", "trk.pdg", "crvsummarymc.sectorNumber", "trk.fitcon", "trk.goodfit",
              "trk.nmatactive", "trk.nnullambig", "trkcalohit.edep", "trkcalohit.dt", "trkmc.nstup", "trkmc.nstdown",
-             "trkmc.nipaup", "trkmc.nipadown", "trk.nstup", "trk.nstdown", "trk.nipaup", "trk.nipadown", "trk.opainter", "trkpid.result"})
+             "trkmc.nipaup", "trkmc.nipadown", "trk.nstup", "trk.nstdown", "trk.nipaup", "trk.nipadown", "trk.opainter",  "trk.tsdainter","trkpid.result"})
         .Define("tracksEvent_indices", [](const TrackVector& tracks){ return make_track_event_indices(tracks); }, {"tracksEvent"})
         .Filter([](const TrackVector& tracks){ return !tracks.empty(); }, {"tracksEvent"}, {"passConstruction"}));
 
@@ -434,11 +446,12 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
     auto makeDefaultPredicate = [&](const std::string& cutName) -> TrackPredicate {
         if (cutName == "trkqual") return [trkqual_cut](const Track& t){ return t.get_trkqual() > trkqual_cut; };
         if (cutName == "trkpid_score") return [trkpid_cut](const Track& t){ return t.get_trkpid_score() > trkpid_cut; };
-        if (cutName == "nactive") return [nactive_cut](const Track& t){ return t.get_nactive0() > nactive_cut; };
+        if (cutName == "nactive") return [nactive_cut](const Track& t){ return t.get_nactive0() >= nactive_cut; };
         if (cutName == "t0err") return [t0err_cut](const Track& t){ return t.get_t0err() < t0err_cut; };
         if (cutName == "NST") return [NST_cut](const Track& t){ return (t.get_trk_nstup() + t.get_trk_nstdown()) > NST_cut; };
         if (cutName == "NOPA") return [NOPA_cut](const Track& t){ return (NOPA_cut < -0.5f) || (t.get_trk_opainter() == static_cast<int>(NOPA_cut)); };
-        if (cutName == "trkfit_time") return [demfit_t0_min_cut, demfit_t0_max_cut](const Track& t){
+	if (cutName == "TSDA") return [TSDA_cut](const Track& t){ return (TSDA_cut < -0.5f) || (t.get_trk_tsdainter() == static_cast<int>(TSDA_cut)); };
+	if (cutName == "trkfit_time") return [demfit_t0_min_cut, demfit_t0_max_cut](const Track& t){
             if (demfit_t0_min_cut <= -900.0f && demfit_t0_max_cut <= -900.0f) return true;
             return t.get_trkfit_time() > demfit_t0_min_cut && t.get_trkfit_time() < demfit_t0_max_cut;
         };
@@ -584,5 +597,9 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         .Define("plane_primary_y", [](Track t){ return t.get_plane_primary_y(); }, {"trackEvent0"})
         .Define("plane_primary_z", [](Track t){ return t.get_plane_primary_z(); }, {"trackEvent0"})
         .Define("vetoed_coincs_sector", [](const std::vector<mu2e::CrvHitInfoReco>& c, float time){ return vetoed_coincidences_sector(c, time); }, {"crvcoincs", "trkfit_time"})
-        .Define("vetoed_coincs_standard", [](const std::vector<mu2e::CrvHitInfoReco>& c, float time){ return vetoed_coincidences_standard(c, time); }, {"crvcoincs", "trkfit_time"}));
+        .Define("vetoed_coincs_standard", [](const std::vector<mu2e::CrvHitInfoReco>& c, float time){ return vetoed_coincidences_standard(c, time); }, {"crvcoincs", "trkfit_time"})
+        .Define("TSDA", [](Track t){ return t.get_trk_tsdainter(); }, {"trackEvent0"})
+						     );
+    
 }
+

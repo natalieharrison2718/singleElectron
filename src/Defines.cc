@@ -47,7 +47,8 @@ void assignOptionalTrackFields(
     const ROOT::VecOps::RVec<Int_t>& trk_nstdown,
     const ROOT::VecOps::RVec<Int_t>& trk_nipaup,
     const ROOT::VecOps::RVec<Int_t>& trk_nipadown,
-    const ROOT::VecOps::RVec<Bool_t>& trk_opainter)
+    const ROOT::VecOps::RVec<Bool_t>& trk_opainter,
+    const ROOT::VecOps::RVec<Bool_t>& trk_tsdainter)
 {
     if (track < trkmc_nstup.size()) output.set_trkmc_nstup(trkmc_nstup[track]);
     if (track < trkmc_nstdown.size()) output.set_trkmc_nstdown(trkmc_nstdown[track]);
@@ -58,6 +59,7 @@ void assignOptionalTrackFields(
     if (track < trk_nipaup.size()) output.set_trk_nipaup(trk_nipaup[track]);
     if (track < trk_nipadown.size()) output.set_trk_nipadown(trk_nipadown[track]);
     if (track < trk_opainter.size()) output.set_trk_opainter(trk_opainter[track] ? -2 : 0);
+    if (track < trk_tsdainter.size()) output.set_trk_tsdainter(trk_tsdainter[track] ? -2 : 0);
 }
 
 void assignFrontTrackFields(
@@ -84,15 +86,8 @@ void assignFrontTrackFields(
     output.set_loophelix_d0(frontLoopHelix.d0);
     output.set_t0err(frontLoopHelix.t0err);
 
-    const float transverse_momentum =
-        std::hypot(frontSegment.mom.X(), frontSegment.mom.Y());
-
-    const float tan_dip =
-        (transverse_momentum > 0.0f)
-            ? (frontSegment.mom.Z() / transverse_momentum)
-            : 0.0f;
-
-    output.set_loophelix_tanDip(tan_dip);
+    // Match ConvAna::Track_t::TanDipFront(): use the fitted loop-helix value.
+    output.set_loophelix_tanDip(frontLoopHelix.tanDip);
 
     output.set_loophelix_raderr(frontLoopHelix.raderr);
     output.set_loophelix_lamerr(frontLoopHelix.lamerr);
@@ -154,6 +149,7 @@ bool buildTrackEventCandidate(
     const ROOT::VecOps::RVec<Int_t>& trk_nipaup,
     const ROOT::VecOps::RVec<Int_t>& trk_nipadown,
     const ROOT::VecOps::RVec<Bool_t>& trk_opainter,
+    const ROOT::VecOps::RVec<Bool_t>& trk_tsdainter,
     const ROOT::VecOps::RVec<Float_t>& trkpid,
     const std::vector<bool>& upstream_veto_pass,
     const std::vector<bool>& no_multi_trk_veto_pass,
@@ -225,10 +221,6 @@ bool buildTrackEventCandidate(
     const int pdg = track_pdg[track];
     output.set_track_pdg(pdg);
 
-    // PDG IDs for charged leptons use a positive ID for the
-    // negatively charged particle:
-    //   11 = electron, -11 = positron
-    //   13 = muon-,    -13 = muon+
     int charge = 0;
     const int absolutePdg = std::abs(pdg);
 
@@ -304,8 +296,14 @@ bool buildTrackEventCandidate(
         trk_nstdown,
         trk_nipaup,
         trk_nipadown,
-        trk_opainter);
+        trk_opainter,
+	trk_tsdainter);
 
+    const bool st_boundary =
+      track_has_st_boundary(segments);
+
+    output.set_st_boundary(st_boundary);
+    
     return true;
 }
 
@@ -329,8 +327,6 @@ TrackVetoMetadataTable build_track_veto_metadata(
     for (std::size_t track = 0; track < trackCount; ++track) {
         auto& metadata = table.tracks[track];
 
-        // This is the only scan of this track's segment vector needed by the
-        // candidate builder and both veto calculations.
         metadata.front =
             makeFrontSegmentCache(trkSegsInfo[track]);
 
@@ -563,7 +559,8 @@ std::vector<mu2e::TrackEvent> makeTruthTrackEvent(
     const ROOT::VecOps::RVec<Int_t>& trk_nstdown,
     const ROOT::VecOps::RVec<Int_t>& trk_nipaup,
     const ROOT::VecOps::RVec<Int_t>& trk_nipadown,
-    const ROOT::VecOps::RVec<Bool_t>& trk_opainter)
+    const ROOT::VecOps::RVec<Bool_t>& trk_opainter,
+    const ROOT::VecOps::RVec<Bool_t>& trk_tsdainter)
 {
     gErrorIgnoreLevel = kError;
 
@@ -603,7 +600,6 @@ std::vector<mu2e::TrackEvent> makeTruthTrackEvent(
             true,
             150.0f);
 
-    // Construct this once per event rather than once per track.
     const ROOT::VecOps::RVec<Float_t> truthTrkPid(
         trkSegsInfo.size(),
         0.0f);
@@ -656,6 +652,7 @@ std::vector<mu2e::TrackEvent> makeTruthTrackEvent(
                         trk_nipaup,
                         trk_nipadown,
                         trk_opainter,
+			trk_tsdainter,
                         truthTrkPid,
                         upstream_veto_pass,
                         no_multi_trk_veto_pass,
@@ -715,6 +712,7 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
     const ROOT::VecOps::RVec<Int_t>& trk_nipaup,
     const ROOT::VecOps::RVec<Int_t>& trk_nipadown,
     const ROOT::VecOps::RVec<Bool_t>& trk_opainter,
+    const ROOT::VecOps::RVec<Bool_t>& trk_tsdainter,
     const ROOT::VecOps::RVec<Float_t>& trkpid)
 {
     gErrorIgnoreLevel = kError;
@@ -803,6 +801,7 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
                         trk_nipaup,
                         trk_nipadown,
                         trk_opainter,
+			trk_tsdainter,
                         trkpid,
                         upstream_veto_pass,
                         no_multi_trk_veto_pass,
