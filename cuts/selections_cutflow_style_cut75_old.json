@@ -1,0 +1,119 @@
+{
+  "selection": "selections_cutflow_style_cut75",
+  "in_tree": "EventNtuple/ntuple",
+  "out_tree": "outTree",
+
+  "output_variables": [
+    "trkfit_mom_R",
+    "trkquality",
+    "trkpid_score",
+    "lh_t0err",
+    "lh_tandip",
+    "trkfit_time",
+    "nhits",
+    "min_dT",
+    "NST",
+    "NOPA",
+    "lh_d0",
+    "calo_dt",
+    "lh_maxr",
+    "calo_E_over_tracker_p",
+    "TSDA",
+    "nactive"
+],
+
+  "cut_nactive": 20,
+  "cut_lh_maxr_min": 0,
+  "cut_lh_maxr_max": 10000,
+  "cut_lh_d0_min": -10000,
+  "cut_lh_d0_max": 10000,
+  "cut_t0err": 0.85,
+  "cut_min_tandip": 0.575,
+  "cut_max_tandip": 0.85,
+  "cut_trkqual": 0.155,
+  "cut_trkpid": 0.54,
+  "cut_NST": 0,
+  "cut_NOPA": 0,
+  "cut_demfit_t0_min": 540,
+  "cut_demfit_t0_max": 1650,
+
+  "trk_cut_order": [
+    "trkpid_score",
+    "lh_tandip",
+    "st_boundary",
+    "NST",
+    "NOPA",
+    "TSDA",
+    "trkqual",
+    "nactive",
+    "lh_t0err",
+    "lh_d0",
+    "lh_maxr"
+  ],
+
+  "trk_cuts": {
+    "trkpid_score": {
+      "var": "trkpid_score",
+      "op": ">",
+      "value_var": "trkpid_cut",
+      "label": "pass_trkpid"
+    },
+    "lh_tandip": {
+      "var": "lh_tandip",
+      "op": "between",
+      "min": "tandip_min_cut",
+      "max": "tandip_max_cut",
+      "label": "pass_tandip"
+    },
+    "NST": {
+      "var": "NST",
+      "op": ">",
+      "value_var": "NST_cut",
+      "label": "pass_NST"
+    },
+    "st_boundary": {
+      "var": "st_boundary",
+      "op": "==",
+      "value": 1.0
+    },
+    "NOPA": {
+      "var": "NOPA",
+      "op": "==",
+      "value_var": "NOPA_cut",
+      "allow_any_if_negative": true,
+      "control_var": "NOPA_cut",
+      "label": "pass_NOPA"
+    },
+    "TSDA": {
+      "var": "TSDA",
+      "op": "==",
+      "value": 0
+    },
+    "trkqual": {
+      "var": "trkquality",
+      "op": ">",
+      "value_var": "trkqual_cut",
+      "label": "pass_trkqual"
+    },
+    "lh_t0err": {
+      "var": "lh_t0err",
+      "op": "<",
+      "value_var": "t0err_cut",
+      "label": "pass_t0err"
+    },
+    "lh_d0": {
+      "var": "lh_d0",
+      "op": "between",
+      "min": "lh_d0_min_cut",
+      "max": "lh_d0_max_cut",
+      "label": "pass_d0"
+    },
+    "lh_maxr": {
+      "var": "lh_maxr",
+      "op": "between",
+      "min": "lh_maxr_min_cut",
+      "max": "lh_maxr_max_cut",
+      "label": "pass_maxr"
+    }
+  }
+}
