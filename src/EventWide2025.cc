@@ -67,6 +67,10 @@ float getTrackCutVariable(
         return track.get_t0err();
     }
 
+    if (variable == "lh_t0err") {
+      return track.get_lh_t0err();
+    }
+    
     if (variable == "NST") {
         return static_cast<float>(track.get_trk_nstup() + track.get_trk_nstdown());
     }
@@ -222,6 +226,7 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
     float ext_mom_cut = -1.0f;
     float upstream_cut = -1.0f;
     float NST_cut = -1.0f;
+    float st_boundary_cut = -1.0f;
     float NOPA_cut = -1.0f;
     float TSDA_cut = -1.0f;
     float lh_maxr_min_cut = -999.0f;
@@ -232,7 +237,7 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
     float coincidence_cut = -999.0f;
 
     std::unordered_map<std::string, json> trk_cut_specs;
-    std::vector<std::string> trk_cut_order = {"trkqual", "trkpid_score", "nactive", "t0err", "NST", "NOPA", "TSDA","trkfit_time", "lh_tandip", "lh_d0", "lh_maxr"};
+    std::vector<std::string> trk_cut_order = {"trkqual", "trkpid_score", "nactive", "t0err", "NST", "st_boundary", "NOPA", "TSDA","trkfit_time", "lh_tandip", "lh_d0", "lh_maxr"};
 
     const std::string jsonName = "../cuts/" + selection + ".json";
     std::ifstream input(jsonName);
@@ -257,6 +262,7 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
             trkpid_cut = config.value("cut_trkpid", trkpid_cut);
             upstream_cut = config.value("cut_upstream", upstream_cut);
             NST_cut = config.value("cut_NST", NST_cut);
+	    st_boundary_cut = config.value("cut_st_boundary", st_boundary_cut);
             NOPA_cut = config.value("cut_NOPA", NOPA_cut);
 	    TSDA_cut = config.value("cut_TSDA", TSDA_cut);
 	    lh_maxr_min_cut = config.value("cut_lh_maxr_min", lh_maxr_min_cut);
@@ -308,7 +314,8 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         .Define("sig_mom_cut", [sig_mom_cut]{ return sig_mom_cut; })
         .Define("ext_mom_cut", [ext_mom_cut]{ return ext_mom_cut; })
         .Define("upstream_cut", [upstream_cut]{ return upstream_cut; })
-        .Define("NST_cut", [NST_cut]{ return NST_cut; })
+	.Define("NST_cut", [NST_cut]{ return NST_cut; })
+	.Define("st_boundary_cut", [st_boundary_cut]{ return st_boundary_cut; })
         .Define("NOPA_cut", [NOPA_cut]{ return NOPA_cut; })
 	.Define("TSDA_cut", [TSDA_cut]{ return TSDA_cut; })
         .Define("requested_trkpid", [requestedTrackPid]{ return requestedTrackPid; })
@@ -433,11 +440,12 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         }, {"tracksEvent", "tracksEvent_pass_upstream_veto"})
         .Filter([](const TrackIndices& indices){ return !indices.empty(); }, {"tracksEvent_pass_multitrk_veto"}, {"pass_multitrk_veto"}));
 
-    const std::unordered_map<std::string, float> configuredCuts = {
+
+  const std::unordered_map<std::string, float> configuredCuts = {
         {"nactive_cut", nactive_cut}, {"demfit_t0_min_cut", demfit_t0_min_cut}, {"demfit_t0_max_cut", demfit_t0_max_cut},
         {"tandip_min_cut", tandip_min_cut}, {"tandip_max_cut", tandip_max_cut}, {"trkqual_cut", trkqual_cut},
         {"trkpid_cut", trkpid_cut}, {"t0err_cut", t0err_cut}, {"sig_mom_cut", sig_mom_cut}, {"ext_mom_cut", ext_mom_cut},
-        {"upstream_cut", upstream_cut}, {"NST_cut", NST_cut}, {"NOPA_cut", NOPA_cut},
+        {"upstream_cut", upstream_cut}, {"NST_cut", NST_cut}, {"st_boundary_cut", st_boundary_cut}, {"NOPA_cut", NOPA_cut},
         {"lh_maxr_min_cut", lh_maxr_min_cut}, {"lh_maxr_max_cut", lh_maxr_max_cut},
         {"lh_d0_min_cut", lh_d0_min_cut}, {"lh_d0_max_cut", lh_d0_max_cut},
         {"d0_cut", d0_cut}, {"coincidence_cut", coincidence_cut}
@@ -449,6 +457,7 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         if (cutName == "nactive") return [nactive_cut](const Track& t){ return t.get_nactive0() >= nactive_cut; };
         if (cutName == "t0err") return [t0err_cut](const Track& t){ return t.get_t0err() < t0err_cut; };
         if (cutName == "NST") return [NST_cut](const Track& t){ return (t.get_trk_nstup() + t.get_trk_nstdown()) > NST_cut; };
+	if (cutName == "st_boundary") return [st_boundary_cut](const Track& t){ return t.get_st_boundary() > st_boundary_cut; };
         if (cutName == "NOPA") return [NOPA_cut](const Track& t){ return (NOPA_cut < -0.5f) || (t.get_trk_opainter() == static_cast<int>(NOPA_cut)); };
 	if (cutName == "TSDA") return [TSDA_cut](const Track& t){ return (TSDA_cut < -0.5f) || (t.get_trk_tsdainter() == static_cast<int>(TSDA_cut)); };
 	if (cutName == "trkfit_time") return [demfit_t0_min_cut, demfit_t0_max_cut](const Track& t){
@@ -503,14 +512,17 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
     }, {"tracksEvent", currentColumn, "crvcoincs"}).Filter([](const TrackIndices& indices){ return !indices.empty(); }, {"tracksEvent_pass_crv"}, {"pass_crv_timing"}));
 
     df_pass_trk_cuts_coinc_cuts = std::make_shared<ROOT::RDF::RNode>(*df_pass_crv);
+
+    /*
     df_pass_trk_cuts_coinc_time_cuts = std::make_shared<ROOT::RDF::RNode>((*df_pass_crv).Define("tracksEvent_pass_crv_start_end_time", [](const TrackIndices& indices, const std::vector<mu2e::CrvHitInfoReco>& crvcoincs, float cutoff) {
         if (crvcoincs.empty()) return indices;
         if (!all_coinc_pass_crv_start_end_time_cut(crvcoincs, cutoff)) return TrackIndices{};
         return indices;
     }, {"tracksEvent_pass_crv", "crvcoincs", "coincidence_cut"}).Filter([](const TrackIndices& indices){ return !indices.empty(); }, {"tracksEvent_pass_crv_start_end_time"}, {"pass_crv_start_end_time"}));
-
-    ROOT::RDF::RNode finalNode = *df_pass_trk_cuts_coinc_time_cuts;
-    std::string finalColumn = "tracksEvent_pass_crv_start_end_time";
+    */
+    
+    ROOT::RDF::RNode finalNode = *df_pass_crv;
+    std::string finalColumn = "tracksEvent_pass_crv";
     auto addFinalStage = [&](const std::string& outColumn, const std::string& label, const TrackPredicate& predicate) {
         finalNode = finalNode.Define(outColumn, [predicate](const TrackVector& allTracks, const TrackIndices& indices) {
             return filter_track_event_indices(allTracks, indices, predicate);
@@ -518,9 +530,9 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         finalColumn = outColumn;
     };
 
-    addFinalStage("tracksEvent_pass_wide_momentum", "pass_widest_mom", [](const Track& t){ return t.get_trkfit_mom().R() > 85.0f; });
+    //    addFinalStage("tracksEvent_pass_wide_momentum", "pass_widest_mom", [](const Track& t){ return t.get_trkfit_mom().R() > 85.0f; });
     addFinalStage("tracksEvent_pass_extended_momentum", "pass_ext_sig_mom", [](const Track& t){ const float p = t.get_trkfit_mom().R(); return p > 100.0f && p < 110.0f; });
-    addFinalStage("tracksEvent_pass_t450", "pass_450_t0_1650", [](const Track& t){ return t.get_trkfit_time() > 450.0f && t.get_trkfit_time() < 1650.0f; });
+    addFinalStage("tracksEvent_pass_t475", "pass_475_t0_1650", [](const Track& t){ return t.get_trkfit_time() > 475.0f && t.get_trkfit_time() < 1650.0f; });
     addFinalStage("tracksEvent_pass_t540", "pass_540_t0_1650", [](const Track& t){ return t.get_trkfit_time() > 540.0f && t.get_trkfit_time() < 1650.0f; });
     addFinalStage("tracksEvent_pass_t640", "pass_640_t0_1650", [](const Track& t){ return t.get_trkfit_time() > 640.0f && t.get_trkfit_time() < 1650.0f; });
     addFinalStage("tracksEvent_pass_signal_momentum", "pass_signal_mom", [](const Track& t){ const float p = t.get_trkfit_mom().R(); return p > 103.34f && p < 104.74f; });
@@ -529,8 +541,8 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
 
     df_pass_one_track = std::make_shared<ROOT::RDF::RNode>(finalNode);
     df_pass_all_cuts = std::make_shared<ROOT::RDF::RNode>(finalNode);
-    df_pass_momR = std::make_shared<ROOT::RDF::RNode>(*df_pass_all_cuts);
-    df_pass_signal_momR = std::make_shared<ROOT::RDF::RNode>(*df_pass_all_cuts);
+    //df_pass_momR = std::make_shared<ROOT::RDF::RNode>(*df_pass_all_cuts);
+    //df_pass_signal_momR = std::make_shared<ROOT::RDF::RNode>(*df_pass_all_cuts);
 
     df_var_defn = std::make_shared<ROOT::RDF::RNode>((*df_pass_all_cuts).Define("trackEvent0", [](const TrackVector& tracks, const TrackIndices& indices){ return tracks.at(indices.at(0)); }, {"tracksEvent", finalColumn})
         .Define("trkfit_mom_R", [](Track t){ return t.get_trkfit_mom().R(); }, {"trackEvent0"})
@@ -577,6 +589,7 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         .Define("sector_number", [](int s){ return s; }, {"crvsummarymc.sectorNumber"})
         .Define("cosmic_mom", [](Track t){ return t.get_sim_pdg_parent_mom(); }, {"trackEvent0"})
         .Define("NST", [](Track t){ return t.get_trk_nstup() + t.get_trk_nstdown(); }, {"trackEvent0"})
+	.Define("st_boundary", [](Track t){ return t.get_st_boundary(); }, {"trackEvent0"})  
         .Define("NST_up", [](Track t){ return t.get_trk_nstup(); }, {"trackEvent0"})
         .Define("NST_down", [](Track t){ return t.get_trk_nstdown(); }, {"trackEvent0"})
         .Define("NIPA", [](Track t){ return t.get_trk_nipaup() + t.get_trk_nipadown(); }, {"trackEvent0"})
@@ -598,6 +611,7 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         .Define("plane_primary_z", [](Track t){ return t.get_plane_primary_z(); }, {"trackEvent0"})
         .Define("vetoed_coincs_sector", [](const std::vector<mu2e::CrvHitInfoReco>& c, float time){ return vetoed_coincidences_sector(c, time); }, {"crvcoincs", "trkfit_time"})
         .Define("vetoed_coincs_standard", [](const std::vector<mu2e::CrvHitInfoReco>& c, float time){ return vetoed_coincidences_standard(c, time); }, {"crvcoincs", "trkfit_time"})
+						     .Define("size_vetoed",[](const std::vector<mu2e::CrvHitInfoReco>& c, float time){ return vetoed_coincidences_standard(c, time).size(); }, {"crvcoincs", "trkfit_time"})					     
         .Define("TSDA", [](Track t){ return t.get_trk_tsdainter(); }, {"trackEvent0"})
 						     );
     

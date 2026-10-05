@@ -616,6 +616,11 @@ float set_crv_min_dT(
     const std::vector<mu2e::CrvHitInfoReco>& crvcoincs,
     float trkfit_time);
 
+float set_crv_min_dT_to_mid_dT_dist(
+    mu2e::TrackEvent& trackEvent,
+    const std::vector<mu2e::CrvHitInfoReco>& crvcoincs,
+    float trkfit_time);
+
 float set_crv_absolute_min_dT(
     mu2e::TrackEvent& trackEvent,
     const std::vector<mu2e::CrvHitInfoReco>& crvcoincs,
@@ -659,13 +664,13 @@ inline bool pass_sector_crv_time_cut_standard(
     const std::vector<mu2e::CrvHitInfoReco>& coincidences,
     float track_time)
 {
-    constexpr float min_dt = 0.0f;
-    constexpr float max_dt = 150.0f;
+    
 
-    for (const auto& c : coincidences) {
-        const float dt = track_time - c.time;
+  for (const auto& crvcoinc : coincidences) {
+        const float min_dT = track_time - crvcoinc.time;
 
-        if (dt > min_dt && dt < max_dt) {
+        if (min_dT > 0.0f &&
+            min_dT < 150.0f) {
             return false;
         }
     }
@@ -690,14 +695,30 @@ inline std::vector<mu2e::CrvHitInfoReco> vetoed_coincidences_standard(
     const std::vector<mu2e::CrvHitInfoReco>& coincidences,
     float track_time)
 {
+  /*
     std::vector<mu2e::CrvHitInfoReco> vetoed;
     vetoed.reserve(coincidences.size());
 
     for (const auto& c : coincidences) {
-        const float dt = track_time - c.time;
+        const float min_dT = track_time - c.time;
 
-        if (dt > 0.0f && dt < 150.0f) {
+        if (min_dT > 0.0f && min_dT < 150.0f) {
             vetoed.push_back(c);
+        }
+    }
+
+    return vetoed;
+  */
+
+  std::vector<mu2e::CrvHitInfoReco> vetoed;
+    vetoed.reserve(coincidences.size());
+
+    for (const auto& crvcoinc : coincidences) {
+        const float min_dT = track_time - crvcoinc.time;
+
+        if (min_dT > 0.0f &&
+            min_dT < 150.0f) {
+            vetoed.push_back(crvcoinc);
         }
     }
 

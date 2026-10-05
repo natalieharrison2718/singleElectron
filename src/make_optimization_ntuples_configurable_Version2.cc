@@ -7,21 +7,106 @@
 
 #include <nlohmann/json.hpp>
 
-#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <numeric>
 
 #include "EventWide2025.hh"
 
 using json = nlohmann::json;
 using namespace mu2e;
 
+// -----------------------------------------------------------------------------
+// Timing helper
+// -----------------------------------------------------------------------------
+class StageTimer {
+ public:
+  StageTimer() : start_(Clock::now()), last_(start_) {}
+
+  void mark(const std::string& stage) {
+    const auto now = Clock::now();
+    const double dt = std::chrono::duration<double>(now - last_).count();
+    const double total = std::chrono::duration<double>(now - start_).count();
+    std::cout << std::fixed << std::setprecision(2)
+              << "[TIMER] " << std::left << std::setw(28) << stage
+              << " stage=" << std::setw(9) << dt << " s"
+              << "  total=" << total << " s\n";
+    last_ = now;
+  }
+
+ private:
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point start_;
+  Clock::time_point last_;
+};
+
+// -----------------------------------------------------------------------------
+// Output variable enum
+// -----------------------------------------------------------------------------
+enum class Var : int {
+  trkfit_mom_R = 0,
+  trkquality,
+  trkpid_score,
+  t0err,
+  lh_tandip,
+  trkfit_time,
+  min_dT,
+  vetoed_count,
+  absolute_min_dT,
+  lh_d0,
+  nhits,
+  NST,
+  st_boundary,
+  NOPA,
+  TSDA,
+  nactive,
+  pdg_parent,
+  kCount
+};
+
+constexpr std::size_t kNumVars = static_cast<std::size_t>(Var::kCount);
+
+static const std::unordered_map<std::string, Var>& var_lookup() {
+  static const std::unordered_map<std::string, Var> table = {
+      {"trkfit_mom_R", Var::trkfit_mom_R},
+      {"trkquality", Var::trkquality},
+      {"trkpid_score", Var::trkpid_score},
+      {"t0err", Var::t0err},
+      {"lh_tandip", Var::lh_tandip},
+      {"trkfit_time", Var::trkfit_time},
+      {"min_dT", Var::min_dT},
+      {"absolute_min_dT", Var::absolute_min_dT},
+      {"lh_d0", Var::lh_d0},
+      {"nhits", Var::nhits},
+      {"NST", Var::NST},
+      {"st_boundary", Var::st_boundary},
+      {"NOPA", Var::NOPA},
+      {"TSDA", Var::TSDA},
+      {"nactive", Var::nactive},
+      {"vetoed_count", Var::vetoed_count},
+      {"pdg_parent", Var::pdg_parent}};
+  return table;
+}
+
+using VarMask = std::array<bool, kNumVars>;
+
+static inline bool has(const VarMask& mask, Var v) {
+  return mask[static_cast<std::size_t>(v)];
+}
+
+// -----------------------------------------------------------------------------
+// Data structures
+// -----------------------------------------------------------------------------
 struct Job {
   std::string inputSpec;
   std::string inTree;
@@ -37,6 +122,12 @@ struct OutputConfig {
   std::string inTree = "EventNtuple/ntuple";
   std::string outTree = "outTree";
   std::string trackType = "electron";
+};
+
+struct OutputTuning {
+  Long64_t autoFlush = -30000000;  // negative = bytes (ROOT convention), ~30 MB
+  Int_t basketSize = 256000;       // bytes per branch basket
+  int compression = 1;             // 1 = fast; 0 = none; 505 = ZSTD level 5
 };
 
 struct OutputRow {
@@ -56,9 +147,11 @@ struct OutputRow {
 
   int nhits = 0;
   int NST = 0;
+  int st_boundary = 0;
   int NOPA = 0;
   int TSDA = 0;
   int nactive = 0;
+  int vetoed_count = 0;
   int pdg_parent = 0;
 };
 
@@ -66,11 +159,25 @@ struct CutflowCounter {
   ULong64_t nEvents = 0;
   ULong64_t nTracksTotal = 0;
   ULong64_t nTracksSelected = 0;
+  ULong64_t nTracksWritten = 0;
   ULong64_t nTracksPassNST = 0;
   ULong64_t nTracksPassNST_NOPA = 0;
   ULong64_t nTracksPassNST_NOPA_TSDA = 0;
+
+  void add(const CutflowCounter& o) {
+    nEvents += o.nEvents;
+    nTracksTotal += o.nTracksTotal;
+    nTracksSelected += o.nTracksSelected;
+    nTracksWritten += o.nTracksWritten;
+    nTracksPassNST += o.nTracksPassNST;
+    nTracksPassNST_NOPA += o.nTracksPassNST_NOPA;
+    nTracksPassNST_NOPA_TSDA += o.nTracksPassNST_NOPA_TSDA;
+  }
 };
 
+// -----------------------------------------------------------------------------
+// Utilities
+// -----------------------------------------------------------------------------
 static inline std::string trim(const std::string& value) {
   const auto begin = value.find_first_not_of(" \t\r\n");
   if (begin == std::string::npos) return "";
@@ -78,22 +185,26 @@ static inline std::string trim(const std::string& value) {
   return value.substr(begin, end - begin + 1);
 }
 
-static bool ends_with(
-    const std::string& value,
-    const std::string& suffix)
-{
+static bool ends_with(const std::string& value, const std::string& suffix) {
   return value.size() >= suffix.size() &&
          value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-static void add_files_from_txt(
-    TChain& chain,
-    const std::string& textFile)
-{
-  std::ifstream input(textFile);
-  if (!input) {
-    throw std::runtime_error("Cannot open file list: " + textFile);
+static long long env_ll(const char* name, long long fallback) {
+  const char* v = std::getenv(name);
+  if (v == nullptr || *v == '\0') return fallback;
+  try {
+    return std::stoll(v);
+  } catch (...) {
+    std::cerr << "[WARN] Could not parse " << name << "='" << v
+              << "', using default " << fallback << "\n";
+    return fallback;
   }
+}
+
+static void add_files_from_txt(TChain& chain, const std::string& textFile) {
+  std::ifstream input(textFile);
+  if (!input) throw std::runtime_error("Cannot open file list: " + textFile);
 
   std::string line;
   std::size_t nAdded = 0;
@@ -110,206 +221,186 @@ static void add_files_from_txt(
     }
   }
 
-  if (nAdded == 0) {
-    throw std::runtime_error("No files were added from: " + textFile);
-  }
-
+  if (nAdded == 0) throw std::runtime_error("No files were added from: " + textFile);
   std::cout << "[INFO] " << textFile << " -> " << nAdded << " files\n";
 }
 
-static void add_input_spec(
-    TChain& chain,
-    const std::string& inputSpec)
-{
+static void add_input_spec(TChain& chain, const std::string& inputSpec) {
   if (ends_with(inputSpec, ".txt")) {
     add_files_from_txt(chain, inputSpec);
     return;
   }
 
   const int added = chain.Add(inputSpec.c_str());
-  if (added <= 0) {
-    throw std::runtime_error("No files matched: " + inputSpec);
-  }
-
+  if (added <= 0) throw std::runtime_error("No files matched: " + inputSpec);
   std::cout << "[INFO] input spec '" << inputSpec << "' -> " << added << " file(s)\n";
 }
 
 static OutputConfig read_config(const std::string& configPath) {
   std::ifstream input(configPath);
-  if (!input) {
-    throw std::runtime_error("Cannot open config JSON: " + configPath);
-  }
+  if (!input) throw std::runtime_error("Cannot open config JSON: " + configPath);
 
   json document;
   input >> document;
 
   OutputConfig config;
   config.selection = document.at("selection").get<std::string>();
-  config.outputVariables = document.at("output_variables").get<std::vector<std::string>>();
+  config.outputVariables =
+      document.at("output_variables").get<std::vector<std::string>>();
 
-  if (document.contains("in_tree")) {
+  if (document.contains("in_tree"))
     config.inTree = document.at("in_tree").get<std::string>();
-  }
-  if (document.contains("out_tree")) {
+  if (document.contains("out_tree"))
     config.outTree = document.at("out_tree").get<std::string>();
-  }
-  if (document.contains("track_type")) {
+  if (document.contains("track_type"))
     config.trackType = document.at("track_type").get<std::string>();
-  }
 
   return config;
 }
 
-static std::vector<std::string> deduplicate_keep_order(
-    const std::vector<std::string>& input)
-{
-  std::vector<std::string> output;
-  output.reserve(input.size());
+// Converts names to enums once: validates, deduplicates, preserves order.
+static std::vector<Var> parse_variables(const std::vector<std::string>& names,
+                                        VarMask& mask) {
+  mask.fill(false);
+  std::vector<Var> ordered;
+  ordered.reserve(names.size());
 
-  std::unordered_set<std::string> seen;
-  for (const auto& variable : input) {
-    if (seen.insert(variable).second) {
-      output.push_back(variable);
-    } else {
-      std::cerr << "[WARN] duplicate output variable dropped: " << variable << "\n";
+  const auto& lookup = var_lookup();
+  for (const auto& name : names) {
+    const auto it = lookup.find(name);
+    if (it == lookup.end())
+      throw std::runtime_error("Unknown output variable: " + name);
+
+    const auto idx = static_cast<std::size_t>(it->second);
+    if (mask[idx]) {
+      std::cerr << "[WARN] duplicate output variable dropped: " << name << "\n";
+      continue;
     }
+    mask[idx] = true;
+    ordered.push_back(it->second);
   }
-  return output;
+  return ordered;
 }
 
-static void validate_variables(const std::vector<std::string>& variables) {
-  static const std::unordered_set<std::string> allowed = {
-      "trkfit_mom_R",
-      "trkquality",
-      "trkpid_score",
-      "t0err",
-      "lh_tandip",
-      "trkfit_time",
-      "nhits",
-      "min_dT",
-      "absolute_min_dT",
-      "NST",
-      "NOPA",
-      "TSDA",
-      "lh_d0",
-      "nactive",
-      "pdg_parent"};
-
-  for (const auto& variable : variables) {
-    if (!allowed.count(variable)) {
-      throw std::runtime_error("Unknown output variable: " + variable);
-    }
-  }
-}
-
-static OutputRow make_output_row(
-    int run,
-    int subrun,
-    int event,
-    const mu2e::TrackEvent& track,
-    const std::vector<mu2e::CrvHitInfoReco>& crvHits,
-    bool needMinDT,
-    bool needAbsoluteMinDT)
-{
-  OutputRow row;
-
+// -----------------------------------------------------------------------------
+// Row construction: only requested fields are computed.
+// NST / NOPA / TSDA are passed in (already computed by preselection).
+// -----------------------------------------------------------------------------
+static inline void make_output_row(OutputRow& row,
+                                   const VarMask& mask,
+                                   int run, int subrun, int event,
+                                   const mu2e::TrackEvent& track,
+                                   const std::vector<mu2e::CrvHitInfoReco>& crvHits,
+                                   int NST, int NOPA, int TSDA) {
   row.run = run;
   row.subrun = subrun;
   row.event = event;
 
-  row.trkfit_mom_R = track.get_trkfit_mom().R();
-  row.trkquality = track.get_trkqual();
-  row.trkpid_score = track.get_trkpid_score();
-  row.t0err = track.get_lh_t0err();
-  row.lh_tandip = track.get_loophelix_tanDip();
-  row.trkfit_time = track.get_trkfit_time();
-  row.lh_d0 = track.get_loophelix_d0();
+  row.NST = NST;
+  row.NOPA = NOPA;
+  row.TSDA = TSDA;
 
-  row.nhits = track.get_nhits0();
-  row.NST = track.get_trk_nstup() + track.get_trk_nstdown();
-  row.NOPA = track.get_trk_opainter();
-  row.TSDA = track.get_trk_tsdainter();
+  const float trkTime = track.get_trkfit_time();
+  row.trkfit_time = trkTime;
 
-  row.nactive = static_cast<int>(crvHits.size());
-  row.pdg_parent = track.get_sim_pdg_parent();
+  if (has(mask, Var::trkfit_mom_R)) row.trkfit_mom_R = track.get_trkfit_mom().R();
+  if (has(mask, Var::trkquality))   row.trkquality = track.get_trkqual();
+  if (has(mask, Var::trkpid_score)) row.trkpid_score = track.get_trkpid_score();
+  if (has(mask, Var::t0err))        row.t0err = track.get_t0err();
+  if (has(mask, Var::lh_tandip))    row.lh_tandip = track.get_loophelix_tanDip();
+  if (has(mask, Var::lh_d0))        row.lh_d0 = track.get_loophelix_d0();
+  if (has(mask, Var::nhits))        row.nhits = track.get_nhits0();
+  if (has(mask, Var::st_boundary))  row.st_boundary = track.get_st_boundary() ? 1 : 0;
+  if (has(mask, Var::nactive))      row.nactive = track.get_nactive0();
+  if (has(mask, Var::pdg_parent))   row.pdg_parent = track.get_sim_pdg_parent();
 
-  if ((needMinDT || needAbsoluteMinDT) && !crvHits.empty()) {
-    mu2e::TrackEvent mutableTrack = track; // set_crv_min_dT needs non-const ref
-    const float deltaT = set_crv_min_dT(mutableTrack, crvHits, track.get_trkfit_time());
-
-    if (needMinDT) row.min_dT = deltaT;
-    if (needAbsoluteMinDT) row.absolute_min_dT = std::abs(deltaT);
+  const bool needDT = has(mask, Var::min_dT) || has(mask, Var::absolute_min_dT);
+  if (needDT && !crvHits.empty()) {
+    mu2e::TrackEvent mutableTrack = track;  // set_crv_min_dT needs non-const ref
+    const float deltaT = set_crv_min_dT(mutableTrack, crvHits, trkTime);
+    row.min_dT = deltaT;
+    row.absolute_min_dT = std::abs(deltaT);
   }
-
-  return row;
 }
 
-static void create_requested_branches(
-    TTree& tree,
-    const std::vector<std::string>& variables,
-    OutputRow& row)
-{
+// -----------------------------------------------------------------------------
+// Branch creation via enum switch
+// -----------------------------------------------------------------------------
+static void create_requested_branches(TTree& tree,
+                                      const std::vector<Var>& vars,
+                                      OutputRow& row) {
   tree.Branch("run", &row.run, "run/I");
   tree.Branch("subrun", &row.subrun, "subrun/I");
   tree.Branch("event", &row.event, "event/I");
 
-  for (const auto& variable : variables) {
-    if (variable == "trkfit_mom_R") {
-      tree.Branch("trkfit_mom_R", &row.trkfit_mom_R, "trkfit_mom_R/F");
-    } else if (variable == "trkquality") {
-      tree.Branch("trkquality", &row.trkquality, "trkquality/F");
-    } else if (variable == "trkpid_score") {
-      tree.Branch("trkpid_score", &row.trkpid_score, "trkpid_score/F");
-    } else if (variable == "t0err") {
-      tree.Branch("t0err", &row.t0err, "t0err/F");
-    } else if (variable == "lh_tandip") {
-      tree.Branch("lh_tandip", &row.lh_tandip, "lh_tandip/F");
-    } else if (variable == "trkfit_time") {
-      tree.Branch("trkfit_time", &row.trkfit_time, "trkfit_time/F");
-    } else if (variable == "min_dT") {
-      tree.Branch("min_dT", &row.min_dT, "min_dT/F");
-    } else if (variable == "absolute_min_dT") {
-      tree.Branch("absolute_min_dT", &row.absolute_min_dT, "absolute_min_dT/F");
-    } else if (variable == "lh_d0") {
-      tree.Branch("lh_d0", &row.lh_d0, "lh_d0/F");
-    } else if (variable == "nhits") {
-      tree.Branch("nhits", &row.nhits, "nhits/I");
-    } else if (variable == "NST") {
-      tree.Branch("NST", &row.NST, "NST/I");
-    } else if (variable == "NOPA") {
-      tree.Branch("NOPA", &row.NOPA, "NOPA/I");
-    } else if (variable == "TSDA") {
-      tree.Branch("TSDA", &row.TSDA, "TSDA/I");
-    } else if (variable == "nactive") {
-      tree.Branch("nactive", &row.nactive, "nactive/I");
-    } else if (variable == "pdg_parent") {
-      tree.Branch("pdg_parent", &row.pdg_parent, "pdg_parent/I");
+  for (const Var v : vars) {
+    switch (v) {
+      case Var::trkfit_mom_R:    tree.Branch("trkfit_mom_R", &row.trkfit_mom_R, "trkfit_mom_R/F"); break;
+      case Var::trkquality:      tree.Branch("trkquality", &row.trkquality, "trkquality/F"); break;
+      case Var::trkpid_score:    tree.Branch("trkpid_score", &row.trkpid_score, "trkpid_score/F"); break;
+      case Var::t0err:           tree.Branch("t0err", &row.t0err, "t0err/F"); break;
+      case Var::lh_tandip:       tree.Branch("lh_tandip", &row.lh_tandip, "lh_tandip/F"); break;
+      case Var::trkfit_time:     tree.Branch("trkfit_time", &row.trkfit_time, "trkfit_time/F"); break;
+      case Var::min_dT:          tree.Branch("min_dT", &row.min_dT, "min_dT/F"); break;
+      case Var::absolute_min_dT: tree.Branch("absolute_min_dT", &row.absolute_min_dT, "absolute_min_dT/F"); break;
+      case Var::lh_d0:           tree.Branch("lh_d0", &row.lh_d0, "lh_d0/F"); break;
+      case Var::nhits:           tree.Branch("nhits", &row.nhits, "nhits/I"); break;
+      case Var::NST:             tree.Branch("NST", &row.NST, "NST/I"); break;
+      case Var::st_boundary:     tree.Branch("st_boundary", &row.st_boundary, "st_boundary/I"); break;
+      case Var::NOPA:            tree.Branch("NOPA", &row.NOPA, "NOPA/I"); break;
+      case Var::TSDA:            tree.Branch("TSDA", &row.TSDA, "TSDA/I"); break;
+      case Var::nactive:         tree.Branch("nactive", &row.nactive, "nactive/I"); break;
+      case Var::pdg_parent:      tree.Branch("pdg_parent", &row.pdg_parent, "pdg_parent/I"); break;
+      case Var::kCount:          break;
     }
   }
 }
 
-static void run_one(
-    const Job& job,
-    const std::vector<std::string>& requestedVariables)
-{
-  const auto variables = deduplicate_keep_order(requestedVariables);
-
-  const bool needMinDT =
-      std::find(variables.begin(), variables.end(), "min_dT") != variables.end();
-
-  const bool needAbsoluteMinDT =
-      std::find(variables.begin(), variables.end(), "absolute_min_dT") != variables.end();
+// -----------------------------------------------------------------------------
+// Main processing
+// -----------------------------------------------------------------------------
+static void run_one(const Job& job,
+                    const std::vector<std::string>& requestedVariables,
+                    const OutputTuning& tuning,
+                    StageTimer& timer) {
+  VarMask mask;
+  const std::vector<Var> vars = parse_variables(requestedVariables, mask);
 
   TChain chain(job.inTree.c_str());
   add_input_spec(chain, job.inputSpec);
-
   const Long64_t nEntries = chain.GetEntries();
+  std::cout << "[INFO] input entries = " << nEntries << "\n";
+  timer.mark("open input chain");
 
   ROOT::RDataFrame dataframe(chain);
   auto rootNode = std::make_shared<ROOT::RDF::RNode>(dataframe);
 
   EventWide2025 eventWide(rootNode, job.trackType, job.selection);
+
+      auto c_df_event               = eventWide.df_event->Count();
+  auto c_goodfit_status         = eventWide.df_pass_goodfit_status->Count();
+  auto c_pass_entrance          = eventWide.df_pass_entrance->Count();
+  auto c_is_electron            = eventWide.df_is_electron->Count();
+  auto c_pass_downstream        = eventWide.df_pass_downstream->Count();
+  auto c_pass_charge            = eventWide.df_pass_charge->Count();
+  auto c_pass_trigger_bits      = eventWide.df_pass_trigger_bits->Count();
+  auto c_pass_upstream_veto     = eventWide.df_pass_upstream_veto->Count();
+  auto c_pass_multitrk_veto     = eventWide.df_pass_multitrk_veto->Count();
+
+
+  std::cout << "\n[EVENTWIDE COUNTS]\n";
+  std::cout << "  df_event (passConstruction):          " << *c_df_event << "\n";
+  std::cout << "  pass_goodfit_and_status:              " << *c_goodfit_status << "\n";
+  std::cout << "  pass_entrance:                        " << *c_pass_entrance << "\n";
+  std::cout << "  pass_is_electron:                     " << *c_is_electron << "\n";
+  std::cout << "  pass_is_downstream:                   " << *c_pass_downstream << "\n";
+  std::cout << "  pass_charge:                          " << *c_pass_charge << "\n";
+  std::cout << "  pass_trigger_bits:                    " << *c_pass_trigger_bits << "\n";
+  std::cout << "  pass_upstream_veto:                   " << *c_pass_upstream_veto << "\n";
+  std::cout << "  pass_multitrk_veto:                   " << *c_pass_multitrk_veto << "\n";
+
   ROOT::RDF::RNode node = *eventWide.df_pass_multitrk_veto;
+  timer.mark("build RDF graph (lazy)");
 
   const unsigned int nSlots =
       ROOT::IsImplicitMTEnabled() ? ROOT::GetThreadPoolSize() : 1U;
@@ -317,13 +408,12 @@ static void run_one(
   std::vector<std::vector<OutputRow>> rowsBySlot(nSlots);
   std::vector<CutflowCounter> cutflowBySlot(nSlots);
 
-  // Pre-reserve once per slot (avoid per-event reserve churn)
-  const double rowsPerEventGuess = 0.6; // tune if desired
-  const std::size_t totalRowsGuess = static_cast<std::size_t>(nEntries * rowsPerEventGuess);
-  for (auto& rows : rowsBySlot) {
-    rows.reserve(totalRowsGuess / nSlots + 2048);
-  }
+  const double rowsPerEventGuess = 0.6;
+  const std::size_t totalRowsGuess =
+      static_cast<std::size_t>(static_cast<double>(nEntries) * rowsPerEventGuess);
+  for (auto& rows : rowsBySlot) rows.reserve(totalRowsGuess / nSlots + 2048);
 
+  // The event loop runs here (all upstream Defines/Filters execute now).
   node.ForeachSlot(
       [&](unsigned int slot,
           const int run,
@@ -332,59 +422,67 @@ static void run_one(
           const std::vector<mu2e::TrackEvent>& allTracks,
           const mu2e::TrackEventIndices& selectedIndices,
           const std::vector<mu2e::CrvHitInfoReco>& crvHits) {
-        auto& rows = rowsBySlot.at(slot);
-        auto& cutflow = cutflowBySlot.at(slot);
+        auto& rows = rowsBySlot[slot];
+        auto& cutflow = cutflowBySlot[slot];
 
         cutflow.nEvents += 1;
-        cutflow.nTracksTotal += static_cast<ULong64_t>(allTracks.size());
-        cutflow.nTracksSelected += static_cast<ULong64_t>(selectedIndices.size());
+        cutflow.nTracksTotal += allTracks.size();
+        cutflow.nTracksSelected += selectedIndices.size();
+
+        const std::size_t nAll = allTracks.size();
 
         for (const auto trackIndex : selectedIndices) {
-          if (trackIndex >= allTracks.size()) continue;
-
+          if (trackIndex >= nAll) continue;
           const auto& track = allTracks[trackIndex];
 
+	  // Compute once; do NOT hard-cut these here.
           const int NST = track.get_trk_nstup() + track.get_trk_nstdown();
+          //if (NST <= 0) continue;
+          //cutflow.nTracksPassNST += 1;
+
           const int NOPA = track.get_trk_opainter();
+          //if (NOPA != 0) continue;
+          //cutflow.nTracksPassNST_NOPA += 1;
+
           const int TSDA = track.get_trk_tsdainter();
+          //if (TSDA != 0) continue;
+          //cutflow.nTracksPassNST_NOPA_TSDA += 1;
 
-          // hardcoded preselection
-          if (NST <= 0) continue;
-          cutflow.nTracksPassNST += 1;
+	  // Diagnostic counters only (no rejection).
+          if (NST > 0) {
+            ++cutflow.nTracksPassNST;
+            if (NOPA == 0) {
+              ++cutflow.nTracksPassNST_NOPA;
+              if (TSDA == 0) {
+                ++cutflow.nTracksPassNST_NOPA_TSDA;
+              }
+            }
+          }
 
-          if (NOPA != 0) continue;
-          cutflow.nTracksPassNST_NOPA += 1;
+          rows.emplace_back();
+          make_output_row(rows.back(), mask, run, subrun, event,
+                          track, crvHits, NST, NOPA, TSDA);
 
-          if (TSDA != 0) continue;
-          cutflow.nTracksPassNST_NOPA_TSDA += 1;
-
-          rows.emplace_back(
-              make_output_row(
-                  run,
-                  subrun,
-                  event,
-                  track,
-                  crvHits,
-                  needMinDT,
-                  needAbsoluteMinDT));
-        }
+	  cutflow.nTracksWritten;
+	  
+	}
       },
-      {"run",
-       "subrun",
-       "event",
-       "tracksEvent",
-       "tracksEvent_pass_multitrk_veto",
-       "crvcoincs"});
+      {"run", "subrun", "event",
+       "tracksEvent", "tracksEvent_pass_multitrk_veto", "crvcoincs"});
 
-  // compression level 1 = faster write for intermediate files
-  TFile outputFile(job.outFile.c_str(), "RECREATE", "", 1);
-  if (outputFile.IsZombie()) {
+  timer.mark("event loop");
+
+  // ---- Output ---------------------------------------------------------------
+  TFile outputFile(job.outFile.c_str(), "RECREATE", "", tuning.compression);
+  if (outputFile.IsZombie())
     throw std::runtime_error("Cannot create output file: " + job.outFile);
-  }
 
   TTree outputTree(job.outTree.c_str(), job.outTree.c_str());
   OutputRow outputRow;
-  create_requested_branches(outputTree, variables, outputRow);
+  create_requested_branches(outputTree, vars, outputRow);
+
+  outputTree.SetAutoFlush(tuning.autoFlush);
+  if (tuning.basketSize > 0) outputTree.SetBasketSize("*", tuning.basketSize);
 
   CutflowCounter total;
   for (std::size_t slot = 0; slot < rowsBySlot.size(); ++slot) {
@@ -392,49 +490,59 @@ static void run_one(
       outputRow = row;
       outputTree.Fill();
     }
+    total.add(cutflowBySlot[slot]);
 
-    total.nEvents += cutflowBySlot[slot].nEvents;
-    total.nTracksTotal += cutflowBySlot[slot].nTracksTotal;
-    total.nTracksSelected += cutflowBySlot[slot].nTracksSelected;
-    total.nTracksPassNST += cutflowBySlot[slot].nTracksPassNST;
-    total.nTracksPassNST_NOPA += cutflowBySlot[slot].nTracksPassNST_NOPA;
-    total.nTracksPassNST_NOPA_TSDA += cutflowBySlot[slot].nTracksPassNST_NOPA_TSDA;
+    // Free slot memory as soon as it's written.
+    std::vector<OutputRow>().swap(rowsBySlot[slot]);
   }
 
   outputFile.cd();
   outputTree.Write();
   outputFile.Close();
+  timer.mark("write output");
 
+  // ---- Report ---------------------------------------------------------------
   std::cout << "[CUTFLOW] events seen: " << total.nEvents << "\n";
   std::cout << "[CUTFLOW] tracks in canonical tracksEvent: " << total.nTracksTotal << "\n";
   std::cout << "[CUTFLOW] tracks selected by multitrack veto: " << total.nTracksSelected << "\n";
+  std::cout << "[CUTFLOW] tracks written (no NST/NOPA/TSDA/st_boundary hard cuts): "
+            << total.nTracksWritten << "\n";
   std::cout << "[CUTFLOW] tracks passing NST>0: " << total.nTracksPassNST << "\n";
   std::cout << "[CUTFLOW] tracks passing NST>0 && NOPA==0: " << total.nTracksPassNST_NOPA << "\n";
   std::cout << "[CUTFLOW] tracks passing NST>0 && NOPA==0 && TSDA==0: "
             << total.nTracksPassNST_NOPA_TSDA << "\n";
-
-  std::cout << "[DONE] " << job.outFile << " rows=" << total.nTracksPassNST_NOPA_TSDA << "\n";
+  std::cout << "[DONE] " << job.outFile << " rows=" << total.nTracksWritten << "\n";
 }
 
+// -----------------------------------------------------------------------------
+// main
+// -----------------------------------------------------------------------------
 int main(int argc, char* argv[]) {
-  unsigned int nThreads = 4U; // default
+  StageTimer timer;
 
-  const char* environment = std::getenv("MU2E_IMT_THREADS");
-  if (environment != nullptr) {
-    const int requested = std::atoi(environment);
-    nThreads = requested > 0 ? static_cast<unsigned int>(requested) : 0U;
-  }
-
-  if (nThreads > 0U) {
-    ROOT::EnableImplicitMT(nThreads);
-    std::cout << "[INFO] EnableImplicitMT(" << nThreads << ")\n";
+  // Threads: default 4, override with MU2E_IMT_THREADS (0 disables).
+  const long long requestedThreads = env_ll("MU2E_IMT_THREADS", 4);
+  if (requestedThreads > 0) {
+    ROOT::EnableImplicitMT(static_cast<unsigned int>(requestedThreads));
+    std::cout << "[INFO] EnableImplicitMT(" << requestedThreads << ")\n";
   } else {
     ROOT::DisableImplicitMT();
     std::cout << "[INFO] ImplicitMT disabled\n";
   }
 
+  // Output tuning hooks.
+  OutputTuning tuning;
+  tuning.autoFlush = env_ll("MU2E_AUTOFLUSH", tuning.autoFlush);
+  tuning.basketSize = static_cast<Int_t>(env_ll("MU2E_BASKET_SIZE", tuning.basketSize));
+  tuning.compression = static_cast<int>(env_ll("MU2E_COMPRESSION", tuning.compression));
+
+  std::cout << "[INFO] AutoFlush=" << tuning.autoFlush
+            << " BasketSize=" << tuning.basketSize
+            << " Compression=" << tuning.compression << "\n";
+
   if (argc < 4) {
-    std::cerr << "Usage: " << argv[0] << " <config.json> <input_spec> <output.root>\n";
+    std::cerr << "Usage: " << argv[0] << " <config.json> <input_spec> <output.root>\n"
+              << "Env: MU2E_IMT_THREADS, MU2E_AUTOFLUSH, MU2E_BASKET_SIZE, MU2E_COMPRESSION\n";
     return 1;
   }
 
@@ -443,23 +551,24 @@ int main(int argc, char* argv[]) {
   const std::string outputPath = argv[3];
 
   const OutputConfig config = read_config(configPath);
-  validate_variables(config.outputVariables);
 
-  const Job job{
-      inputSpec,
-      config.inTree,
-      outputPath,
-      config.outTree,
-      config.selection,
-      config.trackType};
+  const Job job{inputSpec, config.inTree, outputPath,
+                config.outTree, config.selection, config.trackType};
 
   std::cout << "[INFO] selection = " << config.selection << "\n";
   std::cout << "[INFO] trackType = " << config.trackType << "\n";
   std::cout << "[INFO] inputSpec = " << inputSpec << "\n";
   std::cout << "[INFO] output = " << outputPath << "\n";
+  timer.mark("setup/config");
 
-  run_one(job, config.outputVariables);
+  try {
+    run_one(job, config.outputVariables, tuning, timer);
+  } catch (const std::exception& e) {
+    std::cerr << "[ERROR] " << e.what() << "\n";
+    return 2;
+  }
 
+  timer.mark("finished");
   std::cout << "[ALL DONE]\n";
   return 0;
 }

@@ -77,7 +77,7 @@ int main(int argc, char* argv[])
   size_t found_all = cuts.find(allCut);
   size_t found_time = cuts.find(timeCut);
   if(found_none!=std::string::npos){
-    dataFrameMap["all"]=&EventWide2025::df_pass_trk_cuts;
+    dataFrameMap["all"]=&EventWide2025::df_var_defn;
   }
   else if (found_time!=std::string::npos){
     dataFrameMap["all"]=&EventWide2025::df_pass_trk_cuts_coinc_time_cuts;

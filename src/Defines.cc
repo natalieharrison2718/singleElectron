@@ -21,6 +21,8 @@
 #include "TF1.h"
 #include "TH1F.h"
 
+#include <ROOT/RDataFrame.hxx>
+
 namespace mu2e {
 
 namespace {
@@ -105,20 +107,43 @@ void assignCenterAndExitFields(
     const std::size_t count =
         std::min(segments.size(), loopHelices.size());
 
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto& segment = segments[i];
-        const auto& loopHelix = loopHelices[i];
+    int middleIndex = -1;
+    int exitIndex = -1;
 
-        if (segment.sid == 1) {
-            output.set_hit_count(nhits);
-            output.set_trk_mom_center(segment.mom.R());
-            output.set_lh_t0err(loopHelix.t0err);
-        } else if (segment.sid == 2) {
-            output.set_trk_mom_exit(segment.mom.R());
+    for (std::size_t i = 0; i < count; ++i) {
+        if (segments[i].sid == 1 &&
+            (middleIndex < 0 ||
+             segments[i].time <
+                 segments[static_cast<std::size_t>(middleIndex)].time)) {
+            middleIndex = static_cast<int>(i);
         }
+
+        if (segments[i].sid == 2 &&
+            (exitIndex < 0 ||
+             segments[i].time <
+                 segments[static_cast<std::size_t>(exitIndex)].time)) {
+            exitIndex = static_cast<int>(i);
+        }
+    }
+
+    if (middleIndex >= 0) {
+        const auto index =
+            static_cast<std::size_t>(middleIndex);
+
+        output.set_hit_count(nhits);
+        output.set_trk_mom_center(segments[index].mom.R());
+        output.set_lh_t0err(loopHelices[index].t0err);
+    }
+
+    if (exitIndex >= 0) {
+        const auto index =
+            static_cast<std::size_t>(exitIndex);
+
+        output.set_trk_mom_exit(segments[index].mom.R());
     }
 }
 
+  
 bool buildTrackEventCandidate(
     std::size_t track,
     const std::vector<std::vector<mu2e::SimInfo>>& trkmcsim,
@@ -753,75 +778,108 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
             true,
             150.0f);
 
+        
     tbb::enumerable_thread_specific<
-        std::vector<mu2e::TrackEvent>>
-        threadLocal;
+      std::vector<mu2e::TrackEvent>>
+      threadLocal;
+    
+    const auto build_one_track =
+      [&](std::size_t track,
+          std::vector<mu2e::TrackEvent>& destination) {
+        mu2e::TrackEvent candidate;
+	
+        if (!buildTrackEventCandidate(
+				      track,
+				      trkmcsim,
+				      trksegsmc,
+				      trkSegsInfo,
+				      loopHelixInfo,
+				      metadata,
+				      nhits,
+				      nactive,
+				      trkqual,
+				      trk_status,
+				      event_num,
+				      event_subrun,
+				      track_pdg,
+				      sectorNumber,
+				      track_fitcon,
+				      track_goodfit,
+				      track_nmatactive,
+				      track_nnullambig,
+				      calo_edep,
+				      calo_dt,
+				      trkmc_nstup,
+				      trkmc_nstdown,
+				      trkmc_nipaup,
+				      trkmc_nipadown,
+				      trk_nstup,
+				      trk_nstdown,
+				      trk_nipaup,
+				      trk_nipadown,
+				      trk_opainter,
+				      trk_tsdainter,
+				      trkpid,
+				      upstream_veto_pass,
+				      no_multi_trk_veto_pass,
+				      candidate)) {
+          return;
+        }
 
-    tbb::parallel_for(
-        tbb::blocked_range<std::size_t>(
-            0,
-            trkSegsInfo.size()),
-        [&](const tbb::blocked_range<std::size_t>& range) {
-            auto& localEvents = threadLocal.local();
-            localEvents.reserve(
-                localEvents.size() + range.size());
+        destination.emplace_back(
+				 std::move(candidate));
+      };
 
-            for (std::size_t track = range.begin();
-                 track < range.end();
-                 ++track) {
-                mu2e::TrackEvent candidate;
+    /*
+     * EventWide2025 is called inside ROOT RDataFrame.
+     *
+     * When ROOT implicit MT is enabled, ROOT is already parallelizing
+     * over events. Do not launch another TBB parallel_for inside each
+     * event, because that causes nested parallelism and CPU oversubscription.
+     */
+    if (ROOT::IsImplicitMTEnabled()) {
+      auto& localEvents = threadLocal.local();
+      
+      localEvents.reserve(
+			  localEvents.size() + trkSegsInfo.size());
+      
+      for (std::size_t track = 0;
+	   track < trkSegsInfo.size();
+	   ++track) {
+	build_one_track(track, localEvents);
+      }
+    } else {
+      /*
+       * If ROOT IMT is disabled, use TBB to parallelize tracks
+       * within the event.
+       */
+      tbb::parallel_for(
+			tbb::blocked_range<std::size_t>(
+							0,
+							trkSegsInfo.size()),
+			[&](const tbb::blocked_range<std::size_t>& range) {
+			  auto& localEvents = threadLocal.local();
+			  
+			  localEvents.reserve(
+					      localEvents.size() + range.size());
 
-                if (!buildTrackEventCandidate(
-                        track,
-                        trkmcsim,
-                        trksegsmc,
-                        trkSegsInfo,
-                        loopHelixInfo,
-                        metadata,
-                        nhits,
-                        nactive,
-                        trkqual,
-                        trk_status,
-                        event_num,
-                        event_subrun,
-                        track_pdg,
-                        sectorNumber,
-                        track_fitcon,
-                        track_goodfit,
-                        track_nmatactive,
-                        track_nnullambig,
-                        calo_edep,
-                        calo_dt,
-                        trkmc_nstup,
-                        trkmc_nstdown,
-                        trkmc_nipaup,
-                        trkmc_nipadown,
-                        trk_nstup,
-                        trk_nstdown,
-                        trk_nipaup,
-                        trk_nipadown,
-                        trk_opainter,
-			trk_tsdainter,
-                        trkpid,
-                        upstream_veto_pass,
-                        no_multi_trk_veto_pass,
-                        candidate)) {
-                    continue;
-                }
-
-                localEvents.emplace_back(
-                    std::move(candidate));
-            }
-        });
-
-    std::size_t totalSize = 0;
-
-    for (const auto& local : threadLocal) {
-        totalSize += local.size();
+			  for (std::size_t track = range.begin();
+			       track < range.end();
+			       ++track) {
+			    build_one_track(track, localEvents);
+			  }
+			});
     }
-
+    
+    
+    std::size_t totalSize = 0;
+    
+    for (const auto& local : threadLocal) {
+      totalSize += local.size();
+    }
+    
     trackEvents.reserve(totalSize);
-
+    
     for (auto& local : threadLocal) {
         trackEvents.insert(
             trackEvents.end(),
@@ -1018,64 +1076,89 @@ void printPEsPerLayer(
         << std::endl;
 }
 
+float set_crv_min_dT_to_mid_dT_dist(
+    mu2e::TrackEvent& trackEvent,
+    const std::vector<mu2e::CrvHitInfoReco>& crvcoincs,
+    float trkfit_time)
+{
+  if (crvcoincs.empty()) {
+    return -9999.0f;
+  }
+
+
+  const auto minimum =
+    std::min_element(
+		     crvcoincs.begin(),
+		     crvcoincs.end(),
+		     [trkfit_time](
+				   const mu2e::CrvHitInfoReco& a,
+				   const mu2e::CrvHitInfoReco& b) {
+		       return std::fabs(
+					(trkfit_time - a.time) - 48.2f) <
+			 std::fabs(
+				   (trkfit_time - b.time) - 48.2f);
+		     });
+  
+  const float delta_time =
+    trkfit_time - minimum->time;
+  
+  trackEvent.set_min_dT(delta_time);
+
+  return delta_time;
+}
+
 float set_crv_min_dT(
     mu2e::TrackEvent& trackEvent,
     const std::vector<mu2e::CrvHitInfoReco>& crvcoincs,
     float trkfit_time)
 {
-    if (crvcoincs.empty()) {
-        return -999.0f;
+    float best = std::numeric_limits<float>::infinity();
+
+    for (const auto& c : crvcoincs) {
+        const float dt = trkfit_time - c.time;
+        if (dt > 0.0f && dt < best) {
+            best = dt;
+        }
     }
 
-    const auto minimum =
-        std::min_element(
-            crvcoincs.begin(),
-            crvcoincs.end(),
-            [trkfit_time](
-                const mu2e::CrvHitInfoReco& a,
-                const mu2e::CrvHitInfoReco& b) {
-                return std::fabs(
-                           (trkfit_time - a.time) - 48.2f) <
-                       std::fabs(
-                           (trkfit_time - b.time) - 48.2f);
-            });
+    if (!std::isfinite(best)) {
+        trackEvent.set_min_dT(-9999.0f);
+        return -9999.0f;
+    }
 
-    const float delta_time =
-        trkfit_time - minimum->time;
-
-    trackEvent.set_min_dT(delta_time);
-
-    return delta_time;
+    trackEvent.set_min_dT(best);
+    return best;
 }
 
+
 float set_crv_absolute_min_dT(
-    mu2e::TrackEvent& trackEvent,
-    const std::vector<mu2e::CrvHitInfoReco>& crvcoincs,
+			      mu2e::TrackEvent& trackEvent,
+			      const std::vector<mu2e::CrvHitInfoReco>& crvcoincs,
     float trkfit_time)
 {
-    if (crvcoincs.empty()) {
-        return -999.0f;
-    }
-
-    const auto minimum =
-        std::min_element(
-            crvcoincs.begin(),
-            crvcoincs.end(),
-            [trkfit_time](
-                const mu2e::CrvHitInfoReco& a,
-                const mu2e::CrvHitInfoReco& b) {
-                return std::fabs(
-                           trkfit_time - a.time) <
-                       std::fabs(
-                           trkfit_time - b.time);
-            });
-
-    const float delta_time =
-        trkfit_time - minimum->time;
-
-    trackEvent.set_absolute_min_dT(delta_time);
-
-    return delta_time;
+  if (crvcoincs.empty()) {
+    return -9999.0f;
+  }
+  
+  const auto minimum =
+    std::min_element(
+		     crvcoincs.begin(),
+		     crvcoincs.end(),
+		     [trkfit_time](
+				   const mu2e::CrvHitInfoReco& a,
+				   const mu2e::CrvHitInfoReco& b) {
+		       return std::fabs(
+					trkfit_time - a.time) <
+			 std::fabs(
+				   trkfit_time - b.time);
+		     });
+  
+  const float delta_time =
+    trkfit_time - minimum->time;
+  
+  trackEvent.set_absolute_min_dT(delta_time);
+  
+  return delta_time;
 }
 
 std::map<std::array<float, 4>, std::array<float, 4>>

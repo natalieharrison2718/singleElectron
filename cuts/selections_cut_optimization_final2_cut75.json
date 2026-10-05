@@ -1,0 +1,36 @@
+{
+  "selection": "selections_cut_optimization_final2_cut75",
+  "in_tree": "EventNtuple/ntuple",
+  "out_tree": "outTree",
+
+  "output_variables": [
+    "trkfit_mom_R",
+    "trkquality",
+    "trkpid_score",
+    "t0err",
+    "lh_tandip",
+    "trkfit_time",
+    "nhits",
+    "lh_d0",
+    "min_dT",
+    "nactive",
+    "st_boundary",
+    "NST",
+    "NOPA",
+    "TSDA"
+  ],
+
+  "trk_cut_order": [
+    "trkfit_time"  
+  ],
+    
+  "trk_cuts": {
+    "trkfit_time": {
+      "var": "trkfit_time",
+      "op": "between",
+      "min": "demfit_t0_min_cut",
+      "max": "demfit_t0_max_cut",
+      "label": "pass_t0"
+    }
+  }
+}
