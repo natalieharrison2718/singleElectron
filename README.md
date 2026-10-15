@@ -72,6 +72,20 @@ It is written to `S234_trackQualityEfficiency.{csv,root,pdf}` in the efficiency
 plot directory. It is a geometric, observational quantity, not particle
 identification.
 
+An independent three-point line-fit scan uses
+`Q = sum(d_perpendicular^2)` for the unweighted best-fit infinite 3D line
+through the S2/S3/S4 centroid. Q is in mm², not a calibrated chi-square or
+reduced chi-square: no positional uncertainties are assumed. It measures only
+relative track quality, not particle identity or S1 acceptance.
+`S234_LINE_FIT_Q_SCAN_MM2` defines inclusive cuts applied to the same valid,
+unambiguous reference **before** the nominal residual cut, with no S1 requirement.
+`S234_lineFitQuality.{csv,root,pdf,txt}` reports retained fractions and conditional
+S1 efficiencies (combined OR and each side at `MIN_PE_THRESHOLD`), including a
+no-cut baseline and absolute efficiency shifts in the CSV/ROOT tables. Empty
+denominators give NaN and are omitted from graphs. Invalid Q values remain in the
+reference denominator, fail finite Q cuts, and are counted separately. The
+existing residual-based selection and diagnostics remain unchanged for comparison.
+
 ## Running the main program: truthPDGEventWide_all
 
 Binary location (after compile):
