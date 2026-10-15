@@ -91,8 +91,6 @@ std::array<int, N_KEYS> keyList{};
 std::atomic<long long> totalEvents{0};
 
 std::mutex hMutex;
-std::mutex accumMutex;
-std::mutex fileMutex;
 
 static std::string plotPath(const std::string& filename)
 {
@@ -108,7 +106,7 @@ TH1D* hS1SidePEsZoom = nullptr;
 TH1D* hEachS1SidePEs[N_LAYERS][2]{};
 TH1D* hEachS1SidePEsZoom[N_LAYERS][2]{};
 
-// Shared branch buffers: protected by fileMutex.
+// Branch buffers are used only during post-loop output.
 Long64_t tRun = 0, tSubrun = 0, tEvent = 0;
 Int_t tSectorType = 0;
 Double_t tTime = 0.0, tPE = 0.0;
@@ -526,21 +524,68 @@ struct S234Stability {
     StabilityCounts reference;
     std::array<StabilityCounts, S234_DISTANCE_SCAN_MM.size()> scan{};
     std::array<StabilityCounts, S234_DISTANCE_SCAN_MM.size() + 1> bands{};
-
-    void merge(const S234Stability& other)
-    {
-        built += other.built;
-        ambiguous += other.ambiguous;
-        invalidCoordinates += other.invalidCoordinates;
-        degenerateEndpoints += other.degenerateEndpoints;
-        invalidMetric += other.invalidMetric;
-        reference.merge(other.reference);
-        for (std::size_t i = 0; i < scan.size(); ++i) scan[i].merge(other.scan[i]);
-        for (std::size_t i = 0; i < bands.size(); ++i) bands[i].merge(other.bands[i]);
-    }
 };
 
-S234Stability s234Stability; // Shared counts are protected by accumMutex.
+S234Stability s234Stability; // Populated only after ForeachSlot returns.
+
+enum class CandidateQuality {
+    valid, ambiguous, invalidCoordinates, degenerateEndpoints, invalidMetric
+};
+
+struct DebugHit {
+    int index, sectorType;
+    float time, pe;
+    std::array<float, 2 * N_LAYERS> sidePE;
+};
+
+struct FailureDetails {
+    float tMin, tMax;
+    std::array<int, 3> sectorIndices;
+    std::vector<DebugHit> hits;
+};
+
+struct CandidateDiagnostic {
+    int run, subrun, event, candidateIndex;
+    CandidateQuality quality = CandidateQuality::valid;
+    double residualMM = std::numeric_limits<double>::quiet_NaN();
+    CandidateResponse response;
+    // Only nominal failures retain hit-level data, and only when requested.
+    std::unique_ptr<FailureDetails> failure;
+};
+
+struct SlotDiagnostics {
+    std::vector<CandidateDiagnostic> s23, s234;
+};
+
+std::vector<SlotDiagnostics> slotDiagnostics;
+
+static void captureFailure(CandidateDiagnostic& record,
+                           const Candidate& candidate, const Hits& hits)
+{
+    if (!WRITE_DEBUG_FAILS ||
+        classifyS1(record.response, MIN_PE_THRESHOLD) == S1Outcome::pass) return;
+
+    record.failure = std::make_unique<FailureDetails>();
+    auto& details = *record.failure;
+    details.tMin = candidate.tMin;
+    details.tMax = candidate.tMax;
+    details.sectorIndices = {
+        candidate.s2Indices.front(), candidate.s3Indices.front(),
+        candidate.s4Indices.empty() ? -1 : candidate.s4Indices.front()};
+
+    std::vector<int> indices = candidate.s2Indices;
+    indices.insert(indices.end(), candidate.s3Indices.begin(), candidate.s3Indices.end());
+    indices.insert(indices.end(), candidate.s4Indices.begin(), candidate.s4Indices.end());
+    sortUnique(indices);
+    details.hits.reserve(indices.size());
+    for (const int index : indices) {
+        const auto& hit = hits.at(index);
+        DebugHit saved{index, hit.sectorType, hit.time, hit.PEs, {}};
+        std::copy(hit.sidePEsPerLayer.begin(), hit.sidePEsPerLayer.end(),
+                  saved.sidePE.begin());
+        details.hits.push_back(saved);
+    }
+}
 
 // ==========================
 // INITIALIZATION
@@ -644,175 +689,108 @@ static void initializeS1Histograms()
 // ==========================
 static void dumpFailures(
     AnalysisMode& mode,
-    const std::vector<const Candidate*>& failures,
-    const Hits& hits,
-    int run, int subrun, int event,
-    const std::vector<Candidate>& candidates,
-    const std::vector<double>* residuals,
-    const std::vector<CandidateResponse>& failureResponses)
+    const CandidateDiagnostic& record)
 {
-    if (!WRITE_DEBUG_FAILS || failures.empty()) return;
+    if (!record.failure) return;
+    const auto& details = *record.failure;
 
-    // Both modes share the branch buffers.
-    std::lock_guard<std::mutex> lock(fileMutex);
+    mode.debugText
+        << "RUN " << record.run
+        << ", SUBRUN " << record.subrun
+        << ", EVENT " << record.event
+        << " [" << mode.prefix << "]\n"
+        << "\tTIME WINDOW: ["
+        << details.tMin << ", " << details.tMax << "]\n";
 
-    for (std::size_t failure = 0; failure < failures.size(); ++failure) {
-        const Candidate* candidate = failures[failure];
+    if (&mode == &modeS234) {
+        tCandidateIndex = record.candidateIndex;
+        tResidualMM = record.residualMM;
+        tS2Index = details.sectorIndices[0];
+        tS3Index = details.sectorIndices[1];
+        tS4Index = details.sectorIndices[2];
+        const auto& response = record.response;
+        tS1Outcome = S1_OUTCOME_NAMES[static_cast<std::size_t>(
+            classifyS1(response, MIN_PE_THRESHOLD))];
+        tS1Coincidences = response.s1Coincidences;
+        tTimeCompatibleS1 = response.timeCompatibleS1;
+        mode.debugText << "\tCANDIDATE " << tCandidateIndex
+                       << ", S2/S3/S4 INDICES: " << tS2Index << '/'
+                       << tS3Index << '/' << tS4Index
+                       << ", RESIDUAL_MM: " << tResidualMM
+                       << ", S1_OUTCOME: " << tS1Outcome
+                       << ", S1_COINCIDENCES: " << tS1Coincidences
+                       << ", TIME_COMPATIBLE_S1: " << tTimeCompatibleS1 << '\n';
+    }
+
+    for (const auto& hit : details.hits) {
+        tRun = record.run;
+        tSubrun = record.subrun;
+        tEvent = record.event;
+        tSectorType = hit.sectorType;
+        tTime = hit.time;
+        tPE = hit.pe;
+        tHitIndex = hit.index;
+
+        std::copy(
+            hit.sidePE.begin(),
+            hit.sidePE.end(),
+            tSidePE);
+
+        if (mode.debugTree->Fill() < 0) {
+            throw std::runtime_error(
+                "Failed to fill debug tree for " + mode.prefix);
+        }
+
         mode.debugText
-            << "RUN " << run
-            << ", SUBRUN " << subrun
-            << ", EVENT " << event
-            << " [" << mode.prefix << "]\n"
-            << "\tTIME WINDOW: ["
-            << candidate->tMin << ", " << candidate->tMax << "]\n";
+            << "\t SECTOR TYPE: " << hit.sectorType
+            << ", TIME: " << hit.time
+            << ", PE: " << hit.pe
+            << ", SIDEPEsPERLAYER: [";
 
-        if (residuals) {
-            tCandidateIndex = static_cast<Int_t>(candidate - candidates.data());
-            tResidualMM = residuals->at(tCandidateIndex);
-            tS2Index = candidate->s2Indices.front();
-            tS3Index = candidate->s3Indices.front();
-            tS4Index = candidate->s4Indices.front();
-            const auto& response = failureResponses.at(failure);
-            tS1Outcome = S1_OUTCOME_NAMES[static_cast<std::size_t>(
-                classifyS1(response, MIN_PE_THRESHOLD))];
-            tS1Coincidences = response.s1Coincidences;
-            tTimeCompatibleS1 = response.timeCompatibleS1;
-            mode.debugText << "\tCANDIDATE " << tCandidateIndex
-                           << ", S2/S3/S4 INDICES: " << tS2Index << '/'
-                           << tS3Index << '/' << tS4Index
-                           << ", RESIDUAL_MM: " << tResidualMM
-                           << ", S1_OUTCOME: " << tS1Outcome
-                           << ", S1_COINCIDENCES: " << tS1Coincidences
-                           << ", TIME_COMPATIBLE_S1: " << tTimeCompatibleS1 << '\n';
+        for (int j = 0; j < 8; ++j) {
+            if (j != 0) mode.debugText << ", ";
+            mode.debugText << hit.sidePE[j];
         }
 
-        std::vector<int> indices = candidate->s2Indices;
-        indices.insert(indices.end(),
-                       candidate->s3Indices.begin(),
-                       candidate->s3Indices.end());
-        indices.insert(indices.end(),
-                       candidate->s4Indices.begin(),
-                       candidate->s4Indices.end());
-        sortUnique(indices);
-
-        for (const int index : indices) {
-            const auto& hit = hits.at(index);
-
-            tRun = run;
-            tSubrun = subrun;
-            tEvent = event;
-            tSectorType = hit.sectorType;
-            tTime = hit.time;
-            tPE = hit.PEs;
-            tHitIndex = index;
-
-            std::copy(
-                hit.sidePEsPerLayer.begin(),
-                hit.sidePEsPerLayer.end(),
-                tSidePE);
-
-            if (mode.debugTree->Fill() < 0) {
-                throw std::runtime_error(
-                    "Failed to fill debug tree for " + mode.prefix);
-            }
-
-            mode.debugText
-                << "\t SECTOR TYPE: " << hit.sectorType
-                << ", TIME: " << hit.time
-                << ", PE: " << hit.PEs
-                << ", SIDEPEsPERLAYER: [";
-
-            for (int j = 0; j < 8; ++j) {
-                if (j != 0) mode.debugText << ", ";
-                mode.debugText << hit.sidePEsPerLayer[j];
-            }
-
-            // Do not flush after every line.
-            mode.debugText << "]\n";
-        }
+        // Do not flush after every line.
+        mode.debugText << "]\n";
     }
 }
 
 // ==========================
-// OPTIMIZED MODE EVALUATION
+// DEFERRED DIAGNOSTIC AGGREGATION
 // ==========================
 static void processCandidates(
     AnalysisMode& mode,
-    const std::vector<Candidate>& candidates,
-    const std::vector<S1CachedHit>& cache,
-    const Hits& hits,
-    int run, int subrun, int event,
-    const std::vector<CandidateResponse>* responses = nullptr,
-    const std::vector<double>* residuals = nullptr)
+    const CandidateDiagnostic& record)
 {
-    if (candidates.empty()) return;
-
-    Counts localCombined{};
-    Counts localSide0{};
-    Counts localSide1{};
-
-    std::vector<const Candidate*> failures;
-    std::vector<CandidateResponse> failureResponses;
-
-    for (std::size_t index = 0; index < candidates.size(); ++index) {
-        const auto& candidate = candidates[index];
-        const CandidateResponse response = responses
-            ? responses->at(index) : evaluateCandidate(candidate, cache);
-
-        // Only inexpensive comparisons remain inside this loop.
-        for (int i = 0; i < N_KEYS; ++i) {
-            const bool pass0 = response.side0 >= keyList[i];
-            const bool pass1 = response.side1 >= keyList[i];
-
-            localSide0[i] += pass0;
-            localSide1[i] += pass1;
-            localCombined[i] += (pass0 || pass1);
-        }
-
-        // Reuse the same response for debug selection.
-        if (WRITE_DEBUG_FAILS &&
-            !(response.side0 >= keyList.front() ||
-              response.side1 >= keyList.front())) {
-            failures.push_back(&candidate);
-            failureResponses.push_back(response);
-        }
+    ++mode.totalCandidates;
+    for (int i = 0; i < N_KEYS; ++i) {
+        const bool pass0 = record.response.side0 >= keyList[i];
+        const bool pass1 = record.response.side1 >= keyList[i];
+        mode.passSide0[i] += pass0;
+        mode.passSide1[i] += pass1;
+        mode.passCombined[i] += pass0 || pass1;
+        mode.failSide0[i] += !pass0;
+        mode.failSide1[i] += !pass1;
+        mode.failCombined[i] += !(pass0 || pass1);
     }
 
-    const long long nCandidates =
-        static_cast<long long>(candidates.size());
-
-    {
-        std::lock_guard<std::mutex> lock(accumMutex);
-
-        mode.totalCandidates += nCandidates;
-
-        for (int i = 0; i < N_KEYS; ++i) {
-            mode.passCombined[i] += localCombined[i];
-            mode.passSide0[i] += localSide0[i];
-            mode.passSide1[i] += localSide1[i];
-
-            mode.failCombined[i] += nCandidates - localCombined[i];
-            mode.failSide0[i] += nCandidates - localSide0[i];
-            mode.failSide1[i] += nCandidates - localSide1[i];
-        }
-    }
-
-    dumpFailures(mode, failures, hits, run, subrun, event, candidates, residuals,
-                 failureResponses);
+    dumpFailures(mode, record);
 }
 
-static void selectS234(
+static std::size_t selectS234(
     const std::vector<Candidate>& built,
     const Hits& hits, const std::vector<S1CachedHit>& cache,
-    std::vector<Candidate>& selected,
-    std::vector<CandidateResponse>& responses,
-    std::vector<double>& residuals)
+    int run, int subrun, int event,
+    std::vector<CandidateDiagnostic>& records)
 {
-    S234Stability local;
-    local.built = static_cast<long long>(built.size());
+    std::size_t selected = 0;
     for (const auto& candidate : built) {
+        records.push_back({run, subrun, event, -1});
+        auto& record = records.back();
         if (!isUnambiguousS234(candidate)) {
-            ++local.ambiguous;
+            record.quality = CandidateQuality::ambiguous;
             continue;
         }
         const auto& p2 = hits.at(candidate.s2Indices.front()).pos;
@@ -823,41 +801,67 @@ static void selectS234(
                    std::isfinite(p.z());
         };
         if (!finite(p2) || !finite(p3) || !finite(p4)) {
-            ++local.invalidCoordinates;
+            record.quality = CandidateQuality::invalidCoordinates;
             continue;
         }
         if (p2.x() == p4.x() && p2.y() == p4.y() && p2.z() == p4.z()) {
-            ++local.degenerateEndpoints;
+            record.quality = CandidateQuality::degenerateEndpoints;
             continue;
         }
         const double distance = s234ResidualMM(candidate, hits);
         if (!std::isfinite(distance) || distance < 0.0) {
-            ++local.invalidMetric;
+            record.quality = CandidateQuality::invalidMetric;
             continue;
         }
         // One S1 scan per valid S234 candidate, reused for every selection.
-        const auto response = evaluateCandidate(candidate, cache);
-        local.reference.add(response);
-        for (std::size_t i = 0; i < S234_DISTANCE_SCAN_MM.size(); ++i) {
-            if (distance <= S234_DISTANCE_SCAN_MM[i]) local.scan[i].add(response);
-        }
-        const auto edge = std::lower_bound(
-            S234_DISTANCE_SCAN_MM.begin(), S234_DISTANCE_SCAN_MM.end(), distance);
-        local.bands[edge - S234_DISTANCE_SCAN_MM.begin()].add(response);
+        record.response = evaluateCandidate(candidate, cache);
+        record.residualMM = distance;
         if (distance <= NOMINAL_S234_DISTANCE_MM) {
-            selected.push_back(candidate);
-            responses.push_back(response);
-            residuals.push_back(distance);
+            record.candidateIndex = static_cast<int>(selected++);
+            captureFailure(record, candidate, hits);
         }
     }
-    std::lock_guard<std::mutex> lock(accumMutex);
-    s234Stability.merge(local);
+    return selected;
+}
+
+static void aggregateDiagnostics()
+{
+    for (auto& slot : slotDiagnostics) {
+        for (const auto& record : slot.s23) processCandidates(modeS23, record);
+        for (const auto& record : slot.s234) {
+            ++s234Stability.built;
+            switch (record.quality) {
+            case CandidateQuality::ambiguous: ++s234Stability.ambiguous; continue;
+            case CandidateQuality::invalidCoordinates: ++s234Stability.invalidCoordinates; continue;
+            case CandidateQuality::degenerateEndpoints: ++s234Stability.degenerateEndpoints; continue;
+            case CandidateQuality::invalidMetric: ++s234Stability.invalidMetric; continue;
+            case CandidateQuality::valid: break;
+            }
+            s234Stability.reference.add(record.response);
+            const auto edge = std::lower_bound(
+                S234_DISTANCE_SCAN_MM.begin(), S234_DISTANCE_SCAN_MM.end(), record.residualMM);
+            s234Stability.bands[edge - S234_DISTANCE_SCAN_MM.begin()].add(record.response);
+            if (record.candidateIndex >= 0) processCandidates(modeS234, record);
+        }
+        // Release retained failure details as soon as this slot has been written.
+        slot.s23.clear();
+        slot.s234.clear();
+    }
+    // Cumulative cuts are sums of disjoint bands; classify each response only
+    // for the reference and its band, not again for every distance cut.
+    StabilityCounts cumulative;
+    for (std::size_t i = 0; i < s234Stability.scan.size(); ++i) {
+        cumulative.merge(s234Stability.bands[i]);
+        s234Stability.scan[i] = cumulative;
+    }
+    slotDiagnostics.clear();
 }
 
 // ==========================
 // EVENT LOOP
 // ==========================
 static void efficiency(
+    unsigned int slot,
     const int& event,
     const int& run,
     const int& subrun,
@@ -886,9 +890,8 @@ static void efficiency(
 
     std::vector<Candidate> candidatesS23;
     std::vector<Candidate> builtS234;
-    std::vector<Candidate> candidatesS234;
-    std::vector<CandidateResponse> responsesS234;
-    std::vector<double> residualsS234;
+    auto& records = slotDiagnostics.at(slot);
+    std::size_t selectedS234 = 0;
 
     if (DO_S23) candidatesS23 = buildCandidatesS23(recoHits);
     if (DO_S234) builtS234 = buildCandidatesS234(recoHits);
@@ -896,8 +899,8 @@ static void efficiency(
     // Exactly one cache, shared by both analyses for this event.
     const auto cache = buildS1Cache(recoHits);
     if (DO_S234) {
-        selectS234(builtS234, recoHits, cache, candidatesS234,
-                   responsesS234, residualsS234);
+        selectedS234 = selectS234(builtS234, recoHits, cache, run, subrun, event,
+                                 records.s234);
     }
 
     {
@@ -907,22 +910,18 @@ static void efficiency(
             modeS23.tracksPerEvent->Fill(candidatesS23.size());
         }
         if (DO_S234) {
-            modeS234.tracksPerEvent->Fill(candidatesS234.size());
+            modeS234.tracksPerEvent->Fill(selectedS234);
         }
     }
 
-    if (candidatesS23.empty() && candidatesS234.empty()) return;
-
     if (DO_S23) {
-        processCandidates(
-            modeS23, candidatesS23, cache,
-            recoHits, run, subrun, event);
-    }
-
-    if (DO_S234) {
-        processCandidates(
-            modeS234, candidatesS234, cache,
-            recoHits, run, subrun, event, &responsesS234, &residualsS234);
+        for (std::size_t i = 0; i < candidatesS23.size(); ++i) {
+            const auto& candidate = candidatesS23[i];
+            records.s23.push_back({run, subrun, event, static_cast<int>(i)});
+            auto& record = records.s23.back();
+            record.response = evaluateCandidate(candidate, cache);
+            captureFailure(record, candidate, recoHits);
+        }
     }
 }
 
@@ -1343,15 +1342,11 @@ static void writeS234S1Diagnostics(const S234Stability& results)
     std::cout << "S234 S1 outcome summaries: " << plotPath("S234_s1Diagnostics.txt") << '\n';
 }
 
-// Called only after Foreach returns: no ROOT graphics or new output objects
+// Called only after ForeachSlot returns: no ROOT graphics or new output objects
 // are created by worker threads. CSV shifts are absolute efficiency differences.
 static void writeS234Stability()
 {
-    S234Stability results;
-    {
-        std::lock_guard<std::mutex> lock(accumMutex);
-        results = s234Stability;
-    }
+    const auto& results = s234Stability;
 
     long long bandTotal = 0;
     std::array<long long, 3> bandPass{};
@@ -1384,7 +1379,6 @@ static void writeS234Stability()
                  "shift = efficiency - no-cut efficiency (absolute, not percent).\n"
               << "Zero denominators give NaN; exclusions never enter the reference.\n";
 
-    std::lock_guard<std::mutex> lock(fileMutex);
     std::ofstream scanCSV(plotPath("S234_distanceStability.csv"));
     std::ofstream bandCSV(plotPath("S234_residualBands.csv"));
     if (!scanCSV || !bandCSV) {
@@ -1627,16 +1621,23 @@ int main()
         if (DO_S234) initializeMode(modeS234);
 
         ROOT::RDataFrame dataFrame(chain);
+        slotDiagnostics.resize(dataFrame.GetNSlots());
 
         const auto start = std::chrono::steady_clock::now();
 
-        dataFrame.Foreach(
+        dataFrame.ForeachSlot(
             efficiency,
             {"event", "run", "subrun", "crvcoincs"});
 
         const double seconds =
             std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - start).count();
+
+        const auto diagnosticsStart = std::chrono::steady_clock::now();
+        aggregateDiagnostics();
+        const double diagnosticsSeconds =
+            std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - diagnosticsStart).count();
 
         std::cout << "\nPRINTING THRESHOLD SUMMARIES:\n";
 
@@ -1647,7 +1648,8 @@ int main()
         const long long events = totalEvents.load();
 
         std::cout << "\nTotal number of events: " << events
-                  << "\nEvent-loop time: " << seconds << " seconds\n";
+                  << "\nEvent-loop time: " << seconds << " seconds\n"
+                  << "Diagnostic aggregation time: " << diagnosticsSeconds << " seconds\n";
 
         if (seconds > 0.0) {
             std::cout << "Processing rate: "
