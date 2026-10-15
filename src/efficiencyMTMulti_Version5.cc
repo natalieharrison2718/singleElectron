@@ -1,0 +1,1475 @@
+#include <ROOT/RDataFrame.hxx>
+#include <TCanvas.h>
+#include <TChain.h>
+#include <TEfficiency.h>
+#include <TFile.h>
+#include <TGraph.h>
+#include <TH1D.h>
+#include <TLegend.h>
+#include <TPad.h>
+#include <TROOT.h>
+#include <TString.h>
+#include <TTree.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <queue>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "mu2e_namespace.hh"
+
+// ==========================
+// CONFIGURATION
+// ==========================
+constexpr int MIN_PE_THRESHOLD = 8;
+constexpr int MAX_PE_THRESHOLD = 201;
+constexpr int STEP_PE = 2;
+constexpr int N_KEYS =
+    (MAX_PE_THRESHOLD - MIN_PE_THRESHOLD) / STEP_PE + 1;
+
+constexpr int N_LAYERS = 4;
+constexpr int MIN_LAYERS = 3;
+
+constexpr float MAX_TIME_DIFF_S2S3 = 25.0f;
+constexpr float MAX_TIME_DIFF_S234 = 25.0f;
+constexpr float MAX_TIME_DIFF_S1 = 50.0f;
+
+constexpr bool DO_S23 = true;
+constexpr bool DO_S234 = true;
+
+// Analysis choices, not detector-calibrated or user-supplied values.
+// Positions and perpendicular distances are in mm; the line is infinite.
+constexpr double NOMINAL_S234_DISTANCE_MM = 100.0;
+constexpr std::array<double, 10> S234_DISTANCE_SCAN_MM{
+    10, 20, 30, 50, 75, 100, 150, 200, 300, 500};
+static_assert(NOMINAL_S234_DISTANCE_MM > 0.0);
+static_assert([] {
+    double previous = 0.0;
+    for (double edge : S234_DISTANCE_SCAN_MM) {
+        if (!(edge > previous)) return false;
+        previous = edge;
+    }
+    return true;
+}(), "Distance scan edges must be positive and strictly increasing");
+
+// Disable for timing runs if you do not need failure dumps.
+constexpr bool WRITE_DEBUG_FAILS = true;
+
+// Zero lets ROOT choose the thread count.
+constexpr unsigned int N_THREADS = 0;
+
+constexpr const char* INPUT_FILE_LIST = "ntuples125026.txt";
+constexpr const char* PLOT_DIR = "../../plots/efficiency";
+
+static_assert(STEP_PE > 0);
+static_assert(MAX_PE_THRESHOLD >= MIN_PE_THRESHOLD);
+static_assert(MIN_LAYERS >= 1 && MIN_LAYERS <= N_LAYERS);
+
+const std::string GREEN = "\033[32m";
+const std::string RED = "\033[31m";
+const std::string RESET = "\033[0m";
+
+using Hits = std::vector<mu2e::CrvHitInfoReco>;
+using Counts = std::array<long long, N_KEYS>;
+
+std::array<int, N_KEYS> keyList{};
+
+std::atomic<long long> totalEvents{0};
+
+std::mutex hMutex;
+std::mutex accumMutex;
+std::mutex fileMutex;
+
+static std::string plotPath(const std::string& filename)
+{
+    return (std::filesystem::path(PLOT_DIR) / filename).string();
+}
+
+// ==========================
+// HISTOGRAMS
+// ==========================
+TH1D* hS1PEs = nullptr;
+TH1D* hS1SidePEs = nullptr;
+TH1D* hS1SidePEsZoom = nullptr;
+TH1D* hEachS1SidePEs[N_LAYERS][2]{};
+TH1D* hEachS1SidePEsZoom[N_LAYERS][2]{};
+
+// Shared branch buffers: protected by fileMutex.
+Long64_t tRun = 0, tSubrun = 0, tEvent = 0;
+Int_t tSectorType = 0;
+Double_t tTime = 0.0, tPE = 0.0;
+Double_t tSidePE[8]{};
+Int_t tCandidateIndex = -1, tHitIndex = -1;
+Int_t tS2Index = -1, tS3Index = -1, tS4Index = -1;
+Double_t tResidualMM = std::numeric_limits<double>::quiet_NaN();
+Double_t tNominalDistanceMM = NOMINAL_S234_DISTANCE_MM;
+
+struct AnalysisMode {
+    std::string prefix;
+    std::string description;
+
+    long long totalCandidates = 0;
+
+    Counts passCombined{};
+    Counts passSide0{};
+    Counts passSide1{};
+
+    Counts failCombined{};
+    Counts failSide0{};
+    Counts failSide1{};
+
+    TH1D* tracksPerEvent = nullptr;
+
+    std::unique_ptr<TFile> debugFile;
+    TTree* debugTree = nullptr;
+    std::ofstream debugText;
+
+    AnalysisMode(const char* p, const char* d)
+        : prefix(p), description(d)
+    {}
+};
+
+AnalysisMode modeS23("S23", "S2/S3");
+AnalysisMode modeS234("S234", "S2/S3/S4 (unambiguous, valid, nominal distance cut)");
+
+// ==========================
+// CANDIDATE BUILDING
+// ==========================
+struct Candidate {
+    std::vector<int> s2Indices;
+    std::vector<int> s3Indices;
+    std::vector<int> s4Indices;
+    float tMin;
+    float tMax;
+};
+
+static bool withinTimeWindow(float a, float b, float window)
+{
+    return std::fabs(a - b) <= window;
+}
+
+static std::vector<std::vector<int>>
+buildConnectedComponents(const std::vector<std::vector<int>>& adj)
+{
+    std::vector<std::vector<int>> components;
+    std::vector<char> visited(adj.size(), 0);
+
+    for (int i = 0; i < static_cast<int>(adj.size()); ++i) {
+        if (visited[i]) continue;
+
+        std::vector<int> component;
+        std::queue<int> pending;
+
+        visited[i] = 1;
+        pending.push(i);
+
+        while (!pending.empty()) {
+            const int u = pending.front();
+            pending.pop();
+            component.push_back(u);
+
+            for (const int v : adj[u]) {
+                if (!visited[v]) {
+                    visited[v] = 1;
+                    pending.push(v);
+                }
+            }
+        }
+
+        components.push_back(std::move(component));
+    }
+
+    return components;
+}
+
+static void sortUnique(std::vector<int>& indices)
+{
+    std::sort(indices.begin(), indices.end());
+    indices.erase(
+        std::unique(indices.begin(), indices.end()),
+        indices.end());
+}
+
+// A pair uses N=2; a triplet uses N=3.
+template <std::size_t N>
+struct Coincidence {
+    std::array<int, N> indices;
+    std::array<float, N> times;
+};
+
+// Preserves the original connectivity rule:
+// shared hit OR close times in any corresponding sector.
+template <std::size_t N>
+static std::vector<Candidate>
+mergeCoincidences(const std::vector<Coincidence<N>>& coincidences,
+                  float mergeWindow)
+{
+    if (coincidences.empty()) return {};
+
+    const int n = static_cast<int>(coincidences.size());
+    std::vector<std::vector<int>> adjacency(n);
+
+    for (int i = 0; i < n; ++i) {
+        for (int j = i + 1; j < n; ++j) {
+            bool connected = false;
+
+            for (std::size_t sector = 0; sector < N; ++sector) {
+                if (coincidences[i].indices[sector] ==
+                        coincidences[j].indices[sector] ||
+                    withinTimeWindow(
+                        coincidences[i].times[sector],
+                        coincidences[j].times[sector],
+                        mergeWindow)) {
+                    connected = true;
+                    break;
+                }
+            }
+
+            if (connected) {
+                adjacency[i].push_back(j);
+                adjacency[j].push_back(i);
+            }
+        }
+    }
+
+    const auto components = buildConnectedComponents(adjacency);
+
+    std::vector<Candidate> candidates;
+    candidates.reserve(components.size());
+
+    for (const auto& component : components) {
+        Candidate candidate;
+        candidate.tMin = std::numeric_limits<float>::infinity();
+        candidate.tMax = -std::numeric_limits<float>::infinity();
+
+        for (const int index : component) {
+            const auto& coincidence = coincidences[index];
+
+            candidate.s2Indices.push_back(coincidence.indices[0]);
+            candidate.s3Indices.push_back(coincidence.indices[1]);
+
+            if constexpr (N == 3) {
+                candidate.s4Indices.push_back(coincidence.indices[2]);
+            }
+
+            for (const float time : coincidence.times) {
+                candidate.tMin = std::min(candidate.tMin, time);
+                candidate.tMax = std::max(candidate.tMax, time);
+            }
+        }
+
+        sortUnique(candidate.s2Indices);
+        sortUnique(candidate.s3Indices);
+        sortUnique(candidate.s4Indices);
+
+        candidates.push_back(std::move(candidate));
+    }
+
+    return candidates;
+}
+
+static std::vector<Candidate> buildCandidatesS23(const Hits& hits)
+{
+    std::vector<int> s2, s3;
+
+    for (int i = 0; i < static_cast<int>(hits.size()); ++i) {
+        if (hits[i].sectorType == 2) s2.push_back(i);
+        if (hits[i].sectorType == 3) s3.push_back(i);
+    }
+
+    std::vector<Coincidence<2>> pairs;
+
+    for (const int i2 : s2) {
+        for (const int i3 : s3) {
+            const float t2 = hits[i2].time;
+            const float t3 = hits[i3].time;
+
+            if (withinTimeWindow(t2, t3, MAX_TIME_DIFF_S2S3)) {
+                pairs.push_back({{i2, i3}, {t2, t3}});
+            }
+        }
+    }
+
+    return mergeCoincidences(pairs, MAX_TIME_DIFF_S2S3);
+}
+
+static std::vector<Candidate> buildCandidatesS234(const Hits& hits)
+{
+    std::vector<int> s2, s3, s4;
+
+    for (int i = 0; i < static_cast<int>(hits.size()); ++i) {
+        if (hits[i].sectorType == 2) s2.push_back(i);
+        if (hits[i].sectorType == 3) s3.push_back(i);
+        if (hits[i].sectorType == 4) s4.push_back(i);
+    }
+
+    std::vector<Coincidence<3>> triplets;
+
+    for (const int i2 : s2) {
+        for (const int i3 : s3) {
+            const float t2 = hits[i2].time;
+            const float t3 = hits[i3].time;
+
+            if (!withinTimeWindow(t2, t3, MAX_TIME_DIFF_S2S3)) {
+                continue;
+            }
+
+            for (const int i4 : s4) {
+                const float t4 = hits[i4].time;
+                const float tMin = std::min({t2, t3, t4});
+                const float tMax = std::max({t2, t3, t4});
+
+                if (tMax - tMin <= MAX_TIME_DIFF_S234) {
+                    triplets.push_back({{i2, i3, i4}, {t2, t3, t4}});
+                }
+            }
+        }
+    }
+
+    return mergeCoincidences(triplets, MAX_TIME_DIFF_S234);
+}
+
+static bool isUnambiguousS234(const Candidate& candidate)
+{
+    return candidate.s2Indices.size() == 1 &&
+           candidate.s3Indices.size() == 1 &&
+           candidate.s4Indices.size() == 1;
+}
+
+// |(S3-S2) x (S4-S2)| / |S4-S2|, with no segment-end clamping.
+// Double arithmetic also avoids overflow for finite float coordinates.
+static double perpendicularDistanceMM(
+    const std::array<double, 3>& a,
+    const std::array<double, 3>& b,
+    const std::array<double, 3>& c)
+{
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i]) ||
+            !std::isfinite(c[i])) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+    }
+    const std::array<double, 3> v{c[0]-a[0], c[1]-a[1], c[2]-a[2]};
+    const std::array<double, 3> w{b[0]-a[0], b[1]-a[1], b[2]-a[2]};
+    const double length = std::hypot(v[0], v[1], v[2]);
+    if (!(length > 0.0) || !std::isfinite(length)) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return std::hypot(w[1]*v[2] - w[2]*v[1],
+                      w[2]*v[0] - w[0]*v[2],
+                      w[0]*v[1] - w[1]*v[0]) / length;
+}
+
+static double s234ResidualMM(const Candidate& candidate, const Hits& hits)
+{
+    const auto& p2 = hits.at(candidate.s2Indices.front()).pos;
+    const auto& p3 = hits.at(candidate.s3Indices.front()).pos;
+    const auto& p4 = hits.at(candidate.s4Indices.front()).pos;
+    return perpendicularDistanceMM(
+        {p2.x(), p2.y(), p2.z()},
+        {p3.x(), p3.y(), p3.z()},
+        {p4.x(), p4.y(), p4.z()});
+}
+
+// ==========================
+// S1 CACHE: BUILT ONCE/EVENT
+// ==========================
+struct S1CachedHit {
+    float time;
+
+    // Highest passing PE threshold for each side.
+    float limitSide0;
+    float limitSide1;
+};
+
+// At least MIN_LAYERS pass threshold T exactly when
+// the MIN_LAYERS-th largest layer PE is >= T.
+static float sideThresholdLimit(const mu2e::CrvHitInfoReco& hit,
+                                int side)
+{
+    std::array<float, N_LAYERS> values{};
+
+    for (int layer = 0; layer < N_LAYERS; ++layer) {
+        const float pe = hit.sidePEsPerLayer[2 * layer + side];
+
+        // NaN never passes the original "PE >= threshold" check.
+        // Replace it before sorting to preserve that behavior.
+        values[layer] = std::isnan(pe)
+            ? -std::numeric_limits<float>::infinity()
+            : pe;
+    }
+
+    std::sort(values.begin(), values.end(), std::greater<float>());
+    return values[MIN_LAYERS - 1];
+}
+
+static std::vector<S1CachedHit> buildS1Cache(const Hits& hits)
+{
+    std::vector<S1CachedHit> cache;
+    cache.reserve(hits.size());
+
+    for (const auto& hit : hits) {
+        if (hit.sectorType != 1) continue;
+
+        cache.push_back({
+            hit.time,
+            sideThresholdLimit(hit, 0),
+            sideThresholdLimit(hit, 1)
+        });
+    }
+
+    return cache;
+}
+
+struct CandidateResponse {
+    float side0 = -std::numeric_limits<float>::infinity();
+    float side1 = -std::numeric_limits<float>::infinity();
+};
+
+// Scans cached S1 hits once per candidate, independent of N_KEYS.
+static CandidateResponse evaluateCandidate(
+    const Candidate& candidate,
+    const std::vector<S1CachedHit>& cache)
+{
+    CandidateResponse response;
+
+    for (const auto& hit : cache) {
+        // Same time selection as the original implementation.
+        if (std::fabs(hit.time - candidate.tMin) > MAX_TIME_DIFF_S1) {
+            continue;
+        }
+        if (std::fabs(hit.time - candidate.tMax) > MAX_TIME_DIFF_S1) {
+            continue;
+        }
+
+        response.side0 = std::max(response.side0, hit.limitSide0);
+        response.side1 = std::max(response.side1, hit.limitSide1);
+    }
+
+    return response;
+}
+
+struct StabilityCounts {
+    long long retained = 0;
+    // Combined (side0 OR side1), side0, side1 at MIN_PE_THRESHOLD.
+    std::array<long long, 3> pass{};
+
+    void add(const CandidateResponse& response)
+    {
+        const bool p0 = response.side0 >= MIN_PE_THRESHOLD;
+        const bool p1 = response.side1 >= MIN_PE_THRESHOLD;
+        ++retained;
+        pass[0] += p0 || p1;
+        pass[1] += p0;
+        pass[2] += p1;
+    }
+
+    void merge(const StabilityCounts& other)
+    {
+        retained += other.retained;
+        for (std::size_t i = 0; i < pass.size(); ++i) pass[i] += other.pass[i];
+    }
+};
+
+struct S234Stability {
+    long long built = 0, ambiguous = 0;
+    long long invalidCoordinates = 0, degenerateEndpoints = 0, invalidMetric = 0;
+    StabilityCounts reference;
+    std::array<StabilityCounts, S234_DISTANCE_SCAN_MM.size()> scan{};
+    std::array<StabilityCounts, S234_DISTANCE_SCAN_MM.size() + 1> bands{};
+
+    void merge(const S234Stability& other)
+    {
+        built += other.built;
+        ambiguous += other.ambiguous;
+        invalidCoordinates += other.invalidCoordinates;
+        degenerateEndpoints += other.degenerateEndpoints;
+        invalidMetric += other.invalidMetric;
+        reference.merge(other.reference);
+        for (std::size_t i = 0; i < scan.size(); ++i) scan[i].merge(other.scan[i]);
+        for (std::size_t i = 0; i < bands.size(); ++i) bands[i].merge(other.bands[i]);
+    }
+};
+
+S234Stability s234Stability; // Shared counts are protected by accumMutex.
+
+// ==========================
+// INITIALIZATION
+// ==========================
+static void initializeMode(AnalysisMode& mode)
+{
+    mode.tracksPerEvent = new TH1D(
+        ("hTracksPerEvent" + mode.prefix).c_str(),
+        ("Unique " + mode.description +
+         " Candidates per Event;N_{cand};Events").c_str(),
+        20, -0.5, 19.5);
+    if (&mode == &modeS234) {
+        mode.tracksPerEvent->SetTitle(
+            ("Nominal S234: exactly one S2/S3/S4, valid distance #leq " +
+             std::to_string(NOMINAL_S234_DISTANCE_MM) +
+             " mm;N_{selected candidates};Events").c_str());
+    }
+
+    if (!WRITE_DEBUG_FAILS) return;
+
+    const std::string stem = plotPath("ineffEvents_" + mode.prefix);
+    mode.debugText.open(stem + ".txt");
+
+    if (!mode.debugText) {
+        throw std::runtime_error("Cannot open " + stem + ".txt");
+    }
+
+    mode.debugFile = std::make_unique<TFile>(
+        (stem + ".root").c_str(), "RECREATE");
+
+    if (mode.debugFile->IsZombie()) {
+        throw std::runtime_error("Cannot open " + stem + ".root");
+    }
+
+    mode.debugFile->cd();
+
+    mode.debugTree = new TTree(
+        ("ineffEvents" + mode.prefix).c_str(),
+        ("Failed " + mode.description + " candidates at " +
+         std::to_string(MIN_PE_THRESHOLD) + " PE (data only)").c_str());
+
+    mode.debugTree->SetDirectory(mode.debugFile.get());
+
+    mode.debugTree->Branch("run", &tRun, "run/L");
+    mode.debugTree->Branch("subrun", &tSubrun, "subrun/L");
+    mode.debugTree->Branch("event", &tEvent, "event/L");
+    mode.debugTree->Branch("sectorType", &tSectorType, "sectorType/I");
+    mode.debugTree->Branch("time", &tTime, "time/D");
+    mode.debugTree->Branch("pe", &tPE, "pe/D");
+    mode.debugTree->Branch("sidePE", tSidePE, "sidePE[8]/D");
+    if (&mode == &modeS234) {
+        mode.debugTree->Branch("candidateIndex", &tCandidateIndex, "candidateIndex/I");
+        mode.debugTree->Branch("hitIndex", &tHitIndex, "hitIndex/I");
+        mode.debugTree->Branch("s2Index", &tS2Index, "s2Index/I");
+        mode.debugTree->Branch("s3Index", &tS3Index, "s3Index/I");
+        mode.debugTree->Branch("s4Index", &tS4Index, "s4Index/I");
+        mode.debugTree->Branch("residualMM", &tResidualMM, "residualMM/D");
+        mode.debugTree->Branch("nominalDistanceMM", &tNominalDistanceMM, "nominalDistanceMM/D");
+        mode.debugText << "Nominal S234 distance <= " << NOMINAL_S234_DISTANCE_MM
+                       << " mm; candidateIndex is within the selected event list.\n";
+    }
+
+    gROOT->cd();
+}
+
+static void initializeS1Histograms()
+{
+    hS1PEs = new TH1D(
+        "hS1PEs", "All PEs in Sector 1;PE;Counts", 200, 0, 1000);
+
+    hS1SidePEs = new TH1D(
+        "hS1SidePEs", ";PE;Counts", 200, 0, 500);
+
+    hS1SidePEsZoom = new TH1D(
+        "hS1SidePEsZoom", ";PE;Counts", 200, 0, 50);
+
+    for (int layer = 0; layer < N_LAYERS; ++layer) {
+        for (int side = 0; side < 2; ++side) {
+            hEachS1SidePEs[layer][side] = new TH1D(
+                Form("hLayer%dSide%d", layer, side),
+                Form("Layer %d Side %d;PE;Counts", layer, side),
+                200, 0, 500);
+
+            hEachS1SidePEsZoom[layer][side] = new TH1D(
+                Form("hLayer%dSide%dZoom", layer, side),
+                Form("Layer %d Side %d Zoom;PE;Counts", layer, side),
+                200, 0, 50);
+        }
+    }
+}
+
+// ==========================
+// DEBUG OUTPUT
+// ==========================
+static void dumpFailures(
+    AnalysisMode& mode,
+    const std::vector<const Candidate*>& failures,
+    const Hits& hits,
+    int run, int subrun, int event,
+    const std::vector<Candidate>& candidates,
+    const std::vector<double>* residuals)
+{
+    if (!WRITE_DEBUG_FAILS || failures.empty()) return;
+
+    // Both modes share the branch buffers.
+    std::lock_guard<std::mutex> lock(fileMutex);
+
+    for (const Candidate* candidate : failures) {
+        mode.debugText
+            << "RUN " << run
+            << ", SUBRUN " << subrun
+            << ", EVENT " << event
+            << " [" << mode.prefix << "]\n"
+            << "\tTIME WINDOW: ["
+            << candidate->tMin << ", " << candidate->tMax << "]\n";
+
+        if (residuals) {
+            tCandidateIndex = static_cast<Int_t>(candidate - candidates.data());
+            tResidualMM = residuals->at(tCandidateIndex);
+            tS2Index = candidate->s2Indices.front();
+            tS3Index = candidate->s3Indices.front();
+            tS4Index = candidate->s4Indices.front();
+            mode.debugText << "\tCANDIDATE " << tCandidateIndex
+                           << ", S2/S3/S4 INDICES: " << tS2Index << '/'
+                           << tS3Index << '/' << tS4Index
+                           << ", RESIDUAL_MM: " << tResidualMM << '\n';
+        }
+
+        std::vector<int> indices = candidate->s2Indices;
+        indices.insert(indices.end(),
+                       candidate->s3Indices.begin(),
+                       candidate->s3Indices.end());
+        indices.insert(indices.end(),
+                       candidate->s4Indices.begin(),
+                       candidate->s4Indices.end());
+        sortUnique(indices);
+
+        for (const int index : indices) {
+            const auto& hit = hits.at(index);
+
+            tRun = run;
+            tSubrun = subrun;
+            tEvent = event;
+            tSectorType = hit.sectorType;
+            tTime = hit.time;
+            tPE = hit.PEs;
+            tHitIndex = index;
+
+            std::copy(
+                hit.sidePEsPerLayer.begin(),
+                hit.sidePEsPerLayer.end(),
+                tSidePE);
+
+            if (mode.debugTree->Fill() < 0) {
+                throw std::runtime_error(
+                    "Failed to fill debug tree for " + mode.prefix);
+            }
+
+            mode.debugText
+                << "\t SECTOR TYPE: " << hit.sectorType
+                << ", TIME: " << hit.time
+                << ", PE: " << hit.PEs
+                << ", SIDEPEsPERLAYER: [";
+
+            for (int j = 0; j < 8; ++j) {
+                if (j != 0) mode.debugText << ", ";
+                mode.debugText << hit.sidePEsPerLayer[j];
+            }
+
+            // Do not flush after every line.
+            mode.debugText << "]\n";
+        }
+    }
+}
+
+// ==========================
+// OPTIMIZED MODE EVALUATION
+// ==========================
+static void processCandidates(
+    AnalysisMode& mode,
+    const std::vector<Candidate>& candidates,
+    const std::vector<S1CachedHit>& cache,
+    const Hits& hits,
+    int run, int subrun, int event,
+    const std::vector<CandidateResponse>* responses = nullptr,
+    const std::vector<double>* residuals = nullptr)
+{
+    if (candidates.empty()) return;
+
+    Counts localCombined{};
+    Counts localSide0{};
+    Counts localSide1{};
+
+    std::vector<const Candidate*> failures;
+
+    for (std::size_t index = 0; index < candidates.size(); ++index) {
+        const auto& candidate = candidates[index];
+        const CandidateResponse response = responses
+            ? responses->at(index) : evaluateCandidate(candidate, cache);
+
+        // Only inexpensive comparisons remain inside this loop.
+        for (int i = 0; i < N_KEYS; ++i) {
+            const bool pass0 = response.side0 >= keyList[i];
+            const bool pass1 = response.side1 >= keyList[i];
+
+            localSide0[i] += pass0;
+            localSide1[i] += pass1;
+            localCombined[i] += (pass0 || pass1);
+        }
+
+        // Reuse the same response for debug selection.
+        if (WRITE_DEBUG_FAILS &&
+            !(response.side0 >= keyList.front() ||
+              response.side1 >= keyList.front())) {
+            failures.push_back(&candidate);
+        }
+    }
+
+    const long long nCandidates =
+        static_cast<long long>(candidates.size());
+
+    {
+        std::lock_guard<std::mutex> lock(accumMutex);
+
+        mode.totalCandidates += nCandidates;
+
+        for (int i = 0; i < N_KEYS; ++i) {
+            mode.passCombined[i] += localCombined[i];
+            mode.passSide0[i] += localSide0[i];
+            mode.passSide1[i] += localSide1[i];
+
+            mode.failCombined[i] += nCandidates - localCombined[i];
+            mode.failSide0[i] += nCandidates - localSide0[i];
+            mode.failSide1[i] += nCandidates - localSide1[i];
+        }
+    }
+
+    dumpFailures(mode, failures, hits, run, subrun, event, candidates, residuals);
+}
+
+static void selectS234(
+    const std::vector<Candidate>& built,
+    const Hits& hits, const std::vector<S1CachedHit>& cache,
+    std::vector<Candidate>& selected,
+    std::vector<CandidateResponse>& responses,
+    std::vector<double>& residuals)
+{
+    S234Stability local;
+    local.built = static_cast<long long>(built.size());
+    for (const auto& candidate : built) {
+        if (!isUnambiguousS234(candidate)) {
+            ++local.ambiguous;
+            continue;
+        }
+        const auto& p2 = hits.at(candidate.s2Indices.front()).pos;
+        const auto& p3 = hits.at(candidate.s3Indices.front()).pos;
+        const auto& p4 = hits.at(candidate.s4Indices.front()).pos;
+        const auto finite = [](const auto& p) {
+            return std::isfinite(p.x()) && std::isfinite(p.y()) &&
+                   std::isfinite(p.z());
+        };
+        if (!finite(p2) || !finite(p3) || !finite(p4)) {
+            ++local.invalidCoordinates;
+            continue;
+        }
+        if (p2.x() == p4.x() && p2.y() == p4.y() && p2.z() == p4.z()) {
+            ++local.degenerateEndpoints;
+            continue;
+        }
+        const double distance = s234ResidualMM(candidate, hits);
+        if (!std::isfinite(distance) || distance < 0.0) {
+            ++local.invalidMetric;
+            continue;
+        }
+        // One S1 scan per valid S234 candidate, reused for every selection.
+        const auto response = evaluateCandidate(candidate, cache);
+        local.reference.add(response);
+        for (std::size_t i = 0; i < S234_DISTANCE_SCAN_MM.size(); ++i) {
+            if (distance <= S234_DISTANCE_SCAN_MM[i]) local.scan[i].add(response);
+        }
+        const auto edge = std::lower_bound(
+            S234_DISTANCE_SCAN_MM.begin(), S234_DISTANCE_SCAN_MM.end(), distance);
+        local.bands[edge - S234_DISTANCE_SCAN_MM.begin()].add(response);
+        if (distance <= NOMINAL_S234_DISTANCE_MM) {
+            selected.push_back(candidate);
+            responses.push_back(response);
+            residuals.push_back(distance);
+        }
+    }
+    std::lock_guard<std::mutex> lock(accumMutex);
+    s234Stability.merge(local);
+}
+
+// ==========================
+// EVENT LOOP
+// ==========================
+static void efficiency(
+    const int& event,
+    const int& run,
+    const int& subrun,
+    const Hits& recoHits)
+{
+    totalEvents.fetch_add(1, std::memory_order_relaxed);
+
+    {
+        std::lock_guard<std::mutex> lock(hMutex);
+
+        for (const auto& hit : recoHits) {
+            if (hit.sectorType != 1) continue;
+
+            hS1PEs->Fill(hit.PEs);
+
+            for (int j = 0; j < 8; ++j) {
+                const float pe = hit.sidePEsPerLayer[j];
+
+                hS1SidePEs->Fill(pe);
+                hS1SidePEsZoom->Fill(pe);
+                hEachS1SidePEs[j / 2][j % 2]->Fill(pe);
+                hEachS1SidePEsZoom[j / 2][j % 2]->Fill(pe);
+            }
+        }
+    }
+
+    std::vector<Candidate> candidatesS23;
+    std::vector<Candidate> builtS234;
+    std::vector<Candidate> candidatesS234;
+    std::vector<CandidateResponse> responsesS234;
+    std::vector<double> residualsS234;
+
+    if (DO_S23) candidatesS23 = buildCandidatesS23(recoHits);
+    if (DO_S234) builtS234 = buildCandidatesS234(recoHits);
+
+    // Exactly one cache, shared by both analyses for this event.
+    const auto cache = buildS1Cache(recoHits);
+    if (DO_S234) {
+        selectS234(builtS234, recoHits, cache, candidatesS234,
+                   responsesS234, residualsS234);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(hMutex);
+
+        if (DO_S23) {
+            modeS23.tracksPerEvent->Fill(candidatesS23.size());
+        }
+        if (DO_S234) {
+            modeS234.tracksPerEvent->Fill(candidatesS234.size());
+        }
+    }
+
+    if (candidatesS23.empty() && candidatesS234.empty()) return;
+
+    if (DO_S23) {
+        processCandidates(
+            modeS23, candidatesS23, cache,
+            recoHits, run, subrun, event);
+    }
+
+    if (DO_S234) {
+        processCandidates(
+            modeS234, candidatesS234, cache,
+            recoHits, run, subrun, event, &responsesS234, &residualsS234);
+    }
+}
+
+// ==========================
+// SUMMARIES AND PLOTS
+// ==========================
+static void printSummary(const AnalysisMode& mode)
+{
+    const double denominator =
+        static_cast<double>(mode.totalCandidates);
+
+    std::cout << "\n===== S1 GIVEN " << mode.description << " =====\n";
+
+    for (int i = 0; i < N_KEYS; ++i) {
+        const auto printSide =
+            [&](const char* label, long long passes) {
+                const double efficiency =
+                    denominator > 0.0 ? passes / denominator : 0.0;
+
+                std::cout
+                    << '\t' << label << '\n'
+                    << '\t' << GREEN << "PASSES: " << passes << RESET
+                    << ", " << RED << "EFFICIENCY: "
+                    << efficiency << RESET << '\n';
+            };
+
+        std::cout << "---- KEY " << keyList[i] << " PE ----\n";
+        printSide("SIDE 0", mode.passSide0[i]);
+        printSide("SIDE 1", mode.passSide1[i]);
+        printSide("COMBINED", mode.passCombined[i]);
+
+        std::cout << "\tFAILED CANDIDATES: "
+                  << mode.failCombined[i] << "\n\n";
+    }
+
+    std::cout << "Total unique " << mode.description
+              << " candidates: " << mode.totalCandidates << '\n';
+}
+
+static void makeEfficiencyPlot(const AnalysisMode& mode)
+{
+    const std::string& prefix = mode.prefix;
+
+    // Center every bin on its actual threshold.
+    const double xmin = keyList.front() - 0.5 * STEP_PE;
+    const double xmax = keyList.back() + 0.5 * STEP_PE;
+
+    TH1D passedC(
+        (prefix + "_hPassCombined").c_str(), "",
+        N_KEYS, xmin, xmax);
+    TH1D passed0(
+        (prefix + "_hPassSide0").c_str(), "",
+        N_KEYS, xmin, xmax);
+    TH1D passed1(
+        (prefix + "_hPassSide1").c_str(), "",
+        N_KEYS, xmin, xmax);
+    TH1D total(
+        (prefix + "_hTotal").c_str(), "",
+        N_KEYS, xmin, xmax);
+
+    for (int i = 0; i < N_KEYS; ++i) {
+        passedC.SetBinContent(i + 1, mode.passCombined[i]);
+        passed0.SetBinContent(i + 1, mode.passSide0[i]);
+        passed1.SetBinContent(i + 1, mode.passSide1[i]);
+        total.SetBinContent(i + 1, mode.totalCandidates);
+    }
+
+    TEfficiency combined(passedC, total);
+    TEfficiency side0(passed0, total);
+    TEfficiency side1(passed1, total);
+
+    combined.SetStatisticOption(TEfficiency::kFCP);
+    side0.SetStatisticOption(TEfficiency::kFCP);
+    side1.SetStatisticOption(TEfficiency::kFCP);
+
+    combined.SetTitle(
+        (prefix + ";Threshold (PE);Efficiency").c_str());
+
+    const auto style =
+        [](TEfficiency& efficiency, int color, int marker) {
+            efficiency.SetLineColor(color);
+            efficiency.SetMarkerColor(color);
+            efficiency.SetMarkerStyle(marker);
+            efficiency.SetMarkerSize(0.7);
+        };
+
+    style(combined, kBlack, 20);
+    style(side0, kBlue, 21);
+    style(side1, kRed, 22);
+
+    TCanvas canvas(("c_" + prefix).c_str(), "", 800, 600);
+
+    combined.Draw("AP");
+    canvas.Update();
+    side0.Draw("P SAME");
+    side1.Draw("P SAME");
+
+    TLegend legend(0.65, 0.15, 0.9, 0.35);
+    legend.AddEntry(&combined, "Combined", "lep");
+    legend.AddEntry(&side0, "Side 0", "lep");
+    legend.AddEntry(&side1, "Side 1", "lep");
+    legend.Draw();
+
+    canvas.SaveAs(plotPath(prefix + "_thresholdEff.pdf").c_str());
+}
+
+static void makeFailurePlot(const AnalysisMode& mode)
+{
+    std::array<double, N_KEYS> x{}, yC{}, y0{}, y1{};
+
+    for (int i = 0; i < N_KEYS; ++i) {
+        x[i] = keyList[i];
+        yC[i] = mode.failCombined[i];
+        y0[i] = mode.failSide0[i];
+        y1[i] = mode.failSide1[i];
+    }
+
+    TGraph combined(N_KEYS, x.data(), yC.data());
+    TGraph side0(N_KEYS, x.data(), y0.data());
+    TGraph side1(N_KEYS, x.data(), y1.data());
+
+    combined.SetTitle(
+        (mode.prefix +
+         " Failed Candidates;Threshold (PE);Failed Candidates").c_str());
+
+    const auto style = [](TGraph& graph, int color, int marker) {
+        graph.SetLineColor(color);
+        graph.SetMarkerColor(color);
+        graph.SetMarkerStyle(marker);
+    };
+
+    style(combined, kBlack, 20);
+    style(side0, kBlue, 21);
+    style(side1, kRed, 22);
+
+    TCanvas canvas(
+        ("cFail_" + mode.prefix).c_str(), "", 1200, 600);
+    canvas.SetLogy();
+
+    // Include all three series in the plotted vertical range.
+    const double maximum = std::max({
+        *std::max_element(yC.begin(), yC.end()),
+        *std::max_element(y0.begin(), y0.end()),
+        *std::max_element(y1.begin(), y1.end())
+    });
+
+    combined.SetMinimum(0.5);
+    combined.SetMaximum(std::max(1.0, 1.5 * maximum));
+
+    combined.Draw("AP");
+    side0.Draw("P SAME");
+    side1.Draw("P SAME");
+
+    TLegend legend(0.65, 0.72, 0.9, 0.9);
+    legend.AddEntry(&combined, "Combined", "lep");
+    legend.AddEntry(&side0, "Side 0", "lep");
+    legend.AddEntry(&side1, "Side 1", "lep");
+    legend.Draw();
+
+    canvas.SaveAs(
+        plotPath(mode.prefix + "_thresholdFailedEvents.pdf").c_str());
+}
+
+static void makeTracksPlot(const AnalysisMode& mode)
+{
+    TCanvas canvas(
+        ("cTracksPerEvent" + mode.prefix).c_str(), "", 800, 600);
+
+    canvas.SetLogy();
+    mode.tracksPerEvent->SetLineColor(kBlack);
+    mode.tracksPerEvent->Draw("HIST");
+
+    canvas.SaveAs(
+        plotPath("uniqueTracksPerEvent_" + mode.prefix + ".pdf").c_str());
+}
+
+static void makeS1Plots()
+{
+    std::cout << "hS1PEs Entries = "
+              << hS1PEs->GetEntries() << '\n';
+
+    {
+        TCanvas canvas("cS1PEs", "", 800, 600);
+        canvas.SetLogy();
+        hS1PEs->Draw();
+        canvas.SaveAs(plotPath("sector1PEs.pdf").c_str());
+    }
+
+    {
+        TCanvas canvas("cS1SidePEs", "", 1600, 600);
+        canvas.Divide(2, 1);
+
+        canvas.cd(1);
+        gPad->SetLogy();
+        hS1SidePEs->Draw();
+
+        canvas.cd(2);
+        gPad->SetLogy();
+        hS1SidePEsZoom->GetXaxis()->SetRangeUser(0, 50);
+        hS1SidePEsZoom->Draw();
+
+        canvas.SaveAs(
+            plotPath("sector1SidePEsPerLayer.pdf").c_str());
+    }
+
+    {
+        TCanvas canvas("cS1EachS1SidePEs", "", 1000, 2400);
+        canvas.Divide(2, N_LAYERS);
+
+        // Keep legends alive until the canvas has been saved.
+        std::vector<std::unique_ptr<TLegend>> legends;
+
+        for (int layer = 0; layer < N_LAYERS; ++layer) {
+            canvas.cd(2 * layer + 1);
+            gPad->SetLogy();
+
+            auto* side0 = hEachS1SidePEs[layer][0];
+            auto* side1 = hEachS1SidePEs[layer][1];
+
+            side0->SetLineColor(kBlue);
+            side1->SetLineColor(kRed);
+
+            side0->Draw();
+            side1->Draw("SAME");
+
+            auto legend =
+                std::make_unique<TLegend>(0.65, 0.75, 0.9, 0.9);
+            legend->AddEntry(side0, "Side 0", "l");
+            legend->AddEntry(side1, "Side 1", "l");
+            legend->Draw();
+            legends.push_back(std::move(legend));
+
+            canvas.cd(2 * layer + 2);
+            gPad->SetLogy();
+
+            auto* zoom0 = hEachS1SidePEsZoom[layer][0];
+            auto* zoom1 = hEachS1SidePEsZoom[layer][1];
+
+            zoom0->SetLineColor(kBlue);
+            zoom1->SetLineColor(kRed);
+            zoom0->GetXaxis()->SetRangeUser(0, 50);
+            zoom1->GetXaxis()->SetRangeUser(0, 50);
+
+            zoom0->Draw();
+            zoom1->Draw("SAME");
+        }
+
+        canvas.SaveAs(plotPath("s1SidePEsCoinc.pdf").c_str());
+    }
+}
+
+static void finishMode(AnalysisMode& mode)
+{
+    if (mode.debugFile) {
+        mode.debugFile->cd();
+
+        if (mode.debugTree->Write() <= 0) {
+            throw std::runtime_error(
+                "Failed to write debug tree for " + mode.prefix);
+        }
+
+        mode.debugFile->Close();
+        mode.debugTree = nullptr;
+        mode.debugText.close();
+        gROOT->cd();
+    }
+
+    printSummary(mode);
+
+    if (mode.totalCandidates > 0) {
+        makeEfficiencyPlot(mode);
+    } else {
+        std::cerr << "WARNING: no " << mode.description
+                  << " candidates; skipping efficiency plot.\n";
+    }
+
+    makeFailurePlot(mode);
+    makeTracksPlot(mode);
+}
+
+static double ratioOrNaN(long long numerator, long long denominator)
+{
+    return denominator > 0
+        ? static_cast<double>(numerator) / static_cast<double>(denominator)
+        : std::numeric_limits<double>::quiet_NaN();
+}
+
+// Called only after Foreach returns: no ROOT graphics or new output objects
+// are created by worker threads. CSV shifts are absolute efficiency differences.
+static void writeS234Stability()
+{
+    S234Stability results;
+    {
+        std::lock_guard<std::mutex> lock(accumMutex);
+        results = s234Stability;
+    }
+
+    long long bandTotal = 0;
+    std::array<long long, 3> bandPass{};
+    for (const auto& band : results.bands) {
+        bandTotal += band.retained;
+        for (std::size_t i = 0; i < bandPass.size(); ++i) bandPass[i] += band.pass[i];
+    }
+    if (results.built != results.ambiguous + results.invalidCoordinates +
+                         results.degenerateEndpoints + results.invalidMetric +
+                         results.reference.retained ||
+        bandTotal != results.reference.retained || bandPass != results.reference.pass) {
+        throw std::runtime_error("Inconsistent S234 stability population accounting");
+    }
+
+    std::cout << "\n===== S234 DISTANCE STABILITY =====\n"
+              << "Infinite S2->S4 line; S3 perpendicular residual in mm.\n"
+              << "Nominal distance <= " << NOMINAL_S234_DISTANCE_MM << " mm.\n"
+              << "S1 combined = side0 OR side1, at " << MIN_PE_THRESHOLD << " PE.\n"
+              << "Built merged candidates: " << results.built
+              << "\nExcluded ambiguous (not exactly one index per sector): "
+              << results.ambiguous
+              << "\nExcluded nonfinite coordinates: " << results.invalidCoordinates
+              << "\nExcluded degenerate S2/S4 endpoints: " << results.degenerateEndpoints
+              << "\nExcluded other invalid metrics: " << results.invalidMetric
+              << "\nNo-cut reference/retained-fraction denominator: "
+              << results.reference.retained
+              << " unambiguous candidates with valid geometry, without a distance cut.\n"
+              << "Efficiency = passes/retained; fraction = retained/reference; "
+                 "shift = efficiency - no-cut efficiency (absolute, not percent).\n"
+              << "Zero denominators give NaN; exclusions never enter the reference.\n";
+
+    std::lock_guard<std::mutex> lock(fileMutex);
+    std::ofstream scanCSV(plotPath("S234_distanceStability.csv"));
+    std::ofstream bandCSV(plotPath("S234_residualBands.csv"));
+    if (!scanCSV || !bandCSV) {
+        throw std::runtime_error("Cannot open S234 stability CSV outputs");
+    }
+    const char* header =
+        "selection,side,pe_threshold,nominal_distance_mm,lower_mm,upper_mm,"
+        "lower_inclusive,upper_inclusive,retained,passes,fails,efficiency,"
+        "retained_fraction,efficiency_shift,reference_count,reference_passes,"
+        "reference_efficiency,built,excluded_ambiguous,excluded_nonfinite_coordinates,"
+        "excluded_degenerate_endpoints,excluded_invalid_metric\n";
+    scanCSV << header << std::setprecision(17);
+    bandCSV << header << std::setprecision(17);
+
+    TFile output(plotPath("S234_distanceStability.root").c_str(), "RECREATE");
+    if (output.IsZombie()) throw std::runtime_error("Cannot open S234 stability ROOT output");
+    output.cd();
+    TTree tree("distanceStability",
+               "S234 valid unambiguous reference; S1 combined=side0 OR side1; absolute shifts");
+    // A stack-owned tree must not be deleted by TFile::Close().
+    tree.SetDirectory(nullptr);
+    std::string selection, side;
+    Int_t kind = 0, sideIndex = 0, peThreshold = MIN_PE_THRESHOLD;
+    Bool_t lowerInclusive = true, upperInclusive = true;
+    Double_t lowerMM = 0, upperMM = 0, nominalDistanceMM = NOMINAL_S234_DISTANCE_MM;
+    Double_t efficiencyValue = 0, fraction = 0, shift = 0, referenceEfficiency = 0;
+    Long64_t retained = 0, passes = 0, fails = 0, referenceCount = 0, referencePasses = 0;
+    Long64_t built = results.built, ambiguous = results.ambiguous;
+    Long64_t nonfinite = results.invalidCoordinates, degenerate = results.degenerateEndpoints;
+    Long64_t invalid = results.invalidMetric;
+    tree.Branch("selection", &selection);
+    tree.Branch("side", &side);
+    tree.Branch("kind", &kind, "kind/I"); // 0=no_cut, 1=cumulative, 2=disjoint band
+    tree.Branch("sideIndex", &sideIndex, "sideIndex/I"); // 0=OR, 1=side0, 2=side1
+    tree.Branch("peThreshold", &peThreshold, "peThreshold/I");
+    tree.Branch("nominalDistanceMM", &nominalDistanceMM, "nominalDistanceMM/D");
+    tree.Branch("lowerMM", &lowerMM, "lowerMM/D");
+    tree.Branch("upperMM", &upperMM, "upperMM/D");
+    tree.Branch("lowerInclusive", &lowerInclusive, "lowerInclusive/O");
+    tree.Branch("upperInclusive", &upperInclusive, "upperInclusive/O");
+    tree.Branch("retained", &retained, "retained/L");
+    tree.Branch("passes", &passes, "passes/L");
+    tree.Branch("fails", &fails, "fails/L");
+    tree.Branch("efficiency", &efficiencyValue, "efficiency/D");
+    tree.Branch("retainedFraction", &fraction, "retainedFraction/D");
+    tree.Branch("efficiencyShift", &shift, "efficiencyShift/D");
+    tree.Branch("referenceCount", &referenceCount, "referenceCount/L");
+    tree.Branch("referencePasses", &referencePasses, "referencePasses/L");
+    tree.Branch("referenceEfficiency", &referenceEfficiency, "referenceEfficiency/D");
+    tree.Branch("built", &built, "built/L");
+    tree.Branch("excludedAmbiguous", &ambiguous, "excludedAmbiguous/L");
+    tree.Branch("excludedNonfiniteCoordinates", &nonfinite, "excludedNonfiniteCoordinates/L");
+    tree.Branch("excludedDegenerateEndpoints", &degenerate, "excludedDegenerateEndpoints/L");
+    tree.Branch("excludedInvalidMetric", &invalid, "excludedInvalidMetric/L");
+
+    const std::array<const char*, 3> sideNames{"combined_OR", "side0", "side1"};
+    const auto writeRows = [&](std::ofstream& csv, const StabilityCounts& counts) {
+        for (sideIndex = 0; sideIndex < 3; ++sideIndex) {
+            side = sideNames[sideIndex];
+            retained = counts.retained;
+            passes = counts.pass[sideIndex];
+            fails = retained - passes;
+            referenceCount = results.reference.retained;
+            referencePasses = results.reference.pass[sideIndex];
+            referenceEfficiency = ratioOrNaN(referencePasses, referenceCount);
+            efficiencyValue = ratioOrNaN(passes, retained);
+            fraction = ratioOrNaN(retained, referenceCount);
+            shift = efficiencyValue - referenceEfficiency;
+            csv << '"' << selection << "\"," << side << ',' << peThreshold << ','
+                << nominalDistanceMM << ',' << lowerMM << ',' << upperMM << ','
+                << lowerInclusive << ',' << upperInclusive << ','
+                << retained << ',' << passes << ',' << fails << ','
+                << efficiencyValue << ',' << fraction << ',' << shift << ','
+                << referenceCount << ',' << referencePasses << ',' << referenceEfficiency << ','
+                << built << ',' << ambiguous << ',' << nonfinite << ',' << degenerate
+                << ',' << invalid << '\n';
+            if (tree.Fill() < 0) throw std::runtime_error("Cannot fill S234 stability tree");
+            if (kind != 2 && sideIndex == 0) {
+                std::cout << selection << ": retained=" << retained
+                          << ", passes=" << passes << ", fails=" << fails
+                          << ", efficiency=" << efficiencyValue
+                          << ", retained_fraction=" << fraction
+                          << ", efficiency_shift=" << shift << '\n';
+            }
+        }
+    };
+
+    selection = "no_cut";
+    upperMM = std::numeric_limits<double>::infinity();
+    upperInclusive = false;
+    writeRows(scanCSV, results.reference);
+    kind = 1;
+    upperInclusive = true;
+    for (std::size_t i = 0; i < results.scan.size(); ++i) {
+        upperMM = S234_DISTANCE_SCAN_MM[i];
+        selection = "distance_le_" + std::to_string(static_cast<int>(upperMM)) + "_mm";
+        writeRows(scanCSV, results.scan[i]);
+    }
+
+    // lower_bound assigns each finite nonnegative residual to exactly one band:
+    // [0,10], (10,20], ..., (300,500], (500,inf).
+    kind = 2;
+    for (std::size_t i = 0; i < results.bands.size(); ++i) {
+        lowerMM = i == 0 ? 0.0 : S234_DISTANCE_SCAN_MM[i - 1];
+        upperMM = i < S234_DISTANCE_SCAN_MM.size()
+            ? S234_DISTANCE_SCAN_MM[i] : std::numeric_limits<double>::infinity();
+        lowerInclusive = i == 0;
+        upperInclusive = i < S234_DISTANCE_SCAN_MM.size();
+        std::ostringstream label;
+        label << (lowerInclusive ? '[' : '(') << lowerMM << ',' << upperMM
+              << (upperInclusive ? ']' : ')');
+        selection = label.str();
+        writeRows(bandCSV, results.bands[i]);
+    }
+    scanCSV.close();
+    bandCSV.close();
+    if (!scanCSV || !bandCSV) throw std::runtime_error("Cannot write S234 stability CSV outputs");
+    if (tree.Write() <= 0) throw std::runtime_error("Cannot write S234 stability tree");
+    output.Close();
+    gROOT->cd();
+
+    std::array<TGraph, 3> efficiencyGraphs;
+    TGraph fractionGraph, referenceGraph;
+    const std::array<int, 3> colors{kBlack, kBlue, kRed};
+    for (std::size_t s = 0; s < efficiencyGraphs.size(); ++s) {
+        auto& graph = efficiencyGraphs[s];
+        graph.SetLineColor(colors[s]);
+        graph.SetMarkerColor(colors[s]);
+        graph.SetMarkerStyle(20 + static_cast<int>(s));
+        for (std::size_t i = 0; i < results.scan.size(); ++i) {
+            const auto& counts = results.scan[i];
+            if (counts.retained > 0) {
+                graph.SetPoint(graph.GetN(), S234_DISTANCE_SCAN_MM[i],
+                               ratioOrNaN(counts.pass[s], counts.retained));
+            }
+        }
+    }
+    for (std::size_t i = 0; i < results.scan.size(); ++i) {
+        if (results.reference.retained > 0) {
+            fractionGraph.SetPoint(fractionGraph.GetN(), S234_DISTANCE_SCAN_MM[i],
+                                   ratioOrNaN(results.scan[i].retained,
+                                              results.reference.retained));
+        }
+    }
+    if (results.reference.retained > 0) {
+        const double reference = ratioOrNaN(results.reference.pass[0], results.reference.retained);
+        referenceGraph.SetPoint(0, S234_DISTANCE_SCAN_MM.front(), reference);
+        referenceGraph.SetPoint(1, S234_DISTANCE_SCAN_MM.back(), reference);
+    }
+    referenceGraph.SetLineColor(kBlack);
+    referenceGraph.SetLineStyle(2);
+    fractionGraph.SetMarkerStyle(20);
+    TCanvas canvas("cS234DistanceStability", "", 1400, 600);
+    canvas.Divide(2, 1);
+    canvas.cd(1);
+    const std::string title = "S234 distance stability, S1 at " +
+        std::to_string(MIN_PE_THRESHOLD) +
+        " PE (empty selections omitted);Maximum distance (mm);Efficiency";
+    gPad->DrawFrame(0.0, 0.0, S234_DISTANCE_SCAN_MM.back() * 1.05, 1.05, title.c_str());
+    for (auto& graph : efficiencyGraphs) {
+        if (graph.GetN() > 0) graph.Draw("LP SAME");
+    }
+    if (referenceGraph.GetN() > 0) referenceGraph.Draw("L SAME");
+    TLegend legend(0.48, 0.15, 0.89, 0.4);
+    legend.AddEntry(&efficiencyGraphs[0], "Combined (side0 OR side1)", "lp");
+    legend.AddEntry(&efficiencyGraphs[1], "Side 0", "lp");
+    legend.AddEntry(&efficiencyGraphs[2], "Side 1", "lp");
+    legend.AddEntry(&referenceGraph, "No distance cut: combined reference", "l");
+    legend.Draw();
+    canvas.cd(2);
+    gPad->DrawFrame(0.0, 0.0, S234_DISTANCE_SCAN_MM.back() * 1.05, 1.05,
+                   "Valid unambiguous reference only (empty reference: NaN);"
+                   "Maximum distance (mm);Retained / no-cut reference");
+    if (fractionGraph.GetN() > 0) fractionGraph.Draw("LP SAME");
+    canvas.SaveAs(plotPath("S234_distanceStability.pdf").c_str());
+}
+
+// ==========================
+// MAIN
+// ==========================
+int main()
+{
+    try {
+        gROOT->SetBatch(true);
+
+        // Histograms must not belong to a debug output file.
+        TH1::AddDirectory(false);
+
+        for (int i = 0; i < N_KEYS; ++i) {
+            keyList[i] = MIN_PE_THRESHOLD + i * STEP_PE;
+        }
+
+        std::filesystem::create_directories(PLOT_DIR);
+
+        ROOT::EnableImplicitMT(N_THREADS);
+
+        TChain chain("EventNtuple/ntuple");
+
+        std::ifstream input(INPUT_FILE_LIST);
+        if (!input) {
+            throw std::runtime_error(
+                std::string("Cannot open file list: ") + INPUT_FILE_LIST);
+        }
+
+        std::string rootPath;
+        int nAdded = 0;
+
+        while (std::getline(input, rootPath)) {
+            const auto first = rootPath.find_first_not_of(" \t\r\n");
+
+            if (first == std::string::npos || rootPath[first] == '#') {
+                continue;
+            }
+
+            const auto last = rootPath.find_last_not_of(" \t\r\n");
+            rootPath = rootPath.substr(first, last - first + 1);
+
+            const int added = chain.Add(rootPath.c_str());
+
+            if (added == 0) {
+                std::cerr << "WARNING: failed to add file: "
+                          << rootPath << '\n';
+            } else {
+                nAdded += added;
+                std::cout << "Adding file: " << rootPath << '\n';
+            }
+        }
+
+        if (nAdded == 0) {
+            throw std::runtime_error(
+                std::string("No ROOT files added from ") + INPUT_FILE_LIST);
+        }
+
+        std::cout << "Number of files in chain: "
+                  << chain.GetListOfFiles()->GetEntries() << '\n';
+
+        initializeS1Histograms();
+
+        if (DO_S23) initializeMode(modeS23);
+        if (DO_S234) initializeMode(modeS234);
+
+        ROOT::RDataFrame dataFrame(chain);
+
+        const auto start = std::chrono::steady_clock::now();
+
+        dataFrame.Foreach(
+            efficiency,
+            {"event", "run", "subrun", "crvcoincs"});
+
+        const double seconds =
+            std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - start).count();
+
+        std::cout << "\nPRINTING THRESHOLD SUMMARIES:\n";
+
+        if (DO_S23) finishMode(modeS23);
+        if (DO_S234) finishMode(modeS234);
+        if (DO_S234) writeS234Stability();
+
+        const long long events = totalEvents.load();
+
+        std::cout << "\nTotal number of events: " << events
+                  << "\nEvent-loop time: " << seconds << " seconds\n";
+
+        if (seconds > 0.0) {
+            std::cout << "Processing rate: "
+                      << events / seconds << " events/second\n";
+        }
+
+        makeS1Plots();
+
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "ERROR: " << error.what() << '\n';
+        return 1;
+    }
+}
