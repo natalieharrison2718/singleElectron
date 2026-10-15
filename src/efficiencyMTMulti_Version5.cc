@@ -117,6 +117,8 @@ Int_t tCandidateIndex = -1, tHitIndex = -1;
 Int_t tS2Index = -1, tS3Index = -1, tS4Index = -1;
 Double_t tResidualMM = std::numeric_limits<double>::quiet_NaN();
 Double_t tNominalDistanceMM = NOMINAL_S234_DISTANCE_MM;
+std::string tS1Outcome;
+Long64_t tS1Coincidences = 0, tTimeCompatibleS1 = 0;
 
 struct AnalysisMode {
     std::string prefix;
@@ -438,7 +440,29 @@ static std::vector<S1CachedHit> buildS1Cache(const Hits& hits)
 struct CandidateResponse {
     float side0 = -std::numeric_limits<float>::infinity();
     float side1 = -std::numeric_limits<float>::infinity();
+    long long s1Coincidences = 0;
+    long long timeCompatibleS1 = 0;
 };
+
+enum class S1Outcome : std::size_t {
+    no_s1_coincidence,
+    no_time_compatible_s1,
+    insufficient_layers_above_threshold,
+    pass
+};
+
+constexpr std::array<const char*, 4> S1_OUTCOME_NAMES{
+    "no_s1_coincidence", "no_time_compatible_s1",
+    "insufficient_layers_above_threshold", "pass"};
+using OutcomeCounts = std::array<std::array<long long, S1_OUTCOME_NAMES.size()>, N_KEYS>;
+
+static S1Outcome classifyS1(const CandidateResponse& response, int threshold)
+{
+    if (response.s1Coincidences == 0) return S1Outcome::no_s1_coincidence;
+    if (response.timeCompatibleS1 == 0) return S1Outcome::no_time_compatible_s1;
+    return response.side0 >= threshold || response.side1 >= threshold
+        ? S1Outcome::pass : S1Outcome::insufficient_layers_above_threshold;
+}
 
 // Scans cached S1 hits once per candidate, independent of N_KEYS.
 static CandidateResponse evaluateCandidate(
@@ -446,6 +470,7 @@ static CandidateResponse evaluateCandidate(
     const std::vector<S1CachedHit>& cache)
 {
     CandidateResponse response;
+    response.s1Coincidences = static_cast<long long>(cache.size());
 
     for (const auto& hit : cache) {
         // Same time selection as the original implementation.
@@ -456,6 +481,7 @@ static CandidateResponse evaluateCandidate(
             continue;
         }
 
+        ++response.timeCompatibleS1;
         response.side0 = std::max(response.side0, hit.limitSide0);
         response.side1 = std::max(response.side1, hit.limitSide1);
     }
@@ -467,6 +493,7 @@ struct StabilityCounts {
     long long retained = 0;
     // Combined (side0 OR side1), side0, side1 at MIN_PE_THRESHOLD.
     std::array<long long, 3> pass{};
+    OutcomeCounts outcomes{};
 
     void add(const CandidateResponse& response)
     {
@@ -476,12 +503,20 @@ struct StabilityCounts {
         pass[0] += p0 || p1;
         pass[1] += p0;
         pass[2] += p1;
+        for (int i = 0; i < N_KEYS; ++i) {
+            ++outcomes[i][static_cast<std::size_t>(classifyS1(response, keyList[i]))];
+        }
     }
 
     void merge(const StabilityCounts& other)
     {
         retained += other.retained;
         for (std::size_t i = 0; i < pass.size(); ++i) pass[i] += other.pass[i];
+        for (int i = 0; i < N_KEYS; ++i) {
+            for (std::size_t outcome = 0; outcome < S1_OUTCOME_NAMES.size(); ++outcome) {
+                outcomes[i][outcome] += other.outcomes[i][outcome];
+            }
+        }
     }
 };
 
@@ -564,8 +599,15 @@ static void initializeMode(AnalysisMode& mode)
         mode.debugTree->Branch("s4Index", &tS4Index, "s4Index/I");
         mode.debugTree->Branch("residualMM", &tResidualMM, "residualMM/D");
         mode.debugTree->Branch("nominalDistanceMM", &tNominalDistanceMM, "nominalDistanceMM/D");
+        mode.debugTree->Branch("s1Outcome", &tS1Outcome);
+        mode.debugTree->Branch("s1Coincidences", &tS1Coincidences, "s1Coincidences/L");
+        mode.debugTree->Branch("timeCompatibleS1", &tTimeCompatibleS1, "timeCompatibleS1/L");
         mode.debugText << "Nominal S234 distance <= " << NOMINAL_S234_DISTANCE_MM
-                       << " mm; candidateIndex is within the selected event list.\n";
+                       << " mm; candidateIndex is within the selected event list.\n"
+                       << "S1 outcome at " << MIN_PE_THRESHOLD
+                       << " PE; observational labels only. Time compatibility requires "
+                          "both candidate-window endpoints within "
+                       << MAX_TIME_DIFF_S1 << " time units.\n";
     }
 
     gROOT->cd();
@@ -606,14 +648,16 @@ static void dumpFailures(
     const Hits& hits,
     int run, int subrun, int event,
     const std::vector<Candidate>& candidates,
-    const std::vector<double>* residuals)
+    const std::vector<double>* residuals,
+    const std::vector<CandidateResponse>& failureResponses)
 {
     if (!WRITE_DEBUG_FAILS || failures.empty()) return;
 
     // Both modes share the branch buffers.
     std::lock_guard<std::mutex> lock(fileMutex);
 
-    for (const Candidate* candidate : failures) {
+    for (std::size_t failure = 0; failure < failures.size(); ++failure) {
+        const Candidate* candidate = failures[failure];
         mode.debugText
             << "RUN " << run
             << ", SUBRUN " << subrun
@@ -628,10 +672,18 @@ static void dumpFailures(
             tS2Index = candidate->s2Indices.front();
             tS3Index = candidate->s3Indices.front();
             tS4Index = candidate->s4Indices.front();
+            const auto& response = failureResponses.at(failure);
+            tS1Outcome = S1_OUTCOME_NAMES[static_cast<std::size_t>(
+                classifyS1(response, MIN_PE_THRESHOLD))];
+            tS1Coincidences = response.s1Coincidences;
+            tTimeCompatibleS1 = response.timeCompatibleS1;
             mode.debugText << "\tCANDIDATE " << tCandidateIndex
                            << ", S2/S3/S4 INDICES: " << tS2Index << '/'
                            << tS3Index << '/' << tS4Index
-                           << ", RESIDUAL_MM: " << tResidualMM << '\n';
+                           << ", RESIDUAL_MM: " << tResidualMM
+                           << ", S1_OUTCOME: " << tS1Outcome
+                           << ", S1_COINCIDENCES: " << tS1Coincidences
+                           << ", TIME_COMPATIBLE_S1: " << tTimeCompatibleS1 << '\n';
         }
 
         std::vector<int> indices = candidate->s2Indices;
@@ -700,6 +752,7 @@ static void processCandidates(
     Counts localSide1{};
 
     std::vector<const Candidate*> failures;
+    std::vector<CandidateResponse> failureResponses;
 
     for (std::size_t index = 0; index < candidates.size(); ++index) {
         const auto& candidate = candidates[index];
@@ -721,6 +774,7 @@ static void processCandidates(
             !(response.side0 >= keyList.front() ||
               response.side1 >= keyList.front())) {
             failures.push_back(&candidate);
+            failureResponses.push_back(response);
         }
     }
 
@@ -743,7 +797,8 @@ static void processCandidates(
         }
     }
 
-    dumpFailures(mode, failures, hits, run, subrun, event, candidates, residuals);
+    dumpFailures(mode, failures, hits, run, subrun, event, candidates, residuals,
+                 failureResponses);
 }
 
 static void selectS234(
@@ -1155,6 +1210,139 @@ static double ratioOrNaN(long long numerator, long long denominator)
         : std::numeric_limits<double>::quiet_NaN();
 }
 
+static void validateS1Outcomes(const StabilityCounts& counts)
+{
+    const auto passIndex = static_cast<std::size_t>(S1Outcome::pass);
+    for (const auto& row : counts.outcomes) {
+        long long total = 0;
+        for (const auto count : row) {
+            if (count < 0) throw std::runtime_error("Negative S234 S1 outcome count");
+            total += count;
+        }
+        if (total != counts.retained) {
+            throw std::runtime_error("Inconsistent S234 S1 outcome population");
+        }
+    }
+    if (counts.outcomes.front()[passIndex] != counts.pass[0]) {
+        throw std::runtime_error("S234 S1 outcomes disagree with stability passes");
+    }
+}
+
+static void writeS234S1Diagnostics(const S234Stability& results)
+{
+    validateS1Outcomes(results.reference);
+    StabilityCounts bandSum;
+    for (const auto& band : results.bands) {
+        validateS1Outcomes(band);
+        bandSum.merge(band);
+    }
+    if (bandSum.outcomes != results.reference.outcomes) {
+        throw std::runtime_error("S234 S1 residual bands do not reconcile with reference");
+    }
+    const auto passIndex = static_cast<std::size_t>(S1Outcome::pass);
+    StabilityCounts cumulativeBands;
+    for (std::size_t q = 0; q < results.scan.size(); ++q) {
+        validateS1Outcomes(results.scan[q]);
+        cumulativeBands.merge(results.bands[q]);
+        if (cumulativeBands.retained != results.scan[q].retained ||
+            cumulativeBands.outcomes != results.scan[q].outcomes) {
+            throw std::runtime_error("S234 S1 residual bands disagree with cumulative scan");
+        }
+        if (S234_DISTANCE_SCAN_MM[q] == NOMINAL_S234_DISTANCE_MM) {
+            if (results.scan[q].retained != modeS234.totalCandidates) {
+                throw std::runtime_error("S234 nominal and stability populations disagree");
+            }
+            for (int i = 0; i < N_KEYS; ++i) {
+                if (results.scan[q].outcomes[i][passIndex] != modeS234.passCombined[i] ||
+                    results.scan[q].retained - results.scan[q].outcomes[i][passIndex] !=
+                        modeS234.failCombined[i]) {
+                    throw std::runtime_error("S234 nominal S1 outcomes disagree with efficiency");
+                }
+            }
+        }
+    }
+
+    std::ofstream overallCSV(plotPath("S234_s1Outcomes.csv"));
+    std::ofstream bandCSV(plotPath("S234_s1OutcomesByResidualBand.csv"));
+    std::ofstream summary(plotPath("S234_s1Diagnostics.txt"));
+    if (!overallCSV || !bandCSV || !summary) {
+        throw std::runtime_error("Cannot open S234 S1 diagnostic outputs");
+    }
+    overallCSV << "pe_threshold,outcome,count,total,failures,fraction_of_population,"
+                  "fraction_of_failures\n" << std::setprecision(17);
+    bandCSV << "band_index,lower_mm,upper_mm,lower_inclusive,upper_inclusive,"
+               "pe_threshold,outcome,count,band_total,band_failures,fraction_within_band,"
+               "fraction_of_band_failures\n" << std::setprecision(17);
+
+    summary << "S234 track-quality / S1-response diagnostics (data only)\n"
+            << "Built merged candidates: " << results.built
+            << "\nRejected ambiguous candidates: " << results.ambiguous
+            << "\nRejected invalid coordinates: " << results.invalidCoordinates
+            << "\nRejected degenerate geometries: " << results.degenerateEndpoints
+            << "\nRejected invalid metric cases: " << results.invalidMetric
+            << "\nValid unambiguous reference (no distance cut): " << results.reference.retained
+            << "\nNominal distance <= " << NOMINAL_S234_DISTANCE_MM
+            << " mm; retained candidates: " << modeS234.totalCandidates
+            << "\nNominal S1 threshold: " << MIN_PE_THRESHOLD
+            << " PE; at least " << MIN_LAYERS << " layers on either side of one coincidence.\n"
+            << "Time compatibility uses both candidate-window endpoints within "
+            << MAX_TIME_DIFF_S1 << " time units, inclusive, as in the efficiency selection.\n"
+            << "Only coincidence-level crvcoincs positions are used: S3 distance to the "
+               "infinite S2/S4 line, in mm; not a calibrated fit chi-square.\n"
+            << "No S1 active-area intersection or spatial matching is required. Small residual "
+               "does not establish S1 acceptance, detector failure, or particle identity.\n"
+            << "Categories are observational only; geometry, timing, and particle-content "
+               "contamination cannot be disentangled by these diagnostics alone.\n"
+            << "Fractions with zero denominators and failure fractions for pass are NaN. "
+               "Counts are candidates, not independent events.\n"
+            << "Overall outcomes: S234_s1Outcomes.csv; disjoint-band cross-tab: "
+               "S234_s1OutcomesByResidualBand.csv (all PE thresholds).\n";
+
+    const auto writeRows = [&](std::ostream& csv, const StabilityCounts& counts,
+                               const std::string& prefix) {
+        for (int i = 0; i < N_KEYS; ++i) {
+            const auto failures = counts.retained - counts.outcomes[i][passIndex];
+            for (std::size_t outcome = 0; outcome < S1_OUTCOME_NAMES.size(); ++outcome) {
+                const auto count = counts.outcomes[i][outcome];
+                csv << prefix << keyList[i] << ',' << S1_OUTCOME_NAMES[outcome] << ','
+                    << count << ',' << counts.retained << ',' << failures << ','
+                    << ratioOrNaN(count, counts.retained) << ','
+                    << (outcome == passIndex ? std::numeric_limits<double>::quiet_NaN()
+                                             : ratioOrNaN(count, failures)) << '\n';
+            }
+        }
+    };
+    writeRows(overallCSV, results.reference, "");
+    summary << "\nOverall at nominal PE (no distance cut):\n";
+    for (std::size_t outcome = 0; outcome < S1_OUTCOME_NAMES.size(); ++outcome) {
+        summary << S1_OUTCOME_NAMES[outcome] << ": "
+                << results.reference.outcomes.front()[outcome] << '\n';
+    }
+    summary << "\nResidual-band cross-tab at nominal PE (counts in category order: "
+               "no_s1_coincidence, no_time_compatible_s1, "
+               "insufficient_layers_above_threshold, pass):\n";
+    for (std::size_t b = 0; b < results.bands.size(); ++b) {
+        const double lower = b == 0 ? 0.0 : S234_DISTANCE_SCAN_MM[b - 1];
+        const double upper = b < S234_DISTANCE_SCAN_MM.size()
+            ? S234_DISTANCE_SCAN_MM[b] : std::numeric_limits<double>::infinity();
+        std::ostringstream prefix;
+        prefix << std::setprecision(17) << b << ',' << lower << ',' << upper << ','
+               << (b == 0) << ',' << (b < S234_DISTANCE_SCAN_MM.size()) << ',';
+        writeRows(bandCSV, results.bands[b], prefix.str());
+        summary << (b == 0 ? '[' : '(') << lower << ',' << upper
+                << (b < S234_DISTANCE_SCAN_MM.size() ? ']' : ')') << ':';
+        for (const auto count : results.bands[b].outcomes.front()) summary << ' ' << count;
+        summary << '\n';
+    }
+    overallCSV.close();
+    bandCSV.close();
+    summary.close();
+    if (!overallCSV || !bandCSV || !summary) {
+        throw std::runtime_error("Cannot write S234 S1 diagnostic outputs");
+    }
+    std::cout << "S234 S1 outcome summaries: " << plotPath("S234_s1Diagnostics.txt") << '\n';
+}
+
 // Called only after Foreach returns: no ROOT graphics or new output objects
 // are created by worker threads. CSV shifts are absolute efficiency differences.
 static void writeS234Stability()
@@ -1177,6 +1365,7 @@ static void writeS234Stability()
         bandTotal != results.reference.retained || bandPass != results.reference.pass) {
         throw std::runtime_error("Inconsistent S234 stability population accounting");
     }
+    writeS234S1Diagnostics(results);
 
     std::cout << "\n===== S234 DISTANCE STABILITY =====\n"
               << "Infinite S2->S4 line; S3 perpendicular residual in mm.\n"
