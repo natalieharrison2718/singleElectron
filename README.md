@@ -86,6 +86,72 @@ denominators give NaN and are omitted from graphs. Invalid Q values remain in th
 reference denominator, fail finite Q cuts, and are counted separately. The
 existing residual-based selection and diagnostics remain unchanged for comparison.
 
+### Normalized S1 inefficiency vs PE threshold (log y)
+
+For each enabled mode (`S23`, and the nominal selected `S234`), Version5 also
+writes `<MODE>_inefficiencyVsPE.{csv,root,txt}` and three log-y PDFs to
+`PLOT_DIR`. The existing efficiency and failed-count plots are kept unchanged;
+`<MODE>_thresholdFailedEvents.pdf` shows **raw failed counts**, not a
+normalized inefficiency.
+
+Every series uses the same denominator as the existing efficiency: the mode's
+candidates, with the same S1 time-compatibility rule (both candidate-window
+endpoints within `MAX_TIME_DIFF_S1`) and no S1 requirement. At PE threshold T:
+
+- `nominal_at_least_M_of_4` (M = `MIN_LAYERS`, currently 3): one side passes if
+  at least M layers have PE >= T in **one** compatible S1 coincidence (layers
+  are never pooled across coincidences); combined = side0 OR side1. This is the
+  existing definition.
+- `at_least_1_of_4`: one side passes if at least one layer has PE >= T in a
+  compatible coincidence; combined = side0 OR side1. This is a multiplicity
+  requirement, not a fixed-layer efficiency.
+- `single_layer`: a fixed layer (`layer_index`, 0-based, 0..3) passes on one
+  side if some compatible coincidence has `sidePEsPerLayer[2*layer+side] >= T`;
+  combined = side0 OR side1 of that same layer. Layers are not averaged.
+
+NaN PEs never pass; candidates with no compatible S1 coincidence fail every
+series. Inefficiency = failures/total = 1 - efficiency, with a central 68.27%
+Clopper-Pearson interval computed on the failure count (efficiency interval =
+`[1 - ineff_upper, 1 - ineff_lower]`). Zero failures are stored as 0 in the
+CSV/ROOT outputs and drawn as an open down-triangle at the interval upper bound.
+Zero denominators are stored as NaN and drawn as a "no candidates" note with no
+points. The log-y range is chosen from the data and interval endpoints. Lower
+error bars are only clipped graphically at the plot floor, never in the stored
+numbers.
+
+PDFs: `<MODE>_inefficiencyVsPE_atLeast3of4_logy.pdf` (nominal combined/side0/side1),
+`<MODE>_inefficiencyVsPE_singleLayer_logy.pdf` (side 0, side 1, combined panels:
+four layers plus the nominal reference), and
+`<MODE>_inefficiencyVsPE_atLeast1of4_vs_atLeast3of4_logy.pdf` (direct overlay
+per combined/side0/side1). The `3` in these names follows `MIN_LAYERS`. The CSV has columns `mode, selection_type,
+required_layers, layer_index (NA if not a fixed layer), side, pe_threshold,
+total, passes, failures, efficiency, inefficiency, inefficiency/efficiency CP68
+endpoints, plotted_as`. The ROOT file has the same counts in tree `inefficiency`
+(`layerIndex = -1` if not a fixed layer), plus unclipped graphs per series and
+separate zero-failure upper-limit graphs. Post-loop checks confirm that
+pass + fail = total, that at-least-1 >= nominal multiplicity and >= each single
+layer, that combined is consistent with side0 OR side1, and that counts are
+nested in threshold.
+
+These are candidate-level observed responses, not intrinsic or
+geometry-corrected per-layer efficiencies, and not particle identification.
+Multiple candidates in one event and nested thresholds are correlated. The
+intervals are pointwise diagnostics, not independent comparisons or tests of
+significance.
+
+Synthetic tests (no data needed) cover threshold equality, side indexing, no or
+out-of-time S1, NaN PEs, layers from different coincidences (must not pass
+3 of 4), per-side coincidences, aggregation, intervals, and output files:
+
+```
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_Version5_inefficiency_test.cc \
+    $(root-config --libs) -o /tmp/v5_ineff_test && /tmp/v5_ineff_test
+```
+
+The test includes the analysis source with `EFFICIENCY_V5_NO_MAIN` defined and
+writes its outputs under a temporary directory.
+
 ## Running the main program: truthPDGEventWide_all
 
 Binary location (after compile):

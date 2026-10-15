@@ -7,11 +7,13 @@
 #include <TGraphAsymmErrors.h>
 #include <TH1D.h>
 #include <TH2D.h>
+#include <TLatex.h>
 #include <TLegend.h>
 #include <TLine.h>
 #include <TPad.h>
 #include <TROOT.h>
 #include <TString.h>
+#include <TStyle.h>
 #include <TTree.h>
 
 #include <algorithm>
@@ -124,6 +126,13 @@ using Counts = std::array<long long, N_KEYS>;
 
 std::array<int, N_KEYS> keyList{};
 
+static void initializeThresholds()
+{
+    for (int i = 0; i < N_KEYS; ++i) {
+        keyList[i] = MIN_PE_THRESHOLD + i * STEP_PE;
+    }
+}
+
 std::atomic<long long> totalEvents{0};
 
 std::mutex hMutex;
@@ -170,6 +179,11 @@ struct AnalysisMode {
     Counts failCombined{};
     Counts failSide0{};
     Counts failSide1{};
+
+    // Same candidate denominator as above. Index 0 = combined (side0 OR side1),
+    // 1 = side0, 2 = side1. Layers are 0-based.
+    std::array<std::array<Counts, 3>, N_LAYERS> passLayer{};
+    std::array<Counts, 3> passAtLeastOne{};
 
     TH1D* tracksPerEvent = nullptr;
 
@@ -576,7 +590,15 @@ struct S1CachedHit {
     // Highest passing PE threshold for each side.
     float limitSide0;
     float limitSide1;
+
+    // sidePEsPerLayer[2 * layer + side], NaN replaced by -infinity.
+    std::array<float, 2 * N_LAYERS> layerSide;
 };
+
+static float sanitizedPE(float pe)
+{
+    return std::isnan(pe) ? -std::numeric_limits<float>::infinity() : pe;
+}
 
 // At least MIN_LAYERS pass threshold T exactly when
 // the MIN_LAYERS-th largest layer PE is >= T.
@@ -590,9 +612,7 @@ static float sideThresholdLimit(const mu2e::CrvHitInfoReco& hit,
 
         // NaN never passes the original "PE >= threshold" check.
         // Replace it before sorting to preserve that behavior.
-        values[layer] = std::isnan(pe)
-            ? -std::numeric_limits<float>::infinity()
-            : pe;
+        values[layer] = sanitizedPE(pe);
     }
 
     std::sort(values.begin(), values.end(), std::greater<float>());
@@ -607,19 +627,34 @@ static std::vector<S1CachedHit> buildS1Cache(const Hits& hits)
     for (const auto& hit : hits) {
         if (hit.sectorType != 1) continue;
 
-        cache.push_back({
+        S1CachedHit cached{
             hit.time,
             sideThresholdLimit(hit, 0),
-            sideThresholdLimit(hit, 1)
-        });
+            sideThresholdLimit(hit, 1),
+            {}
+        };
+        for (int j = 0; j < 2 * N_LAYERS; ++j) {
+            cached.layerSide[j] = sanitizedPE(hit.sidePEsPerLayer[j]);
+        }
+        cache.push_back(cached);
     }
 
     return cache;
 }
 
+constexpr std::array<float, 2 * N_LAYERS> NO_LAYER_RESPONSE = [] {
+    std::array<float, 2 * N_LAYERS> values{};
+    for (auto& value : values) value = -std::numeric_limits<float>::infinity();
+    return values;
+}();
+
 struct CandidateResponse {
+    // Max over compatible coincidences of each coincidence's MIN_LAYERS-th
+    // largest layer PE: multiplicity is never pooled across coincidences.
     float side0 = -std::numeric_limits<float>::infinity();
     float side1 = -std::numeric_limits<float>::infinity();
+    // Max over compatible coincidences of sidePEsPerLayer[2 * layer + side].
+    std::array<float, 2 * N_LAYERS> layerSide = NO_LAYER_RESPONSE;
     long long s1Coincidences = 0;
     long long timeCompatibleS1 = 0;
 };
@@ -664,9 +699,29 @@ static CandidateResponse evaluateCandidate(
         ++response.timeCompatibleS1;
         response.side0 = std::max(response.side0, hit.limitSide0);
         response.side1 = std::max(response.side1, hit.limitSide1);
+        for (int j = 0; j < 2 * N_LAYERS; ++j) {
+            response.layerSide[j] = std::max(response.layerSide[j], hit.layerSide[j]);
+        }
     }
 
     return response;
+}
+
+// Fixed layer, one side (0 or 1): some compatible coincidence has PE >= T.
+static bool layerSidePasses(const CandidateResponse& response,
+                            int layer, int side, int threshold)
+{
+    return response.layerSide[2 * layer + side] >= threshold;
+}
+
+// At least 1 of N_LAYERS on one side (0 or 1) of one compatible coincidence.
+static bool atLeastOneLayerPasses(const CandidateResponse& response,
+                                  int side, int threshold)
+{
+    for (int layer = 0; layer < N_LAYERS; ++layer) {
+        if (layerSidePasses(response, layer, side, threshold)) return true;
+    }
+    return false;
 }
 
 struct StabilityCounts {
@@ -995,6 +1050,19 @@ static void processCandidates(
         mode.failSide0[i] += !pass0;
         mode.failSide1[i] += !pass1;
         mode.failCombined[i] += !(pass0 || pass1);
+
+        for (int layer = 0; layer < N_LAYERS; ++layer) {
+            const bool layer0 = layerSidePasses(record.response, layer, 0, keyList[i]);
+            const bool layer1 = layerSidePasses(record.response, layer, 1, keyList[i]);
+            mode.passLayer[layer][0][i] += layer0 || layer1;
+            mode.passLayer[layer][1][i] += layer0;
+            mode.passLayer[layer][2][i] += layer1;
+        }
+        const bool any0 = atLeastOneLayerPasses(record.response, 0, keyList[i]);
+        const bool any1 = atLeastOneLayerPasses(record.response, 1, keyList[i]);
+        mode.passAtLeastOne[0][i] += any0 || any1;
+        mode.passAtLeastOne[1][i] += any0;
+        mode.passAtLeastOne[2][i] += any1;
     }
 
     dumpFailures(mode, record);
@@ -1324,7 +1392,9 @@ static void makeFailurePlot(const AnalysisMode& mode)
 
     combined.SetTitle(
         (mode.prefix +
-         " Failed Candidates;Threshold (PE);Failed Candidates").c_str());
+         " Failed Candidates (raw counts, not normalized; at least " +
+         std::to_string(MIN_LAYERS) + " of " + std::to_string(N_LAYERS) +
+         " layers);Threshold (PE);Failed Candidates").c_str());
 
     const auto style = [](TGraph& graph, int color, int marker) {
         graph.SetLineColor(color);
@@ -1452,6 +1522,444 @@ static void makeS1Plots()
     }
 }
 
+// ==========================
+// NORMALIZED INEFFICIENCY VS PE (post-loop only)
+// ==========================
+// Candidate-level observed S1 response, not intrinsic or geometry-corrected
+// per-layer efficiency. All series share the candidate denominator of the
+// mode; candidates in one event and nested PE thresholds are correlated.
+// Central 68.27% Clopper-Pearson interval computed on the failure count.
+constexpr double INEFFICIENCY_CL = 0.682689492137;
+constexpr std::array<const char*, 3> RESPONSE_SIDE_NAMES{"combined_OR", "side0", "side1"};
+constexpr std::array<const char*, 3> RESPONSE_SIDE_LABELS{
+    "combined (side 0 OR side 1)", "side 0", "side 1"};
+
+struct InefficiencyPoint {
+    long long total = 0, passes = 0, failures = 0;
+    double efficiency = std::numeric_limits<double>::quiet_NaN();
+    double inefficiency = std::numeric_limits<double>::quiet_NaN();
+    double lower = std::numeric_limits<double>::quiet_NaN(); // on inefficiency
+    double upper = std::numeric_limits<double>::quiet_NaN(); // on inefficiency
+};
+
+static InefficiencyPoint inefficiencyPoint(long long total, long long passes)
+{
+    InefficiencyPoint point;
+    point.total = total;
+    point.passes = passes;
+    point.failures = total - passes;
+    if (total <= 0) return point;
+    const double n = static_cast<double>(total);
+    const double k = static_cast<double>(point.failures);
+    point.efficiency = static_cast<double>(passes) / n;
+    point.inefficiency = k / n;
+    point.lower = TEfficiency::ClopperPearson(n, k, INEFFICIENCY_CL, false);
+    point.upper = TEfficiency::ClopperPearson(n, k, INEFFICIENCY_CL, true);
+    return point;
+}
+
+struct ResponseSeries {
+    std::string selectionType; // nominal_at_least_M_of_4, at_least_1_of_4, single_layer
+    int requiredLayers;        // 1 for single_layer (one fixed layer)
+    int layer;                 // 0-based; -1 if not a fixed layer
+    int side;                  // index into RESPONSE_SIDE_NAMES
+    const Counts* pass;
+    std::string label;
+};
+
+static std::string atLeastLabel(int minimum)
+{
+    return "#geq" + std::to_string(minimum) + " of " + std::to_string(N_LAYERS) +
+           " layers";
+}
+
+static std::vector<ResponseSeries> responseSeries(const AnalysisMode& mode)
+{
+    std::vector<ResponseSeries> series;
+    const std::array<const Counts*, 3> nominal{
+        &mode.passCombined, &mode.passSide0, &mode.passSide1};
+    const std::string nominalType = "nominal_at_least_" + std::to_string(MIN_LAYERS) +
+                                    "_of_" + std::to_string(N_LAYERS);
+    const std::string oneType = "at_least_1_of_" + std::to_string(N_LAYERS);
+    for (int s = 0; s < 3; ++s) {
+        series.push_back({nominalType, MIN_LAYERS, -1, s, nominal[s],
+                          atLeastLabel(MIN_LAYERS) + " (nominal)"});
+    }
+    for (int s = 0; s < 3; ++s) {
+        series.push_back({oneType, 1, -1, s, &mode.passAtLeastOne[s],
+                          "at least 1 of " + std::to_string(N_LAYERS) + " layers"});
+    }
+    for (int layer = 0; layer < N_LAYERS; ++layer) {
+        for (int s = 0; s < 3; ++s) {
+            series.push_back({"single_layer", 1, layer, s, &mode.passLayer[layer][s],
+                              "layer " + std::to_string(layer)});
+        }
+    }
+    return series;
+}
+
+static const ResponseSeries& findSeries(const std::vector<ResponseSeries>& series,
+                                        const std::string& type, int layer, int side)
+{
+    for (const auto& entry : series) {
+        if (entry.selectionType == type && entry.layer == layer && entry.side == side) {
+            return entry;
+        }
+    }
+    throw std::logic_error("Missing inefficiency series " + type);
+}
+
+// Post-loop consistency of the layer-level counts with the nominal counts.
+static void validateLayerResponse(const AnalysisMode& mode)
+{
+    const long long total = mode.totalCandidates;
+    const std::array<const Counts*, 3> nominal{
+        &mode.passCombined, &mode.passSide0, &mode.passSide1};
+    const std::array<const Counts*, 3> nominalFail{
+        &mode.failCombined, &mode.failSide0, &mode.failSide1};
+    const auto fail = [&](const char* what) {
+        throw std::runtime_error(mode.prefix + " layer-response check failed: " + what);
+    };
+    for (int i = 0; i < N_KEYS; ++i) {
+        for (int s = 0; s < 3; ++s) {
+            const long long one = mode.passAtLeastOne[s][i];
+            if ((*nominal[s])[i] + (*nominalFail[s])[i] != total) fail("pass+fail");
+            if (one < 0 || one > total) fail("at-least-one range");
+            if ((*nominal[s])[i] > one) fail("nominal multiplicity exceeds at-least-one");
+            for (int layer = 0; layer < N_LAYERS; ++layer) {
+                const long long single = mode.passLayer[layer][s][i];
+                if (single < 0 || single > one) fail("single layer exceeds at-least-one");
+                if (i > 0 && single > mode.passLayer[layer][s][i - 1]) fail("nesting");
+            }
+            if (i > 0 && one > mode.passAtLeastOne[s][i - 1]) fail("nesting");
+        }
+        for (int layer = 0; layer < N_LAYERS; ++layer) {
+            const auto& counts = mode.passLayer[layer];
+            if (counts[0][i] < std::max(counts[1][i], counts[2][i]) ||
+                counts[0][i] > counts[1][i] + counts[2][i]) {
+                fail("layer combined is not side0 OR side1");
+            }
+        }
+        if (mode.passAtLeastOne[0][i] <
+                std::max(mode.passAtLeastOne[1][i], mode.passAtLeastOne[2][i]) ||
+            mode.passAtLeastOne[0][i] >
+                mode.passAtLeastOne[1][i] + mode.passAtLeastOne[2][i]) {
+            fail("at-least-one combined is not side0 OR side1");
+        }
+    }
+}
+
+// Positive log-y range covering measured inefficiencies, their interval
+// endpoints, and zero-failure upper limits. Fallback only if nothing is plotted.
+static std::pair<double, double> inefficiencyRange(
+    const std::vector<ResponseSeries>& series, long long total)
+{
+    double minimum = std::numeric_limits<double>::infinity();
+    double maximum = 0.0;
+    for (const auto& entry : series) {
+        for (int i = 0; i < N_KEYS && total > 0; ++i) {
+            const auto point = inefficiencyPoint(total, (*entry.pass)[i]);
+            if (point.failures > 0) {
+                minimum = std::min(minimum, point.inefficiency);
+                if (point.lower > 0.0) minimum = std::min(minimum, point.lower);
+            } else if (point.upper > 0.0) {
+                minimum = std::min(minimum, point.upper);
+            }
+            if (point.upper > 0.0) maximum = std::max(maximum, point.upper);
+        }
+    }
+    if (!std::isfinite(minimum) || !(maximum > 0.0)) return {1e-4, 10.0};
+    return {0.5 * minimum, 2.0 * maximum};
+}
+
+// floor > 0 clips only the drawn lower error bar; 0 keeps the true interval.
+static void fillInefficiencyGraphs(const ResponseSeries& entry, long long total,
+                                   double floor, TGraphAsymmErrors& measured,
+                                   TGraph& upperLimits)
+{
+    if (total <= 0) return;
+    for (int i = 0; i < N_KEYS; ++i) {
+        const auto point = inefficiencyPoint(total, (*entry.pass)[i]);
+        if (point.failures == 0) {
+            upperLimits.SetPoint(upperLimits.GetN(), keyList[i], point.upper);
+            continue;
+        }
+        const int n = measured.GetN();
+        const double lowEdge = floor > 0.0 ? std::max(point.lower, floor) : point.lower;
+        measured.SetPoint(n, keyList[i], point.inefficiency);
+        measured.SetPointError(n, 0.0, 0.0, point.inefficiency - lowEdge,
+                               point.upper - point.inefficiency);
+    }
+}
+
+struct SeriesStyle {
+    int color, marker, lineStyle;
+};
+
+static void drawInefficiencyPad(
+    const AnalysisMode& mode, const std::string& title,
+    const std::vector<std::pair<const ResponseSeries*, SeriesStyle>>& entries,
+    std::pair<double, double> range,
+    std::vector<std::unique_ptr<TObject>>& keep)
+{
+    gPad->SetLogy();
+    gPad->SetGridy();
+    gPad->SetTopMargin(0.3);
+    const double xMin = keyList.front() - STEP_PE;
+    const double xMax = keyList.back() + STEP_PE;
+    gPad->DrawFrame(xMin, range.first, xMax, range.second, title.c_str());
+    if (mode.totalCandidates <= 0) {
+        TLatex latex;
+        latex.SetNDC();
+        latex.SetTextSize(0.04);
+        latex.DrawLatex(0.15, 0.4, "No candidates: N_{cand} = 0, inefficiency undefined (NA)");
+        return;
+    }
+    auto legend = std::make_unique<TLegend>(0.1, 0.71, 0.95, 0.92);
+    legend->SetNColumns(2);
+    legend->SetBorderSize(0);
+    legend->SetFillStyle(0);
+    legend->SetTextSize(0.03);
+    for (const auto& [entry, style] : entries) {
+        auto measured = std::make_unique<TGraphAsymmErrors>();
+        auto limits = std::make_unique<TGraph>();
+        fillInefficiencyGraphs(*entry, mode.totalCandidates, range.first, *measured, *limits);
+        measured->SetMarkerStyle(style.marker);
+        measured->SetMarkerSize(0.7);
+        measured->SetMarkerColor(style.color);
+        measured->SetLineColor(style.color);
+        measured->SetLineStyle(style.lineStyle);
+        limits->SetMarkerStyle(32); // open down triangle at the upper bound
+        limits->SetMarkerSize(0.9);
+        limits->SetMarkerColor(style.color);
+        if (measured->GetN() > 0) measured->Draw("P SAME");
+        if (limits->GetN() > 0) limits->Draw("P SAME");
+        legend->AddEntry(measured.get(), entry->label.c_str(), "lep");
+        keep.push_back(std::move(measured));
+        keep.push_back(std::move(limits));
+    }
+    auto limitKey = std::make_unique<TGraph>();
+    limitKey->SetMarkerStyle(32);
+    limitKey->SetMarkerColor(kGray + 2);
+    legend->AddEntry(limitKey.get(), "N_{fail}=0: 68.27% CP upper limit", "p");
+    legend->Draw();
+    keep.push_back(std::move(limitKey));
+    keep.push_back(std::move(legend));
+}
+
+static void writeInefficiencyPlots(const AnalysisMode& mode,
+                                   const std::vector<ResponseSeries>& series)
+{
+    const auto range = inefficiencyRange(series, mode.totalCandidates);
+    const std::string nominalType = series.front().selectionType;
+    const std::string oneType = "at_least_1_of_" + std::to_string(N_LAYERS);
+    const std::string nominalTag = "atLeast" + std::to_string(MIN_LAYERS) + "of" +
+                                   std::to_string(N_LAYERS);
+    const std::string yAxis = ";S1 PE threshold (PE);Inefficiency = N_{fail} / N_{cand}";
+    const std::string head = mode.prefix + ", N_{cand} = " +
+                             std::to_string(mode.totalCandidates) + ", 68.27% CP: ";
+    const std::array<int, 3> sideColors{kBlack, kBlue, kRed};
+    const std::array<int, N_LAYERS> layerColors{kBlue, kRed, kGreen + 2, kMagenta + 1};
+    const std::array<int, N_LAYERS> layerMarkers{20, 21, 22, 33};
+    // Long pad titles; restored below so existing plots keep their style.
+    const float titleSize = gStyle->GetTitleFontSize();
+    gStyle->SetTitleFontSize(0.035);
+
+    // (a) Nominal multiplicity, per side and combined.
+    {
+        std::vector<std::unique_ptr<TObject>> keep;
+        std::array<ResponseSeries, 3> relabeledSeries{
+            findSeries(series, nominalType, -1, 0), findSeries(series, nominalType, -1, 1),
+            findSeries(series, nominalType, -1, 2)};
+        std::vector<std::pair<const ResponseSeries*, SeriesStyle>> relabeled;
+        for (int s = 0; s < 3; ++s) {
+            relabeledSeries[s].label = RESPONSE_SIDE_LABELS[s];
+            relabeled.push_back({&relabeledSeries[s], {sideColors[s], 20 + s, 1}});
+        }
+        TCanvas canvas(("cIneff_" + mode.prefix).c_str(), "", 900, 700);
+        drawInefficiencyPad(mode, head + atLeastLabel(MIN_LAYERS) +
+                                      " in one coincidence" + yAxis,
+                            relabeled, range, keep);
+        canvas.SaveAs(plotPath(mode.prefix + "_inefficiencyVsPE_" + nominalTag +
+                               "_logy.pdf").c_str());
+    }
+
+    // (b) Individual layers, grouped by side0, side1, combined, with reference.
+    // (c) At least 1 of 4 vs nominal multiplicity, per combined/side0/side1.
+    const std::array<int, 3> panelOrder{1, 2, 0};
+    {
+        std::vector<std::unique_ptr<TObject>> keep;
+        TCanvas canvas(("cIneffLayers_" + mode.prefix).c_str(), "", 2100, 700);
+        canvas.Divide(3, 1);
+        for (int p = 0; p < 3; ++p) {
+            const int s = panelOrder[p];
+            canvas.cd(p + 1);
+            std::vector<std::pair<const ResponseSeries*, SeriesStyle>> entries;
+            for (int layer = 0; layer < N_LAYERS; ++layer) {
+                entries.push_back({&findSeries(series, "single_layer", layer, s),
+                                   {layerColors[layer], layerMarkers[layer], 1}});
+            }
+            entries.push_back({&findSeries(series, nominalType, -1, s), {kBlack, 25, 2}});
+            drawInefficiencyPad(mode, head + "single layers, " +
+                                          RESPONSE_SIDE_LABELS[s] + yAxis,
+                                entries, range, keep);
+        }
+        canvas.SaveAs(plotPath(mode.prefix + "_inefficiencyVsPE_singleLayer_logy.pdf").c_str());
+    }
+    {
+        std::vector<std::unique_ptr<TObject>> keep;
+        TCanvas canvas(("cIneffMultiplicity_" + mode.prefix).c_str(), "", 2100, 700);
+        canvas.Divide(3, 1);
+        for (int s = 0; s < 3; ++s) {
+            canvas.cd(s + 1);
+            const std::vector<std::pair<const ResponseSeries*, SeriesStyle>> entries{
+                {&findSeries(series, oneType, -1, s), {kOrange + 7, 24, 1}},
+                {&findSeries(series, nominalType, -1, s), {kBlack, 21, 1}}};
+            drawInefficiencyPad(mode, head + "#geq1 vs " + atLeastLabel(MIN_LAYERS) +
+                                          ", " + RESPONSE_SIDE_LABELS[s] + yAxis,
+                                entries, range, keep);
+        }
+        canvas.SaveAs(plotPath(mode.prefix + "_inefficiencyVsPE_atLeast1of" +
+                               std::to_string(N_LAYERS) + "_vs_" + nominalTag +
+                               "_logy.pdf").c_str());
+    }
+    gStyle->SetTitleFontSize(titleSize);
+}
+
+// CSV, ROOT (counts tree + unclipped graphs), notes, and log-y PDFs.
+static void writeInefficiency(const AnalysisMode& mode)
+{
+    validateLayerResponse(mode);
+    const auto series = responseSeries(mode);
+    const long long total = mode.totalCandidates;
+    const std::string stem = plotPath(mode.prefix + "_inefficiencyVsPE");
+
+    std::ofstream csv(stem + ".csv");
+    std::ofstream notes(stem + ".txt");
+    if (!csv || !notes) throw std::runtime_error("Cannot open " + stem + " outputs");
+    csv << "mode,selection_type,required_layers,layer_index,side,pe_threshold,total,passes,"
+           "failures,efficiency,inefficiency,inefficiency_cp68_lower,inefficiency_cp68_upper,"
+           "efficiency_cp68_lower,efficiency_cp68_upper,plotted_as\n" << std::setprecision(17);
+
+    TFile output((stem + ".root").c_str(), "RECREATE");
+    if (output.IsZombie()) throw std::runtime_error("Cannot open " + stem + ".root");
+    output.cd();
+    TTree tree("inefficiency",
+               (mode.prefix + " S1 candidate-level response; inefficiency = failures/total; "
+                "layerIndex 0-based, -1 = not a fixed layer").c_str());
+    tree.SetDirectory(nullptr);
+    std::string modeName = mode.prefix, selectionType, side;
+    Int_t requiredLayers = 0, layerIndex = -1, sideIndex = 0, peThreshold = 0;
+    Long64_t totalCount = total, passes = 0, failures = 0;
+    Double_t efficiency = 0, inefficiency = 0, lower = 0, upper = 0;
+    Double_t confidence = INEFFICIENCY_CL;
+    tree.Branch("mode", &modeName);
+    tree.Branch("selectionType", &selectionType);
+    tree.Branch("requiredLayers", &requiredLayers, "requiredLayers/I");
+    tree.Branch("layerIndex", &layerIndex, "layerIndex/I");
+    tree.Branch("sideIndex", &sideIndex, "sideIndex/I"); // 0=OR, 1=side0, 2=side1
+    tree.Branch("side", &side);
+    tree.Branch("peThreshold", &peThreshold, "peThreshold/I");
+    tree.Branch("total", &totalCount, "total/L");
+    tree.Branch("passes", &passes, "passes/L");
+    tree.Branch("failures", &failures, "failures/L");
+    tree.Branch("efficiency", &efficiency, "efficiency/D");
+    tree.Branch("inefficiency", &inefficiency, "inefficiency/D");
+    tree.Branch("inefficiencyLower", &lower, "inefficiencyLower/D");
+    tree.Branch("inefficiencyUpper", &upper, "inefficiencyUpper/D");
+    tree.Branch("confidenceLevel", &confidence, "confidenceLevel/D");
+
+    for (const auto& entry : series) {
+        selectionType = entry.selectionType;
+        requiredLayers = entry.requiredLayers;
+        layerIndex = entry.layer;
+        sideIndex = entry.side;
+        side = RESPONSE_SIDE_NAMES[entry.side];
+        for (int i = 0; i < N_KEYS; ++i) {
+            const auto point = inefficiencyPoint(total, (*entry.pass)[i]);
+            if (point.passes + point.failures != total) {
+                throw std::runtime_error("Inefficiency pass/fail accounting disagrees");
+            }
+            peThreshold = keyList[i];
+            passes = point.passes;
+            failures = point.failures;
+            efficiency = point.efficiency;
+            inefficiency = point.inefficiency;
+            lower = point.lower;
+            upper = point.upper;
+            const char* plotted = total <= 0 ? "omitted_no_candidates"
+                                : point.failures == 0 ? "upper_limit" : "measured";
+            csv << mode.prefix << ',' << selectionType << ',' << requiredLayers << ',';
+            if (layerIndex >= 0) csv << layerIndex; else csv << "NA";
+            csv << ',' << side << ',' << peThreshold << ',' << total << ',' << passes << ','
+                << failures << ',' << efficiency << ',' << inefficiency << ',' << lower << ','
+                << upper << ',' << 1.0 - upper << ',' << 1.0 - lower << ',' << plotted << '\n';
+            if (tree.Fill() < 0) throw std::runtime_error("Cannot fill inefficiency tree");
+        }
+        // Unclipped graphs: true intervals; zero failures stored as upper limits.
+        std::string name = mode.prefix + "_" + entry.selectionType;
+        if (entry.layer >= 0) name += "_layer" + std::to_string(entry.layer);
+        name += std::string("_") + RESPONSE_SIDE_NAMES[entry.side];
+        TGraphAsymmErrors measured;
+        TGraph limits;
+        fillInefficiencyGraphs(entry, total, 0.0, measured, limits);
+        measured.SetName(name.c_str());
+        measured.SetTitle((name + " (failures > 0);S1 PE threshold (PE);Inefficiency").c_str());
+        limits.SetName((name + "_zeroFailureUpperLimit").c_str());
+        limits.SetTitle((name + " (failures = 0: 68.27% CP upper limit);"
+                         "S1 PE threshold (PE);Inefficiency upper limit").c_str());
+        if (measured.Write() <= 0 || limits.Write() <= 0) {
+            throw std::runtime_error("Cannot write inefficiency graph " + name);
+        }
+    }
+    csv.close();
+    if (!csv) throw std::runtime_error("Cannot write " + stem + ".csv");
+    if (tree.Write() <= 0) throw std::runtime_error("Cannot write inefficiency tree");
+    output.Close();
+    gROOT->cd();
+
+    notes << mode.prefix << " normalized S1 inefficiency vs PE threshold (data only)\n"
+          << "Denominator for every series: the " << total << " " << mode.description
+          << " candidates used by the existing efficiency (no S1 requirement).\n"
+          << "Time compatibility: both candidate-window endpoints within " << MAX_TIME_DIFF_S1
+          << " time units of the S1 coincidence time, as in the existing selection.\n"
+          << "nominal_at_least_" << MIN_LAYERS << "_of_" << N_LAYERS << ": >= " << MIN_LAYERS
+          << " layers with PE >= T on one side of ONE compatible S1 coincidence; "
+             "combined = side0 OR side1 (existing definition).\n"
+          << "at_least_1_of_" << N_LAYERS << ": >= 1 layer with PE >= T on one side of one "
+             "compatible coincidence; combined = side0 OR side1.\n"
+          << "single_layer: fixed layer (0-based index) with PE >= T on that side in some "
+             "compatible coincidence; combined = side0 OR side1 of the same layer.\n"
+          << "NaN PE never passes; no compatible S1 coincidence fails every series.\n"
+          << "Inefficiency = failures/total = 1 - efficiency. Intervals: central "
+          << INEFFICIENCY_CL << " Clopper-Pearson on failures; efficiency interval is "
+             "[1 - ineff_upper, 1 - ineff_lower].\n"
+          << "Zero failures: inefficiency 0 is stored; plots show an open down-triangle at "
+             "the interval upper bound. Zero total: NaN/NA and no plotted points.\n"
+          << "Lower error bars are only clipped graphically at the plot floor; CSV/ROOT keep "
+             "the true interval.\n"
+          << "Candidate-level observed response only: not an intrinsic or geometry-corrected "
+             "per-layer efficiency, and not particle identification. Candidates in one event "
+             "and nested thresholds are correlated; intervals are pointwise diagnostics, not "
+             "independent comparisons or significance tests.\n";
+    notes.close();
+    if (!notes) throw std::runtime_error("Cannot write " + stem + ".txt");
+
+    writeInefficiencyPlots(mode, series);
+
+    const auto nominal = inefficiencyPoint(total, mode.passCombined.front());
+    const auto one = inefficiencyPoint(total, mode.passAtLeastOne[0].front());
+    std::cout << mode.prefix << " inefficiency at " << keyList.front() << " PE (combined): "
+              << "at least " << MIN_LAYERS << " of " << N_LAYERS << " = "
+              << nominal.inefficiency
+              << ", at least 1 of " << N_LAYERS << " = " << one.inefficiency;
+    for (int layer = 0; layer < N_LAYERS; ++layer) {
+        std::cout << ", layer " << layer << " = "
+                  << inefficiencyPoint(total, mode.passLayer[layer][0].front()).inefficiency;
+    }
+    std::cout << "\nInefficiency outputs: " << stem << ".{csv,root,txt} and *_logy.pdf\n";
+}
+
 static void finishMode(AnalysisMode& mode)
 {
     if (mode.debugFile) {
@@ -1479,6 +1987,7 @@ static void finishMode(AnalysisMode& mode)
 
     makeFailurePlot(mode);
     makeTracksPlot(mode);
+    writeInefficiency(mode);
 }
 
 static double ratioOrNaN(long long numerator, long long denominator)
@@ -2385,6 +2894,8 @@ static void writeS234TimeConsistency()
 // ==========================
 // MAIN
 // ==========================
+// Define EFFICIENCY_V5_NO_MAIN to include this file in synthetic tests.
+#ifndef EFFICIENCY_V5_NO_MAIN
 int main()
 {
     try {
@@ -2393,9 +2904,7 @@ int main()
         // Histograms must not belong to a debug output file.
         TH1::AddDirectory(false);
 
-        for (int i = 0; i < N_KEYS; ++i) {
-            keyList[i] = MIN_PE_THRESHOLD + i * STEP_PE;
-        }
+        initializeThresholds();
 
         std::filesystem::create_directories(PLOT_DIR);
 
@@ -2495,3 +3004,4 @@ int main()
         return 1;
     }
 }
+#endif // EFFICIENCY_V5_NO_MAIN
