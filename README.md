@@ -64,6 +64,14 @@ aggregate diagnostics remain enabled. Event-loop and diagnostic-aggregation time
 are reported separately, so compare total runtime as well as event-loop rate.
 Version5 is not currently an active target in `src/CMakeLists.txt`.
 
+The S234 track-quality acceptance diagnostic reports, for each residual cut in
+`S234_DISTANCE_SCAN_MM` and for the nominal cut, the fraction of valid,
+unambiguous S2/S3/S4 triplets whose S3 residual from the S2/S4 line passes the
+cut (no S1 requirement), with binomial and 68.27% Clopper-Pearson uncertainties.
+It is written to `S234_trackQualityEfficiency.{csv,root,pdf}` in the efficiency
+plot directory. It is a geometric, observational quantity, not particle
+identification.
+
 ## Running the main program: truthPDGEventWide_all
 
 Binary location (after compile):
