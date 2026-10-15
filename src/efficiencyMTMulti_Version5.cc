@@ -6,6 +6,7 @@
 #include <TGraph.h>
 #include <TGraphAsymmErrors.h>
 #include <TH1D.h>
+#include <TH2D.h>
 #include <TLegend.h>
 #include <TLine.h>
 #include <TPad.h>
@@ -81,6 +82,26 @@ static_assert([] {
     return true;
 }(), "Line-fit Q scan edges must be positive and strictly increasing");
 
+// Time-consistency diagnostic, separate from the spatial metrics. The three
+// coincidences are projected onto their orthogonal best-fit line (arc length s
+// from the centroid, mm) and an unweighted t = t0 + k*s is fit with the
+// effective slowness k free (no particle speed assumed). Cuts are on the RMS
+// time residual, in crvcoincs time units. No per-point timing uncertainties are
+// available, so this is relative/diagnostic only, not a calibrated chi-square.
+constexpr std::array<double, 10> S234_TIME_RMS_SCAN{
+    0.5, 1, 1.5, 2, 3, 4, 5, 7.5, 10, 15};
+static_assert([] {
+    double previous = 0.0;
+    for (double edge : S234_TIME_RMS_SCAN) {
+        if (!(edge > previous)) return false;
+        previous = edge;
+    }
+    return true;
+}(), "Time-residual scan edges must be positive and strictly increasing");
+// Used only to express the fitted effective slowness as a labeled effective
+// 1/beta, assuming crvcoincs positions in mm and times in ns.
+constexpr double SPEED_OF_LIGHT_MM_PER_NS = 299.792458;
+
 // Disable for timing runs if you do not need failure dumps.
 constexpr bool WRITE_DEBUG_FAILS = true;
 
@@ -130,6 +151,9 @@ Int_t tCandidateIndex = -1, tHitIndex = -1;
 Int_t tS2Index = -1, tS3Index = -1, tS4Index = -1;
 Double_t tResidualMM = std::numeric_limits<double>::quiet_NaN();
 Double_t tNominalDistanceMM = NOMINAL_S234_DISTANCE_MM;
+Double_t tTimeResidualRMS = std::numeric_limits<double>::quiet_NaN();
+Double_t tInverseBetaEff = std::numeric_limits<double>::quiet_NaN();
+Int_t tTimeOrderMonotonic = -1;
 std::string tS1Outcome;
 Long64_t tS1Coincidences = 0, tTimeCompatibleS1 = 0;
 
@@ -428,6 +452,121 @@ static double s234LineFitQMM2(const Candidate& candidate, const Hits& hits,
                         : std::numeric_limits<double>::quiet_NaN();
 }
 
+// Time-consistency / track-quality diagnostic only; never used for selection.
+// slowness is the fitted dt/ds in time units per mm, signed so that positive
+// means times increase from S2 toward S4 along the line. t0 is the fitted time
+// at the centroid projection. With three points and two parameters there is one
+// degree of freedom; sumSquares is unweighted and therefore not a chi-square.
+struct TimeConsistency {
+    bool valid = false;
+    double t0 = std::numeric_limits<double>::quiet_NaN();
+    double slowness = std::numeric_limits<double>::quiet_NaN();
+    double sumSquares = std::numeric_limits<double>::quiet_NaN();
+    double rms = std::numeric_limits<double>::quiet_NaN();
+    // Time ordered monotonically (ties allowed) in arc length; -1 if invalid.
+    int monotonic = -1;
+
+    // Effective, assumption-labeled quantities derived from slowness.
+    double inverseBetaEff() const { return slowness * SPEED_OF_LIGHT_MM_PER_NS; }
+    double speedMMPerTime() const { return 1.0 / slowness; }
+};
+
+static TimeConsistency s234TimeConsistency(const Candidate& candidate, const Hits& hits)
+{
+    TimeConsistency result;
+    const std::array<int, 3> indices{
+        candidate.s2Indices.front(), candidate.s3Indices.front(),
+        candidate.s4Indices.front()};
+    std::array<std::array<double, 3>, 3> points{};
+    std::array<double, 3> times{};
+    std::array<double, 3> centroid{};
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        const auto& hit = hits.at(indices[i]);
+        points[i] = {hit.pos.x(), hit.pos.y(), hit.pos.z()};
+        times[i] = hit.time;
+        if (!std::isfinite(times[i])) return result;
+        for (std::size_t a = 0; a < 3; ++a) {
+            if (!std::isfinite(points[i][a])) return result;
+            centroid[a] += points[i][a] / 3.0;
+        }
+    }
+
+    std::array<std::array<double, 3>, 3> offsets{};
+    std::array<std::array<double, 3>, 3> scatter{};
+    for (std::size_t i = 0; i < 3; ++i) {
+        for (std::size_t a = 0; a < 3; ++a) offsets[i][a] = points[i][a] - centroid[a];
+        for (std::size_t a = 0; a < 3; ++a) {
+            for (std::size_t b = 0; b < 3; ++b) scatter[a][b] += offsets[i][a] * offsets[i][b];
+        }
+    }
+    const auto dot = [](const std::array<double, 3>& u, const std::array<double, 3>& v) {
+        return u[0]*v[0] + u[1]*v[1] + u[2]*v[2];
+    };
+    const std::array<double, 3> baseline{
+        points[2][0] - points[0][0], points[2][1] - points[0][1],
+        points[2][2] - points[0][2]};
+
+    // Orthogonal best-fit direction: dominant eigenvector of the scatter
+    // matrix, by power iteration seeded with the S2->S4 direction.
+    std::array<double, 3> direction = baseline;
+    double norm = std::sqrt(dot(direction, direction));
+    if (!(norm > 0.0) || !std::isfinite(norm)) return result;
+    for (auto& value : direction) value /= norm;
+    for (int iteration = 0; iteration < 100; ++iteration) {
+        std::array<double, 3> next{};
+        for (std::size_t a = 0; a < 3; ++a) next[a] = dot(scatter[a], direction);
+        norm = std::sqrt(dot(next, next));
+        if (!(norm > 0.0) || !std::isfinite(norm)) return result;
+        double change = 0.0;
+        for (std::size_t a = 0; a < 3; ++a) {
+            next[a] /= norm;
+            change = std::max(change, std::fabs(next[a] - direction[a]));
+        }
+        direction = next;
+        if (change < 1e-14) break;
+    }
+    if (dot(direction, baseline) < 0.0) {
+        for (auto& value : direction) value = -value;
+    }
+
+    // Unweighted least squares t = t0 + slowness * s, with s from the centroid.
+    std::array<double, 3> arc{};
+    double meanS = 0.0, meanT = 0.0;
+    for (std::size_t i = 0; i < 3; ++i) {
+        arc[i] = dot(offsets[i], direction);
+        meanS += arc[i] / 3.0;
+        meanT += times[i] / 3.0;
+    }
+    double sss = 0.0, sst = 0.0;
+    for (std::size_t i = 0; i < 3; ++i) {
+        sss += (arc[i] - meanS) * (arc[i] - meanS);
+        sst += (arc[i] - meanS) * (times[i] - meanT);
+    }
+    if (!(sss > 0.0) || !std::isfinite(sss)) return result;
+    const double slowness = sst / sss;
+    double sumSquares = 0.0;
+    for (std::size_t i = 0; i < 3; ++i) {
+        const double residual = times[i] - meanT - slowness * (arc[i] - meanS);
+        sumSquares += residual * residual;
+    }
+
+    std::array<std::size_t, 3> order{0, 1, 2};
+    std::sort(order.begin(), order.end(),
+              [&](std::size_t a, std::size_t b) { return arc[a] < arc[b]; });
+    const double first = times[order[0]], middle = times[order[1]], last = times[order[2]];
+    const bool monotonic = (first <= middle && middle <= last) ||
+                           (first >= middle && middle >= last);
+
+    result.t0 = meanT - slowness * meanS;
+    result.slowness = slowness;
+    result.sumSquares = sumSquares;
+    result.rms = std::sqrt(sumSquares / 3.0);
+    result.monotonic = monotonic ? 1 : 0;
+    result.valid = std::isfinite(result.t0) && std::isfinite(result.slowness) &&
+                   std::isfinite(result.rms);
+    return result.valid ? result : TimeConsistency{};
+}
+
 // ==========================
 // S1 CACHE: BUILT ONCE/EVENT
 // ==========================
@@ -589,6 +728,14 @@ struct S234Stability {
     std::array<StabilityCounts, S234_LINE_FIT_Q_SCAN_MM2.size() + 1> lineFitBands{};
     long long invalidLineFit = 0;
     TrackQualityCounts trackQuality;
+    // Time-consistency diagnostic: same reference population, never a selection.
+    std::array<StabilityCounts, S234_TIME_RMS_SCAN.size()> timeScan{};
+    std::array<StabilityCounts, S234_TIME_RMS_SCAN.size() + 1> timeBands{};
+    std::array<StabilityCounts, 2> timeOrder{}; // 0 = not monotonic, 1 = monotonic
+    long long invalidTime = 0;
+    // Created and filled only post-loop, in aggregateDiagnostics().
+    std::unique_ptr<TH1D> hTimeRMS, hInverseBetaEff;
+    std::unique_ptr<TH2D> hTimeRMSVsResidual, hTimeRMSVsLog10Q;
 };
 
 S234Stability s234Stability; // Populated only after ForeachSlot returns.
@@ -614,6 +761,7 @@ struct CandidateDiagnostic {
     CandidateQuality quality = CandidateQuality::valid;
     double residualMM = std::numeric_limits<double>::quiet_NaN();
     double lineFitQMM2 = std::numeric_limits<double>::quiet_NaN();
+    TimeConsistency time;
     CandidateResponse response;
     // Only nominal failures retain hit-level data, and only when requested.
     std::unique_ptr<FailureDetails> failure;
@@ -713,6 +861,9 @@ static void initializeMode(AnalysisMode& mode)
         mode.debugTree->Branch("s1Outcome", &tS1Outcome);
         mode.debugTree->Branch("s1Coincidences", &tS1Coincidences, "s1Coincidences/L");
         mode.debugTree->Branch("timeCompatibleS1", &tTimeCompatibleS1, "timeCompatibleS1/L");
+        mode.debugTree->Branch("timeResidualRMS", &tTimeResidualRMS, "timeResidualRMS/D");
+        mode.debugTree->Branch("inverseBetaEff", &tInverseBetaEff, "inverseBetaEff/D");
+        mode.debugTree->Branch("timeOrderMonotonic", &tTimeOrderMonotonic, "timeOrderMonotonic/I");
         mode.debugText << "Nominal S234 distance <= " << NOMINAL_S234_DISTANCE_MM
                        << " mm; candidateIndex is within the selected event list.\n"
                        << "S1 outcome at " << MIN_PE_THRESHOLD
@@ -779,6 +930,10 @@ static void dumpFailures(
             classifyS1(response, MIN_PE_THRESHOLD))];
         tS1Coincidences = response.s1Coincidences;
         tTimeCompatibleS1 = response.timeCompatibleS1;
+        tTimeResidualRMS = record.time.rms;
+        tInverseBetaEff = record.time.valid ? record.time.inverseBetaEff()
+                                            : std::numeric_limits<double>::quiet_NaN();
+        tTimeOrderMonotonic = record.time.monotonic;
         mode.debugText << "\tCANDIDATE " << tCandidateIndex
                        << ", S2/S3/S4 INDICES: " << tS2Index << '/'
                        << tS3Index << '/' << tS4Index
@@ -883,6 +1038,7 @@ static std::size_t selectS234(
         record.response = evaluateCandidate(candidate, cache);
         record.residualMM = distance;
         record.lineFitQMM2 = s234LineFitQMM2(candidate, hits, distance);
+        record.time = s234TimeConsistency(candidate, hits);
         if (distance <= NOMINAL_S234_DISTANCE_MM) {
             record.candidateIndex = static_cast<int>(selected++);
             captureFailure(record, candidate, hits);
@@ -893,6 +1049,24 @@ static std::size_t selectS234(
 
 static void aggregateDiagnostics()
 {
+    // Single-threaded, post-loop: safe to create and fill ROOT histograms.
+    auto& stability = s234Stability;
+    stability.hTimeRMS = std::make_unique<TH1D>(
+        "hS234TimeResidualRMS",
+        "S234 time-consistency (unweighted, diagnostic);RMS time residual (time units);"
+        "Valid unambiguous candidates", 150, 0.0, 15.0);
+    stability.hInverseBetaEff = std::make_unique<TH1D>(
+        "hS234InverseBetaEff",
+        "S234 effective 1/#beta = c #times fitted dt/ds (assumes mm and ns, signed, + = S2#rightarrowS4);"
+        "Effective 1/#beta;Valid unambiguous candidates", 200, -10.0, 10.0);
+    stability.hTimeRMSVsResidual = std::make_unique<TH2D>(
+        "hS234TimeRMSVsResidual",
+        "S234 space vs time consistency;S3 residual from S2/S4 line (mm);"
+        "RMS time residual (time units)", 100, 0.0, 500.0, 75, 0.0, 15.0);
+    stability.hTimeRMSVsLog10Q = std::make_unique<TH2D>(
+        "hS234TimeRMSVsLog10Q",
+        "S234 line-fit vs time consistency;log_{10}(Q / mm^{2});"
+        "RMS time residual (time units)", 70, -1.0, 6.0, 75, 0.0, 15.0);
     for (auto& slot : slotDiagnostics) {
         for (const auto& record : slot.s23) processCandidates(modeS23, record);
         for (const auto& record : slot.s234) {
@@ -919,6 +1093,23 @@ static void aggregateDiagnostics()
                 // Never change the existing residual-based reference population.
                 ++s234Stability.invalidLineFit;
             }
+            if (record.time.valid) {
+                const auto timeEdge = std::lower_bound(
+                    S234_TIME_RMS_SCAN.begin(), S234_TIME_RMS_SCAN.end(), record.time.rms);
+                s234Stability.timeBands[timeEdge - S234_TIME_RMS_SCAN.begin()]
+                    .add(record.response);
+                s234Stability.timeOrder[record.time.monotonic == 1].add(record.response);
+                stability.hTimeRMS->Fill(record.time.rms);
+                stability.hInverseBetaEff->Fill(record.time.inverseBetaEff());
+                stability.hTimeRMSVsResidual->Fill(record.residualMM, record.time.rms);
+                if (record.lineFitQMM2 > 0.0 && std::isfinite(record.lineFitQMM2)) {
+                    stability.hTimeRMSVsLog10Q->Fill(std::log10(record.lineFitQMM2),
+                                                     record.time.rms);
+                }
+            } else {
+                // Kept in the reference; fails every finite time cut.
+                ++s234Stability.invalidTime;
+            }
             if (record.candidateIndex >= 0) processCandidates(modeS234, record);
         }
         // Release retained failure details as soon as this slot has been written.
@@ -936,6 +1127,11 @@ static void aggregateDiagnostics()
     for (std::size_t i = 0; i < s234Stability.lineFitScan.size(); ++i) {
         fitCumulative.merge(s234Stability.lineFitBands[i]);
         s234Stability.lineFitScan[i] = fitCumulative;
+    }
+    StabilityCounts timeCumulative;
+    for (std::size_t i = 0; i < s234Stability.timeScan.size(); ++i) {
+        timeCumulative.merge(s234Stability.timeBands[i]);
+        s234Stability.timeScan[i] = timeCumulative;
     }
     slotDiagnostics.clear();
 }
@@ -1310,6 +1506,24 @@ static void validateS1Outcomes(const StabilityCounts& counts)
     }
 }
 
+// One CSV row per PE threshold and S1 outcome; prefix supplies leading columns.
+static void writeOutcomeRows(std::ostream& csv, const StabilityCounts& counts,
+                             const std::string& prefix)
+{
+    const auto passIndex = static_cast<std::size_t>(S1Outcome::pass);
+    for (int i = 0; i < N_KEYS; ++i) {
+        const auto failures = counts.retained - counts.outcomes[i][passIndex];
+        for (std::size_t outcome = 0; outcome < S1_OUTCOME_NAMES.size(); ++outcome) {
+            const auto count = counts.outcomes[i][outcome];
+            csv << prefix << keyList[i] << ',' << S1_OUTCOME_NAMES[outcome] << ','
+                << count << ',' << counts.retained << ',' << failures << ','
+                << ratioOrNaN(count, counts.retained) << ','
+                << (outcome == passIndex ? std::numeric_limits<double>::quiet_NaN()
+                                         : ratioOrNaN(count, failures)) << '\n';
+        }
+    }
+}
+
 static void writeS234S1Diagnostics(const S234Stability& results)
 {
     validateS1Outcomes(results.reference);
@@ -1380,21 +1594,7 @@ static void writeS234S1Diagnostics(const S234Stability& results)
             << "Overall outcomes: S234_s1Outcomes.csv; disjoint-band cross-tab: "
                "S234_s1OutcomesByResidualBand.csv (all PE thresholds).\n";
 
-    const auto writeRows = [&](std::ostream& csv, const StabilityCounts& counts,
-                               const std::string& prefix) {
-        for (int i = 0; i < N_KEYS; ++i) {
-            const auto failures = counts.retained - counts.outcomes[i][passIndex];
-            for (std::size_t outcome = 0; outcome < S1_OUTCOME_NAMES.size(); ++outcome) {
-                const auto count = counts.outcomes[i][outcome];
-                csv << prefix << keyList[i] << ',' << S1_OUTCOME_NAMES[outcome] << ','
-                    << count << ',' << counts.retained << ',' << failures << ','
-                    << ratioOrNaN(count, counts.retained) << ','
-                    << (outcome == passIndex ? std::numeric_limits<double>::quiet_NaN()
-                                             : ratioOrNaN(count, failures)) << '\n';
-            }
-        }
-    };
-    writeRows(overallCSV, results.reference, "");
+    writeOutcomeRows(overallCSV, results.reference, "");
     summary << "\nOverall at nominal PE (no distance cut):\n";
     for (std::size_t outcome = 0; outcome < S1_OUTCOME_NAMES.size(); ++outcome) {
         summary << S1_OUTCOME_NAMES[outcome] << ": "
@@ -1410,7 +1610,7 @@ static void writeS234S1Diagnostics(const S234Stability& results)
         std::ostringstream prefix;
         prefix << std::setprecision(17) << b << ',' << lower << ',' << upper << ','
                << (b == 0) << ',' << (b < S234_DISTANCE_SCAN_MM.size()) << ',';
-        writeRows(bandCSV, results.bands[b], prefix.str());
+        writeOutcomeRows(bandCSV, results.bands[b], prefix.str());
         summary << (b == 0 ? '[' : '(') << lower << ',' << upper
                 << (b < S234_DISTANCE_SCAN_MM.size() ? ']' : ')') << ':';
         for (const auto count : results.bands[b].outcomes.front()) summary << ' ' << count;
@@ -1933,6 +2133,255 @@ static void writeS234LineFitQuality()
     std::cout << "\nS234 line-fit Q scan: " << plotPath("S234_lineFitQuality.txt") << '\n';
 }
 
+// Time-consistency diagnostic for the S234 reference; all output is post-loop.
+// Independent of, and never applied to, the nominal residual selection.
+static void writeS234TimeConsistency()
+{
+    auto& results = s234Stability;
+    const auto reference = results.reference.retained;
+    StabilityCounts bandSum, cumulative, orderSum;
+    for (const auto& band : results.timeBands) {
+        validateS1Outcomes(band);
+        bandSum.merge(band);
+    }
+    for (const auto& group : results.timeOrder) {
+        validateS1Outcomes(group);
+        orderSum.merge(group);
+    }
+    if (bandSum.retained + results.invalidTime != reference ||
+        orderSum.retained != bandSum.retained || orderSum.outcomes != bandSum.outcomes ||
+        (results.invalidTime == 0 && bandSum.outcomes != results.reference.outcomes)) {
+        throw std::runtime_error("S234 time-consistency groups disagree with reference");
+    }
+    for (std::size_t i = 0; i < results.timeScan.size(); ++i) {
+        cumulative.merge(results.timeBands[i]);
+        validateS1Outcomes(results.timeScan[i]);
+        if (cumulative.retained != results.timeScan[i].retained ||
+            cumulative.outcomes != results.timeScan[i].outcomes) {
+            throw std::runtime_error("S234 time-consistency scan disagrees with bands");
+        }
+    }
+
+    std::ofstream csv(plotPath("S234_timeConsistency.csv"));
+    std::ofstream crossTab(plotPath("S234_s1OutcomesByTimeConsistency.csv"));
+    std::ofstream summary(plotPath("S234_timeConsistency.txt"));
+    if (!csv || !crossTab || !summary) {
+        throw std::runtime_error("Cannot open S234 time-consistency outputs");
+    }
+    csv << "selection,rms_cut,side,pe_threshold,reference_count,retained,passes,fails,"
+           "efficiency,retained_fraction,efficiency_shift,invalid_time_fit_count\n"
+        << std::setprecision(17);
+    crossTab << "grouping,group_index,lower_rms,upper_rms,lower_inclusive,upper_inclusive,"
+                "pe_threshold,outcome,count,group_total,group_failures,fraction_within_group,"
+                "fraction_of_group_failures\n" << std::setprecision(17);
+    summary << "S234 time-consistency diagnostic (data only; track quality only)\n"
+            << "S2/S3/S4 crvcoincs positions are projected onto their unweighted orthogonal "
+               "best-fit infinite 3D line (arc length s, mm, from the centroid, + toward S4).\n"
+            << "Unweighted least squares t = t0 + k*s with free effective slowness k; "
+               "no particle speed or direction is assumed. One degree of freedom.\n"
+            << "Metric: RMS time residual sqrt(sum r_i^2 / 3), in crvcoincs time units. "
+               "No per-point timing uncertainties are available, so sum r_i^2 is a relative, "
+               "chi-squared-like score only: not a calibrated chi-square; no p-value.\n"
+            << "Effective 1/beta = c*k is reported only as a labeled effective model, "
+               "assuming positions in mm and times in ns (c = " << SPEED_OF_LIGHT_MM_PER_NS
+            << " mm/ns); sign + means times increase from S2 toward S4.\n"
+            << "Time order: monotonic if times are monotonic (ties allowed) in s.\n"
+            << "Separate from the spatial residual and line-fit Q metrics; "
+               "existing selections and outputs are unchanged.\n"
+            << "Time consistency does not establish particle identity, direction, "
+               "or S1 acceptance.\n"
+            << "Reference: all " << reference
+            << " valid unambiguous S234 candidates before any residual cut or S1 requirement.\n"
+            << "Invalid time fits fail all finite cuts but remain in the reference: "
+            << results.invalidTime << "\nS1 at " << MIN_PE_THRESHOLD
+            << " PE; combined = side0 OR side1. Fractions with zero denominators are NaN; "
+               "empty graph points are omitted. Counts are candidates, not independent events.\n"
+            << "Cross-tab (all PE thresholds): S234_s1OutcomesByTimeConsistency.csv\n\n";
+
+    TFile output(plotPath("S234_timeConsistency.root").c_str(), "RECREATE");
+    if (output.IsZombie()) throw std::runtime_error("Cannot open S234 time-consistency ROOT output");
+    output.cd();
+    TTree tree("timeConsistency",
+               "S234 RMS time residual scan; unweighted, not a calibrated chi-square");
+    tree.SetDirectory(nullptr);
+    std::string selection, side;
+    Double_t cut = 0, efficiencyValue = 0, fraction = 0, shift = 0;
+    Long64_t referenceCount = reference, retained = 0, passes = 0, fails = 0;
+    Long64_t invalid = results.invalidTime;
+    Int_t peThreshold = MIN_PE_THRESHOLD;
+    tree.Branch("selection", &selection);
+    tree.Branch("side", &side);
+    tree.Branch("rmsCut", &cut, "rmsCut/D");
+    tree.Branch("peThreshold", &peThreshold, "peThreshold/I");
+    tree.Branch("referenceCount", &referenceCount, "referenceCount/L");
+    tree.Branch("retained", &retained, "retained/L");
+    tree.Branch("passes", &passes, "passes/L");
+    tree.Branch("fails", &fails, "fails/L");
+    tree.Branch("efficiency", &efficiencyValue, "efficiency/D");
+    tree.Branch("retainedFraction", &fraction, "retainedFraction/D");
+    tree.Branch("efficiencyShift", &shift, "efficiencyShift/D");
+    tree.Branch("invalidTimeFitCount", &invalid, "invalidTimeFitCount/L");
+
+    std::array<TGraph, 3> efficiencyGraphs;
+    TGraph fractionGraph;
+    const std::array<const char*, 3> sides{"combined_OR", "side0", "side1"};
+    const std::array<int, 3> colors{kBlack, kBlue, kRed};
+    const auto writeRows = [&](const StabilityCounts& counts, bool scanPoint) {
+        retained = counts.retained;
+        fraction = ratioOrNaN(retained, reference);
+        for (std::size_t s = 0; s < sides.size(); ++s) {
+            side = sides[s];
+            passes = counts.pass[s];
+            fails = retained - passes;
+            efficiencyValue = ratioOrNaN(passes, retained);
+            shift = efficiencyValue - ratioOrNaN(results.reference.pass[s], reference);
+            csv << selection << ',' << cut << ',' << side << ',' << peThreshold << ','
+                << reference << ',' << retained << ',' << passes << ',' << fails << ','
+                << efficiencyValue << ',' << fraction << ',' << shift << ',' << invalid << '\n';
+            if (tree.Fill() < 0) throw std::runtime_error("Cannot fill S234 time-consistency tree");
+            if (scanPoint && retained > 0) {
+                auto& graph = efficiencyGraphs[s];
+                graph.SetPoint(graph.GetN(), cut, efficiencyValue);
+            }
+            if (s == 0) {
+                summary << selection << ": retained=" << retained << ", S1 passes=" << passes
+                        << ", efficiency=" << efficiencyValue << ", retained_fraction="
+                        << fraction << ", efficiency_shift=" << shift << '\n';
+            }
+        }
+        if (scanPoint && reference > 0) {
+            fractionGraph.SetPoint(fractionGraph.GetN(), cut, fraction);
+        }
+    };
+    selection = "no_cut";
+    cut = std::numeric_limits<double>::infinity();
+    writeRows(results.reference, false);
+    for (std::size_t i = 0; i < results.timeScan.size(); ++i) {
+        cut = S234_TIME_RMS_SCAN[i];
+        std::ostringstream label;
+        label << "time_rms_le_" << cut;
+        selection = label.str();
+        writeRows(results.timeScan[i], true);
+    }
+    // Time-order groups carry no RMS cut.
+    cut = std::numeric_limits<double>::quiet_NaN();
+    selection = "time_order_monotonic";
+    writeRows(results.timeOrder[1], false);
+    selection = "time_order_not_monotonic";
+    writeRows(results.timeOrder[0], false);
+
+    // Failure mode vs disjoint RMS band and vs time ordering.
+    summary << "\nS1 outcome counts at nominal PE (no_s1_coincidence, no_time_compatible_s1, "
+               "insufficient_layers_above_threshold, pass):\n";
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (std::size_t b = 0; b < results.timeBands.size(); ++b) {
+        const double lower = b == 0 ? 0.0 : S234_TIME_RMS_SCAN[b - 1];
+        const double upper = b < S234_TIME_RMS_SCAN.size()
+            ? S234_TIME_RMS_SCAN[b] : std::numeric_limits<double>::infinity();
+        std::ostringstream prefix;
+        prefix << std::setprecision(17) << "time_rms_band," << b << ',' << lower << ','
+               << upper << ',' << (b == 0) << ',' << (b < S234_TIME_RMS_SCAN.size()) << ',';
+        writeOutcomeRows(crossTab, results.timeBands[b], prefix.str());
+        summary << "rms " << (b == 0 ? '[' : '(') << lower << ',' << upper
+                << (b < S234_TIME_RMS_SCAN.size() ? ']' : ')') << ':';
+        for (const auto count : results.timeBands[b].outcomes.front()) summary << ' ' << count;
+        summary << '\n';
+    }
+    const std::array<const char*, 2> orderNames{"not_monotonic", "monotonic"};
+    for (std::size_t g = 0; g < results.timeOrder.size(); ++g) {
+        std::ostringstream prefix;
+        prefix << "time_order_" << orderNames[g] << ',' << g << ',' << nan << ',' << nan
+               << ",0,0,";
+        writeOutcomeRows(crossTab, results.timeOrder[g], prefix.str());
+        summary << "time order " << orderNames[g] << ':';
+        for (const auto count : results.timeOrder[g].outcomes.front()) summary << ' ' << count;
+        summary << '\n';
+    }
+    csv.close();
+    crossTab.close();
+    summary.close();
+    if (!csv || !crossTab || !summary) {
+        throw std::runtime_error("Cannot write S234 time-consistency outputs");
+    }
+
+    if (tree.Write() <= 0) throw std::runtime_error("Cannot write S234 time-consistency tree");
+    for (std::size_t s = 0; s < sides.size(); ++s) {
+        auto& graph = efficiencyGraphs[s];
+        graph.SetName(("timeConsistencyEfficiency_" + std::string(sides[s])).c_str());
+        graph.SetTitle("S234 time consistency;Maximum RMS time residual (time units);"
+                       "S1 efficiency");
+        graph.SetMarkerStyle(20 + static_cast<int>(s));
+        graph.SetMarkerColor(colors[s]);
+        graph.SetLineColor(colors[s]);
+        if (graph.Write() <= 0) throw std::runtime_error("Cannot write S234 time graph");
+    }
+    fractionGraph.SetName("timeConsistencyRetainedFraction");
+    fractionGraph.SetTitle("S234 time consistency;Maximum RMS time residual (time units);"
+                           "Retained / no-cut reference");
+    fractionGraph.SetMarkerStyle(20);
+    if (fractionGraph.Write() <= 0) throw std::runtime_error("Cannot write S234 time fraction");
+    if (results.hTimeRMS->Write() <= 0 || results.hInverseBetaEff->Write() <= 0 ||
+        results.hTimeRMSVsResidual->Write() <= 0 || results.hTimeRMSVsLog10Q->Write() <= 0) {
+        throw std::runtime_error("Cannot write S234 time-consistency histograms");
+    }
+    output.Close();
+    gROOT->cd();
+
+    {
+        TCanvas canvas("cS234TimeConsistency", "", 1400, 1200);
+        canvas.Divide(2, 2);
+        const double xMin = 0.0;
+        const double xMax = S234_TIME_RMS_SCAN.back() * 1.05;
+        canvas.cd(1);
+        const std::string title = "S234 time consistency, S1 at " +
+            std::to_string(MIN_PE_THRESHOLD) +
+            " PE;Maximum RMS time residual (time units);S1 efficiency";
+        gPad->DrawFrame(xMin, 0.0, xMax, 1.05, title.c_str());
+        for (auto& graph : efficiencyGraphs) {
+            if (graph.GetN() > 0) graph.Draw("LP SAME");
+        }
+        const double baseline = ratioOrNaN(results.reference.pass[0], reference);
+        TLine referenceLine(xMin, baseline, xMax, baseline);
+        referenceLine.SetLineStyle(2);
+        if (reference > 0) referenceLine.Draw();
+        TLegend legend(0.48, 0.15, 0.89, 0.4);
+        for (std::size_t s = 0; s < sides.size(); ++s) {
+            legend.AddEntry(&efficiencyGraphs[s], sides[s], "lp");
+        }
+        legend.AddEntry(&referenceLine, "No-cut combined reference", "l");
+        legend.Draw();
+        canvas.cd(2);
+        gPad->DrawFrame(xMin, 0.0, xMax, 1.05, fractionGraph.GetTitle());
+        if (fractionGraph.GetN() > 0) fractionGraph.Draw("LP SAME");
+        canvas.cd(3);
+        gPad->SetLogy();
+        results.hTimeRMS->SetLineColor(kBlack);
+        results.hTimeRMS->Draw("HIST");
+        canvas.cd(4);
+        gPad->SetLogy();
+        results.hInverseBetaEff->SetLineColor(kBlack);
+        results.hInverseBetaEff->Draw("HIST");
+        canvas.SaveAs(plotPath("S234_timeConsistency.pdf").c_str());
+
+        TCanvas spaceTime("cS234SpaceTime", "", 1400, 600);
+        spaceTime.Divide(2, 1);
+        spaceTime.cd(1);
+        gPad->SetLogz();
+        results.hTimeRMSVsResidual->Draw("COLZ");
+        spaceTime.cd(2);
+        gPad->SetLogz();
+        results.hTimeRMSVsLog10Q->Draw("COLZ");
+        spaceTime.SaveAs(plotPath("S234_spaceVsTimeConsistency.pdf").c_str());
+    }
+    // Release after the canvases are gone and before static destruction.
+    results.hTimeRMS.reset();
+    results.hInverseBetaEff.reset();
+    results.hTimeRMSVsResidual.reset();
+    results.hTimeRMSVsLog10Q.reset();
+
+    std::cout << "\nS234 time-consistency scan: " << plotPath("S234_timeConsistency.txt") << '\n';
+}
+
 // ==========================
 // MAIN
 // ==========================
@@ -2024,6 +2473,7 @@ int main()
             writeS234Stability();
             writeS234TrackQuality();
             writeS234LineFitQuality();
+            writeS234TimeConsistency();
         }
 
         const long long events = totalEvents.load();
