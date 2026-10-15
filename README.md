@@ -49,6 +49,21 @@ If you are not using Spack, ensure required dependencies (ROOT, CLHEP, VDT, nloh
 
 ---
 
+## Version5 CRV efficiency diagnostics
+
+`src/efficiencyMTMulti_Version5.cc` buffers candidate S1 responses and S234
+quality/residual information per ROOT slot. After `ForeachSlot()` finishes, it
+builds the PE-threshold summaries, residual-band cross-tabs, cumulative distance
+scans, and failure dumps. Selection rules, output names/schemas, and observational
+S1 categories are unchanged; debug row order is not guaranteed under implicit MT.
+
+Buffer memory grows with candidate count. With `WRITE_DEBUG_FAILS = true`, nominal
+failures also retain the reference-hit values needed for the existing debug trees
+and text dumps. Set it to `false` for timing runs without detailed failure output;
+aggregate diagnostics remain enabled. Event-loop and diagnostic-aggregation times
+are reported separately, so compare total runtime as well as event-loop rate.
+Version5 is not currently an active target in `src/CMakeLists.txt`.
+
 ## Running the main program: truthPDGEventWide_all
 
 Binary location (after compile):
@@ -148,4 +163,3 @@ What gets produced:
 - If CMake cannot locate dependencies, set `CMAKE_PREFIX_PATH` to the prefixes of your installed packages or `spack load` the packages before running the compile script.
 - If you want to enable histogram writing, edit `truthPDGEventWide_all.cc` and change `ifHist` to `true` (or expose it as a runtime option).
 - The `EventWide` constructor prints the cut values it reads on startup — confirm these prints to ensure your selection JSON was loaded correctly.
-
