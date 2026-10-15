@@ -4,8 +4,10 @@
 #include <TEfficiency.h>
 #include <TFile.h>
 #include <TGraph.h>
+#include <TGraphAsymmErrors.h>
 #include <TH1D.h>
 #include <TLegend.h>
+#include <TLine.h>
 #include <TPad.h>
 #include <TROOT.h>
 #include <TString.h>
@@ -518,12 +520,31 @@ struct StabilityCounts {
     }
 };
 
+// S234 track-quality acceptance: valid unambiguous S2/S3/S4 triplets whose
+// S3 residual from the infinite S2/S4 line passes each cut. Independent of S1;
+// geometric and observational only, not particle identification.
+struct TrackQualityCounts {
+    long long total = 0;
+    std::array<long long, S234_DISTANCE_SCAN_MM.size()> passScan{};
+    long long passNominal = 0;
+
+    void add(double residualMM, bool nominalSelected)
+    {
+        ++total;
+        for (std::size_t i = 0; i < passScan.size(); ++i) {
+            passScan[i] += residualMM <= S234_DISTANCE_SCAN_MM[i];
+        }
+        passNominal += nominalSelected;
+    }
+};
+
 struct S234Stability {
     long long built = 0, ambiguous = 0;
     long long invalidCoordinates = 0, degenerateEndpoints = 0, invalidMetric = 0;
     StabilityCounts reference;
     std::array<StabilityCounts, S234_DISTANCE_SCAN_MM.size()> scan{};
     std::array<StabilityCounts, S234_DISTANCE_SCAN_MM.size() + 1> bands{};
+    TrackQualityCounts trackQuality;
 };
 
 S234Stability s234Stability; // Populated only after ForeachSlot returns.
@@ -841,6 +862,7 @@ static void aggregateDiagnostics()
             const auto edge = std::lower_bound(
                 S234_DISTANCE_SCAN_MM.begin(), S234_DISTANCE_SCAN_MM.end(), record.residualMM);
             s234Stability.bands[edge - S234_DISTANCE_SCAN_MM.begin()].add(record.response);
+            s234Stability.trackQuality.add(record.residualMM, record.candidateIndex >= 0);
             if (record.candidateIndex >= 0) processCandidates(modeS234, record);
         }
         // Release retained failure details as soon as this slot has been written.
@@ -1556,6 +1578,145 @@ static void writeS234Stability()
     canvas.SaveAs(plotPath("S234_distanceStability.pdf").c_str());
 }
 
+// Track-quality acceptance of the S234 reference sample, independent of S1.
+// Denominator: valid, unambiguous S2/S3/S4 triplets (no residual cut).
+// Numerator: those with S3 residual from the S2/S4 line <= cut.
+// Called only after ForeachSlot returns and after writeS234Stability().
+static void writeS234TrackQuality()
+{
+    const auto& results = s234Stability;
+    const auto& quality = results.trackQuality;
+
+    // The same population and cuts are already counted by the stability scan
+    // and by the nominal S234 selection; any disagreement is a bookkeeping bug.
+    if (quality.total != results.reference.retained ||
+        quality.passNominal != modeS234.totalCandidates) {
+        throw std::runtime_error("S234 track-quality population accounting disagrees");
+    }
+    for (std::size_t i = 0; i < quality.passScan.size(); ++i) {
+        if (quality.passScan[i] != results.scan[i].retained ||
+            quality.passScan[i] > quality.total ||
+            (i > 0 && quality.passScan[i] < quality.passScan[i - 1]) ||
+            (S234_DISTANCE_SCAN_MM[i] == NOMINAL_S234_DISTANCE_MM &&
+             quality.passScan[i] != quality.passNominal)) {
+            throw std::runtime_error("S234 track-quality scan disagrees with stability scan");
+        }
+    }
+
+    // Central 68.27% Clopper-Pearson interval, matching TEfficiency::kFCP.
+    constexpr double CONFIDENCE = 0.682689492137;
+    struct Point {
+        double cutMM, efficiency, binomialError, lower, upper;
+        long long passed;
+    };
+    const auto evaluate = [&](double cutMM, long long passed) {
+        const long long total = quality.total;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        if (total <= 0) return Point{cutMM, nan, nan, nan, nan, passed};
+        const double efficiency = ratioOrNaN(passed, total);
+        return Point{
+            cutMM, efficiency,
+            std::sqrt(efficiency * (1.0 - efficiency) / static_cast<double>(total)),
+            TEfficiency::ClopperPearson(total, passed, CONFIDENCE, false),
+            TEfficiency::ClopperPearson(total, passed, CONFIDENCE, true),
+            passed};
+    };
+
+    std::vector<Point> scanPoints;
+    for (std::size_t i = 0; i < quality.passScan.size(); ++i) {
+        scanPoints.push_back(evaluate(S234_DISTANCE_SCAN_MM[i], quality.passScan[i]));
+    }
+    const Point nominal = evaluate(NOMINAL_S234_DISTANCE_MM, quality.passNominal);
+
+    std::ofstream csv(plotPath("S234_trackQualityEfficiency.csv"));
+    if (!csv) throw std::runtime_error("Cannot open S234 track-quality CSV output");
+    csv << "selection,residual_cut_mm,is_nominal,total_valid_unambiguous,passed,failed,"
+           "efficiency,binomial_error,cp68_lower,cp68_upper\n" << std::setprecision(17);
+
+    std::cout << "\n===== S234 TRACK-QUALITY ACCEPTANCE =====\n"
+              << "Denominator: valid, unambiguous S2/S3/S4 triplets (no residual cut, "
+                 "no S1 requirement): " << quality.total << '\n'
+              << "Pass: S3 perpendicular residual from infinite S2->S4 line <= cut (mm).\n"
+              << "Geometric/observational only; does not establish particle identity.\n"
+              << "Errors: binomial sqrt(e(1-e)/N) and 68.27% Clopper-Pearson interval.\n";
+
+    const auto writeRow = [&](const std::string& selection, const Point& point, bool isNominal) {
+        csv << selection << ',' << point.cutMM << ',' << isNominal << ','
+            << quality.total << ',' << point.passed << ','
+            << quality.total - point.passed << ',' << point.efficiency << ','
+            << point.binomialError << ',' << point.lower << ',' << point.upper << '\n';
+        std::cout << (isNominal ? "NOMINAL " : "") << "residual <= " << point.cutMM
+                  << " mm: passed=" << point.passed << '/' << quality.total
+                  << ", efficiency=" << point.efficiency
+                  << " +/- " << point.binomialError
+                  << " (CP68 [" << point.lower << ", " << point.upper << "])\n";
+    };
+    for (std::size_t i = 0; i < scanPoints.size(); ++i) {
+        writeRow("distance_le_" + std::to_string(static_cast<int>(S234_DISTANCE_SCAN_MM[i])) +
+                     "_mm",
+                 scanPoints[i], S234_DISTANCE_SCAN_MM[i] == NOMINAL_S234_DISTANCE_MM);
+    }
+    writeRow("nominal", nominal, true);
+    csv.close();
+    if (!csv) throw std::runtime_error("Cannot write S234 track-quality CSV output");
+
+    // Points with an empty denominator are omitted from graphs (NaN in CSV).
+    TGraphAsymmErrors graph;
+    graph.SetName("S234_trackQualityEfficiency");
+    graph.SetTitle("S234 track-quality acceptance (valid unambiguous S2/S3/S4, "
+                   "68.27% Clopper-Pearson);S3 residual cut (mm);Track-quality efficiency");
+    for (const auto& point : scanPoints) {
+        if (quality.total <= 0) continue;
+        const int n = graph.GetN();
+        graph.SetPoint(n, point.cutMM, point.efficiency);
+        graph.SetPointError(n, 0.0, 0.0, point.efficiency - point.lower,
+                            point.upper - point.efficiency);
+    }
+    graph.SetMarkerStyle(20);
+    graph.SetMarkerColor(kBlack);
+    graph.SetLineColor(kBlack);
+
+    TGraphAsymmErrors nominalGraph;
+    nominalGraph.SetName("S234_trackQualityEfficiencyNominal");
+    nominalGraph.SetTitle("Nominal S234 residual cut;S3 residual cut (mm);"
+                          "Track-quality efficiency");
+    if (quality.total > 0) {
+        nominalGraph.SetPoint(0, nominal.cutMM, nominal.efficiency);
+        nominalGraph.SetPointError(0, 0.0, 0.0, nominal.efficiency - nominal.lower,
+                                   nominal.upper - nominal.efficiency);
+    }
+    nominalGraph.SetMarkerStyle(29);
+    nominalGraph.SetMarkerSize(1.8);
+    nominalGraph.SetMarkerColor(kRed);
+    nominalGraph.SetLineColor(kRed);
+
+    TFile output(plotPath("S234_trackQualityEfficiency.root").c_str(), "RECREATE");
+    if (output.IsZombie()) throw std::runtime_error("Cannot open S234 track-quality ROOT output");
+    output.cd();
+    if (graph.Write() <= 0 || nominalGraph.Write() <= 0) {
+        throw std::runtime_error("Cannot write S234 track-quality graphs");
+    }
+    output.Close();
+    gROOT->cd();
+
+    TCanvas canvas("cS234TrackQuality", "", 900, 600);
+    canvas.SetLogx();
+    const double xMin = 0.5 * S234_DISTANCE_SCAN_MM.front();
+    const double xMax = 2.0 * S234_DISTANCE_SCAN_MM.back();
+    gPad->DrawFrame(xMin, 0.0, xMax, 1.05, graph.GetTitle());
+    if (graph.GetN() > 0) graph.Draw("LP SAME");
+    if (nominalGraph.GetN() > 0) nominalGraph.Draw("P SAME");
+    TLine nominalLine(NOMINAL_S234_DISTANCE_MM, 0.0, NOMINAL_S234_DISTANCE_MM, 1.05);
+    nominalLine.SetLineColor(kRed);
+    nominalLine.SetLineStyle(2);
+    nominalLine.Draw();
+    TLegend legend(0.45, 0.15, 0.89, 0.32);
+    legend.AddEntry(&graph, "Passed / valid unambiguous S234", "lp");
+    legend.AddEntry(&nominalGraph, "Nominal residual cut", "p");
+    legend.Draw();
+    canvas.SaveAs(plotPath("S234_trackQualityEfficiency.pdf").c_str());
+}
+
 // ==========================
 // MAIN
 // ==========================
@@ -1643,7 +1804,10 @@ int main()
 
         if (DO_S23) finishMode(modeS23);
         if (DO_S234) finishMode(modeS234);
-        if (DO_S234) writeS234Stability();
+        if (DO_S234) {
+            writeS234Stability();
+            writeS234TrackQuality();
+        }
 
         const long long events = totalEvents.load();
 
