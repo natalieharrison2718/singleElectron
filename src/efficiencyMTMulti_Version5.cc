@@ -68,6 +68,19 @@ static_assert([] {
     return true;
 }(), "Distance scan edges must be positive and strictly increasing");
 
+// Unweighted three-point orthogonal-fit sum of squared residuals, in mm^2.
+// Relative track quality only: no position uncertainties or chi-square calibration.
+constexpr std::array<double, 10> S234_LINE_FIT_Q_SCAN_MM2{
+    10, 50, 100, 500, 1000, 5000, 10000, 50000, 100000, 500000};
+static_assert([] {
+    double previous = 0.0;
+    for (double edge : S234_LINE_FIT_Q_SCAN_MM2) {
+        if (!(edge > previous)) return false;
+        previous = edge;
+    }
+    return true;
+}(), "Line-fit Q scan edges must be positive and strictly increasing");
+
 // Disable for timing runs if you do not need failure dumps.
 constexpr bool WRITE_DEBUG_FAILS = true;
 
@@ -387,6 +400,34 @@ static double s234ResidualMM(const Candidate& candidate, const Hits& hits)
         {p4.x(), p4.y(), p4.z()});
 }
 
+// The centroid scatter matrix has rank <= 2 for three points. Its smaller
+// nonzero eigenvalue is the minimum sum of squared perpendicular distances
+// to a free 3D line. Compute it as determinant/lambda_max to avoid subtracting
+// nearly equal eigenvalues for straight tracks. Reuse the existing residual:
+// eigenvalue product = |(S3-S2) x (S4-S2)|^2 / 3.
+static double s234LineFitQMM2(const Candidate& candidate, const Hits& hits,
+                             double residualMM)
+{
+    const auto& p2 = hits.at(candidate.s2Indices.front()).pos;
+    const auto& p3 = hits.at(candidate.s3Indices.front()).pos;
+    const auto& p4 = hits.at(candidate.s4Indices.front()).pos;
+    const std::array<double, 3> u{
+        double(p3.x()) - p2.x(), double(p3.y()) - p2.y(), double(p3.z()) - p2.z()};
+    const std::array<double, 3> v{
+        double(p4.x()) - p2.x(), double(p4.y()) - p2.y(), double(p4.z()) - p2.z()};
+    double trace = 0.0, baselineSquared = 0.0;
+    for (std::size_t i = 0; i < u.size(); ++i) {
+        trace += u[i]*u[i] + v[i]*v[i] + (u[i]-v[i])*(u[i]-v[i]);
+        baselineSquared += v[i]*v[i];
+    }
+    trace /= 3.0;
+    const double product = residualMM * residualMM * baselineSquared / 3.0;
+    const double largest = 0.5 *
+        (trace + std::sqrt(std::max(0.0, trace*trace - 4.0*product)));
+    return largest > 0.0 ? product / largest
+                        : std::numeric_limits<double>::quiet_NaN();
+}
+
 // ==========================
 // S1 CACHE: BUILT ONCE/EVENT
 // ==========================
@@ -544,6 +585,9 @@ struct S234Stability {
     StabilityCounts reference;
     std::array<StabilityCounts, S234_DISTANCE_SCAN_MM.size()> scan{};
     std::array<StabilityCounts, S234_DISTANCE_SCAN_MM.size() + 1> bands{};
+    std::array<StabilityCounts, S234_LINE_FIT_Q_SCAN_MM2.size()> lineFitScan{};
+    std::array<StabilityCounts, S234_LINE_FIT_Q_SCAN_MM2.size() + 1> lineFitBands{};
+    long long invalidLineFit = 0;
     TrackQualityCounts trackQuality;
 };
 
@@ -569,6 +613,7 @@ struct CandidateDiagnostic {
     int run, subrun, event, candidateIndex;
     CandidateQuality quality = CandidateQuality::valid;
     double residualMM = std::numeric_limits<double>::quiet_NaN();
+    double lineFitQMM2 = std::numeric_limits<double>::quiet_NaN();
     CandidateResponse response;
     // Only nominal failures retain hit-level data, and only when requested.
     std::unique_ptr<FailureDetails> failure;
@@ -837,6 +882,7 @@ static std::size_t selectS234(
         // One S1 scan per valid S234 candidate, reused for every selection.
         record.response = evaluateCandidate(candidate, cache);
         record.residualMM = distance;
+        record.lineFitQMM2 = s234LineFitQMM2(candidate, hits, distance);
         if (distance <= NOMINAL_S234_DISTANCE_MM) {
             record.candidateIndex = static_cast<int>(selected++);
             captureFailure(record, candidate, hits);
@@ -863,6 +909,16 @@ static void aggregateDiagnostics()
                 S234_DISTANCE_SCAN_MM.begin(), S234_DISTANCE_SCAN_MM.end(), record.residualMM);
             s234Stability.bands[edge - S234_DISTANCE_SCAN_MM.begin()].add(record.response);
             s234Stability.trackQuality.add(record.residualMM, record.candidateIndex >= 0);
+            if (std::isfinite(record.lineFitQMM2) && record.lineFitQMM2 >= 0.0) {
+                const auto fitEdge = std::lower_bound(
+                    S234_LINE_FIT_Q_SCAN_MM2.begin(), S234_LINE_FIT_Q_SCAN_MM2.end(),
+                    record.lineFitQMM2);
+                s234Stability.lineFitBands[fitEdge - S234_LINE_FIT_Q_SCAN_MM2.begin()]
+                    .add(record.response);
+            } else {
+                // Never change the existing residual-based reference population.
+                ++s234Stability.invalidLineFit;
+            }
             if (record.candidateIndex >= 0) processCandidates(modeS234, record);
         }
         // Release retained failure details as soon as this slot has been written.
@@ -875,6 +931,11 @@ static void aggregateDiagnostics()
     for (std::size_t i = 0; i < s234Stability.scan.size(); ++i) {
         cumulative.merge(s234Stability.bands[i]);
         s234Stability.scan[i] = cumulative;
+    }
+    StabilityCounts fitCumulative;
+    for (std::size_t i = 0; i < s234Stability.lineFitScan.size(); ++i) {
+        fitCumulative.merge(s234Stability.lineFitBands[i]);
+        s234Stability.lineFitScan[i] = fitCumulative;
     }
     slotDiagnostics.clear();
 }
@@ -1717,6 +1778,161 @@ static void writeS234TrackQuality()
     canvas.SaveAs(plotPath("S234_trackQualityEfficiency.pdf").c_str());
 }
 
+// Independent of the nominal residual selection; all output is post-loop.
+static void writeS234LineFitQuality()
+{
+    const auto& results = s234Stability;
+    StabilityCounts bandSum, cumulative;
+    for (const auto& band : results.lineFitBands) {
+        validateS1Outcomes(band);
+        bandSum.merge(band);
+    }
+    if (bandSum.retained + results.invalidLineFit != results.reference.retained ||
+        (results.invalidLineFit == 0 && bandSum.outcomes != results.reference.outcomes)) {
+        throw std::runtime_error("S234 line-fit bands disagree with reference");
+    }
+    for (std::size_t i = 0; i < results.lineFitScan.size(); ++i) {
+        cumulative.merge(results.lineFitBands[i]);
+        validateS1Outcomes(results.lineFitScan[i]);
+        if (cumulative.retained != results.lineFitScan[i].retained ||
+            cumulative.outcomes != results.lineFitScan[i].outcomes) {
+            throw std::runtime_error("S234 line-fit scan disagrees with bands");
+        }
+    }
+
+    std::ofstream csv(plotPath("S234_lineFitQuality.csv"));
+    std::ofstream summary(plotPath("S234_lineFitQuality.txt"));
+    if (!csv || !summary) throw std::runtime_error("Cannot open S234 line-fit summaries");
+    csv << "selection,q_cut_mm2,side,pe_threshold,reference_count,retained,passes,fails,"
+           "efficiency,retained_fraction,efficiency_shift,invalid_fit_count\n"
+        << std::setprecision(17);
+    summary << "S234 unweighted orthogonal three-point line-fit quality (data only)\n"
+            << "Q = sum of squared perpendicular distances of S2/S3/S4 to their "
+               "best-fit infinite 3D line through the centroid, in mm^2.\n"
+            << "No position uncertainties are assumed: Q is chi-squared-like only, "
+               "not a calibrated chi-square or reduced chi-square; no p-value.\n"
+            << "Track quality does not establish particle identity or S1 acceptance.\n"
+            << "Inclusive Q cuts are independent of the nominal residual cut. "
+               "Existing selections and residual outputs are unchanged.\n"
+            << "Reference: all " << results.reference.retained
+            << " valid unambiguous S234 candidates before any residual cut or S1 requirement.\n"
+            << "Invalid Q values fail all finite cuts but remain in the reference: "
+            << results.invalidLineFit << "\nS1 at " << MIN_PE_THRESHOLD
+            << " PE; combined = side0 OR side1. Fractions with zero denominators are NaN; "
+               "empty graph points are omitted. Counts are candidates, not independent events.\n";
+
+    TFile output(plotPath("S234_lineFitQuality.root").c_str(), "RECREATE");
+    if (output.IsZombie()) throw std::runtime_error("Cannot open S234 line-fit ROOT output");
+    output.cd();
+    TTree tree("lineFitQuality", "Unweighted Q in mm^2, not calibrated chi-square");
+    tree.SetDirectory(nullptr);
+    std::string selection, side;
+    Double_t cut = 0, efficiencyValue = 0, fraction = 0, shift = 0;
+    Long64_t reference = results.reference.retained, retained = 0, passes = 0, fails = 0;
+    Long64_t invalid = results.invalidLineFit;
+    Int_t peThreshold = MIN_PE_THRESHOLD;
+    tree.Branch("selection", &selection);
+    tree.Branch("side", &side);
+    tree.Branch("qCutMM2", &cut, "qCutMM2/D");
+    tree.Branch("peThreshold", &peThreshold, "peThreshold/I");
+    tree.Branch("referenceCount", &reference, "referenceCount/L");
+    tree.Branch("retained", &retained, "retained/L");
+    tree.Branch("passes", &passes, "passes/L");
+    tree.Branch("fails", &fails, "fails/L");
+    tree.Branch("efficiency", &efficiencyValue, "efficiency/D");
+    tree.Branch("retainedFraction", &fraction, "retainedFraction/D");
+    tree.Branch("efficiencyShift", &shift, "efficiencyShift/D");
+    tree.Branch("invalidFitCount", &invalid, "invalidFitCount/L");
+
+    std::array<TGraph, 3> efficiencyGraphs;
+    TGraph fractionGraph;
+    const std::array<const char*, 3> sides{"combined_OR", "side0", "side1"};
+    const std::array<int, 3> colors{kBlack, kBlue, kRed};
+    const auto writeRows = [&](const StabilityCounts& counts, bool noCut) {
+        retained = counts.retained;
+        fraction = ratioOrNaN(retained, reference);
+        for (std::size_t s = 0; s < sides.size(); ++s) {
+            side = sides[s];
+            passes = counts.pass[s];
+            fails = retained - passes;
+            efficiencyValue = ratioOrNaN(passes, retained);
+            shift = efficiencyValue - ratioOrNaN(results.reference.pass[s], reference);
+            csv << selection << ',' << cut << ',' << side << ',' << peThreshold << ','
+                << reference << ',' << retained << ',' << passes << ',' << fails << ','
+                << efficiencyValue << ',' << fraction << ',' << shift << ',' << invalid << '\n';
+            if (tree.Fill() < 0) throw std::runtime_error("Cannot fill S234 line-fit tree");
+            if (!noCut && retained > 0) {
+                auto& graph = efficiencyGraphs[s];
+                graph.SetPoint(graph.GetN(), cut, efficiencyValue);
+            }
+            if (s == 0) {
+                summary << selection << ": retained=" << retained << ", S1 passes=" << passes
+                        << ", efficiency=" << efficiencyValue << ", retained_fraction="
+                        << fraction << ", efficiency_shift=" << shift << '\n';
+            }
+        }
+        if (!noCut && reference > 0) {
+            fractionGraph.SetPoint(fractionGraph.GetN(), cut, fraction);
+        }
+    };
+    selection = "no_cut";
+    cut = std::numeric_limits<double>::infinity();
+    writeRows(results.reference, true);
+    for (std::size_t i = 0; i < results.lineFitScan.size(); ++i) {
+        cut = S234_LINE_FIT_Q_SCAN_MM2[i];
+        selection = "q_le_" + std::to_string(static_cast<int>(cut)) + "_mm2";
+        writeRows(results.lineFitScan[i], false);
+    }
+    csv.close();
+    summary.close();
+    if (!csv || !summary) throw std::runtime_error("Cannot write S234 line-fit summaries");
+    if (tree.Write() <= 0) throw std::runtime_error("Cannot write S234 line-fit tree");
+    for (std::size_t s = 0; s < sides.size(); ++s) {
+        auto& graph = efficiencyGraphs[s];
+        graph.SetName(("lineFitEfficiency_" + std::string(sides[s])).c_str());
+        graph.SetTitle("S234 unweighted line fit;Maximum Q (mm^{2});S1 efficiency");
+        graph.SetMarkerStyle(20 + static_cast<int>(s));
+        graph.SetMarkerColor(colors[s]);
+        graph.SetLineColor(colors[s]);
+        if (graph.Write() <= 0) throw std::runtime_error("Cannot write S234 line-fit graph");
+    }
+    fractionGraph.SetName("lineFitRetainedFraction");
+    fractionGraph.SetTitle("S234 unweighted line fit;Maximum Q (mm^{2});Retained / no-cut reference");
+    fractionGraph.SetMarkerStyle(20);
+    if (fractionGraph.Write() <= 0) throw std::runtime_error("Cannot write S234 line-fit fraction");
+    output.Close();
+    gROOT->cd();
+
+    TCanvas canvas("cS234LineFitQuality", "", 1400, 600);
+    canvas.Divide(2, 1);
+    const double xMin = S234_LINE_FIT_Q_SCAN_MM2.front() * 0.5;
+    const double xMax = S234_LINE_FIT_Q_SCAN_MM2.back() * 2.0;
+    canvas.cd(1);
+    gPad->SetLogx();
+    const std::string title = "S234 unweighted line fit, S1 at " +
+        std::to_string(MIN_PE_THRESHOLD) + " PE;Maximum Q (mm^{2});S1 efficiency";
+    gPad->DrawFrame(xMin, 0.0, xMax, 1.05, title.c_str());
+    for (auto& graph : efficiencyGraphs) {
+        if (graph.GetN() > 0) graph.Draw("LP SAME");
+    }
+    const double baseline = ratioOrNaN(results.reference.pass[0], reference);
+    TLine referenceLine(xMin, baseline, xMax, baseline);
+    referenceLine.SetLineStyle(2);
+    if (reference > 0) referenceLine.Draw();
+    TLegend legend(0.48, 0.15, 0.89, 0.4);
+    for (std::size_t s = 0; s < sides.size(); ++s) {
+        legend.AddEntry(&efficiencyGraphs[s], sides[s], "lp");
+    }
+    legend.AddEntry(&referenceLine, "No-cut combined reference", "l");
+    legend.Draw();
+    canvas.cd(2);
+    gPad->SetLogx();
+    gPad->DrawFrame(xMin, 0.0, xMax, 1.05, fractionGraph.GetTitle());
+    if (fractionGraph.GetN() > 0) fractionGraph.Draw("LP SAME");
+    canvas.SaveAs(plotPath("S234_lineFitQuality.pdf").c_str());
+    std::cout << "\nS234 line-fit Q scan: " << plotPath("S234_lineFitQuality.txt") << '\n';
+}
+
 // ==========================
 // MAIN
 // ==========================
@@ -1807,6 +2023,7 @@ int main()
         if (DO_S234) {
             writeS234Stability();
             writeS234TrackQuality();
+            writeS234LineFitQuality();
         }
 
         const long long events = totalEvents.load();
