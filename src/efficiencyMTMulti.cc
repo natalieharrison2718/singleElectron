@@ -6422,7 +6422,7 @@ static void writeS234TimingQualitySlices()
     Bool_t familyAvailable = false, selectionAvailable = false;
     Long64_t candidates = 0, distinctEvents = 0, noS1 = 0, validTiming = 0;
     Long64_t invalidTiming = 0, entries = 0, invalidMetric = 0;
-    Long64_t underflow = 0, overflow = 0;
+    Long64_t underflow = 0, overflow = 0, normalizationDenominator = 0;
     counts.Branch("family", &familyName);
     counts.Branch("selection", &selectionName);
     counts.Branch("cutValue", &cutValue, "cutValue/D");
@@ -6443,6 +6443,8 @@ static void writeS234TimingQualitySlices()
     counts.Branch("mean", &mean, "mean/D");
     counts.Branch("rms", &rms, "rms/D");
     counts.Branch("median", &median, "median/D");
+    counts.Branch("normalizationDenominator", &normalizationDenominator,
+                  "normalizationDenominator/L");
     availability.Branch("family", &familyName);
     availability.Branch("available", &familyAvailable, "available/O");
     availability.Branch("note", &familyNote);
@@ -6452,7 +6454,8 @@ static void writeS234TimingQualitySlices()
     csv << std::setprecision(17)
         << "family,selection,cut_value,cut_unit,family_available,selection_available,"
            "s1_group,metric,candidates,distinct_events,no_reconstructed_s1_candidates,"
-           "valid_timing,invalid_timing,entries,invalid_metric,underflow,overflow,mean,rms,median\n";
+           "valid_timing,invalid_timing,entries,invalid_metric,underflow,overflow,mean,rms,median,"
+           "normalization_denominator\n";
     notes << std::setprecision(12)
           << "S234 timing metrics versus trkQual (diagnostic only)\n"
           << "Reference: valid, unambiguous merged S2/S3/S4 components: exactly one hit "
@@ -6471,7 +6474,10 @@ static void writeS234TimingQualitySlices()
           << "Histogram ranges: free/fixed RMS [0,15] ns; delta RMS [-5,15] ns; "
              "signed effective 1/beta [-10,10]. Values outside ranges are preserved in "
              "ROOT under/overflow and reported in CSV/counts tree. Normalized histograms "
-             "scale by all metric entries, including flows; empty groups are not divided.\n"
+             "scale by normalization_denominator=all finite valid metric entries, including "
+             "flows; empty groups are not divided. Unavailable selections use -1 counts "
+             "and denominators. The no-cut reference remains available in both families, "
+             "even when weighted cuts are unavailable.\n"
           << "Counts are candidates, not independent events; distinct event counts mean "
              "unique (run,subrun,event) tuples. Timing metrics are unweighted diagnostics, "
              "not calibrated chi-square or timing resolution. Cumulative selections are "
@@ -6553,6 +6559,7 @@ static void writeS234TimingQualitySlices()
                 for (std::size_t m = 0; m < metrics.size(); ++m) {
                     metricName = metrics[m].name;
                     entries = selection.available ? group.values[m].size() : -1;
+                    normalizationDenominator = entries;
                     invalidMetric = selection.available ? candidates - entries : -1;
                     underflow = selection.available
                         ? static_cast<Long64_t>(group.histograms[m]->GetBinContent(0)) : -1;
@@ -6574,7 +6581,17 @@ static void writeS234TimingQualitySlices()
                         << distinctEvents << ',' << noS1 << ',' << validTiming << ','
                         << invalidTiming << ',' << entries << ',' << invalidMetric << ','
                         << underflow << ',' << overflow << ',' << mean << ',' << rms << ','
-                        << median << '\n';
+                        << median << ',' << normalizationDenominator << '\n';
+                    notes << "family=" << familyName << " selection=" << selectionName
+                        << " family_available=" << familyAvailable
+                        << " selection_available=" << selectionAvailable
+                        << " s1_group=" << groupName << " metric=" << metricName
+                        << " candidates=" << candidates << " distinct_events=" << distinctEvents
+                        << " no_reconstructed_s1=" << noS1 << " valid_timing=" << validTiming
+                        << " invalid_timing=" << invalidTiming << " entries=" << entries
+                        << " invalid_metric=" << invalidMetric << " underflow=" << underflow
+                        << " overflow=" << overflow
+                        << " normalization_denominator=" << normalizationDenominator << '\n';
                     if (counts.Fill() < 0)
                         throw std::runtime_error("Cannot fill S234 timing-quality counts");
                     if (selection.available &&
@@ -6622,14 +6639,19 @@ static void writeS234TimingQualitySlices()
                 TCanvas canvas(("cS234TimingQuality_" + family.name + "_" +
                                 selection.name + "_" + metrics[m].name).c_str(), "", 1100, 900);
                 canvas.Divide(1, 2);
-                canvas.cd(1);
-                selection.groups[0].histograms[m]->Draw("HIST");
-                selection.groups[1].histograms[m]->Draw("HIST SAME");
-                legend->Draw();
-                canvas.cd(2);
-                selection.groups[0].normalized[m]->Draw("HIST");
-                selection.groups[1].normalized[m]->Draw("HIST SAME");
-                legend->Draw();
+                for (int normalized = 0; normalized < 2; ++normalized) {
+                    canvas.cd(normalized + 1);
+                    auto* first = normalized ? selection.groups[0].normalized[m].get() :
+                                               selection.groups[0].histograms[m].get();
+                    auto* second = normalized ? selection.groups[1].normalized[m].get() :
+                                                selection.groups[1].histograms[m].get();
+                    const double maximum = std::max(first->GetMaximum(), second->GetMaximum());
+                    first->SetMinimum(0.0);
+                    first->SetMaximum(maximum > 0 ? 1.2 * maximum : 1.0);
+                    first->Draw("HIST");
+                    second->Draw("HIST SAME");
+                    legend->Draw();
+                }
                 canvas.SaveAs(plotPath("S234_timingQuality_" + family.name + "_" +
                     selection.name + "_" + metrics[m].name + ".pdf").c_str());
             }
@@ -6698,51 +6720,57 @@ static void writeS234TimingQualitySlices()
                     "_multipanel.pdf").c_str());
             }
 
-            TLegend overlayLegend(0.58, 0.55, 0.89, 0.89);
-            overlayLegend.SetBorderSize(0);
-            overlayLegend.SetFillStyle(0);
-            overlayLegend.SetNColumns(2);
-            for (std::size_t s = 0; s < family.selections.size(); ++s) {
-                const auto& selection = family.selections[s];
-                if (!selection.available) continue;
-                const int color = selectionColors[s % selectionColors.size()];
-                for (std::size_t g = 0; g < groupNames.size(); ++g) {
-                    auto* hist = selection.groups[g].normalized[m].get();
-                    hist->SetLineColor(color);
-                    hist->SetLineStyle(groupStyles[g]);
-                    const std::string label = selection.label + " / " + groupLabels[g] +
-                        ": N=" + std::to_string(selection.groups[g].candidates) +
-                        ", events=" + std::to_string(selection.groups[g].events.size()) +
-                        ", entries=" + std::to_string(selection.groups[g].values[m].size()) +
-                        ", invalid=" + std::to_string(selection.groups[g].candidates -
-                                                        selection.groups[g].values[m].size()) +
-                        (selection.groups[g].values[m].empty() ? " (EMPTY)" : "");
-                    overlayLegend.AddEntry(hist, label.c_str(), "l");
-                }
-            }
-            TCanvas overlay(("cS234TimingQualityOverlay_" + family.name + "_" +
-                             metrics[m].name).c_str(), "", 1400, 900);
-            bool firstDraw = true;
-            for (std::size_t s = 0; s < family.selections.size(); ++s) {
-                const auto& selection = family.selections[s];
-                if (!selection.available) continue;
-                const int color = selectionColors[s % selectionColors.size()];
-                for (std::size_t g = 0; g < groupNames.size(); ++g) {
-                    auto* hist = selection.groups[g].normalized[m].get();
-                    hist->SetLineColor(color);
-                    hist->SetLineStyle(groupStyles[g]);
-                    hist->SetMinimum(0.0);
-                    if (firstDraw) {
-                        hist->Draw("HIST");
-                        firstDraw = false;
-                    } else {
-                        hist->Draw("HIST SAME");
+            for (int normalized = 0; normalized < 2; ++normalized) {
+                TLegend overlayLegend(0.58, 0.55, 0.89, 0.89);
+                overlayLegend.SetBorderSize(0);
+                overlayLegend.SetFillStyle(0);
+                overlayLegend.SetNColumns(2);
+                for (std::size_t s = 0; s < family.selections.size(); ++s) {
+                    const auto& selection = family.selections[s];
+                    if (!selection.available) continue;
+                    const int color = selectionColors[s % selectionColors.size()];
+                    for (std::size_t g = 0; g < groupNames.size(); ++g) {
+                        auto* hist = normalized ? selection.groups[g].normalized[m].get() :
+                                                  selection.groups[g].histograms[m].get();
+                        hist->SetLineColor(color);
+                        hist->SetLineStyle(groupStyles[g]);
+                        const std::string label = selection.label + " / " + groupLabels[g] +
+                            ": N=" + std::to_string(selection.groups[g].candidates) +
+                            ", events=" + std::to_string(selection.groups[g].events.size()) +
+                            ", entries=" + std::to_string(selection.groups[g].values[m].size()) +
+                            ", invalid=" + std::to_string(selection.groups[g].candidates -
+                                                            selection.groups[g].values[m].size()) +
+                            (selection.groups[g].values[m].empty() ? " (EMPTY)" : "");
+                        overlayLegend.AddEntry(hist, label.c_str(), "l");
                     }
                 }
+                TCanvas overlay(("cS234TimingQualityOverlay_" + family.name + "_" +
+                                 metrics[m].name + (normalized ? "_unitArea" : "_raw")).c_str(),
+                                "", 1400, 900);
+                bool firstDraw = true;
+                for (std::size_t s = 0; s < family.selections.size(); ++s) {
+                    const auto& selection = family.selections[s];
+                    if (!selection.available) continue;
+                    const int color = selectionColors[s % selectionColors.size()];
+                    for (std::size_t g = 0; g < groupNames.size(); ++g) {
+                        auto* hist = normalized ? selection.groups[g].normalized[m].get() :
+                                                  selection.groups[g].histograms[m].get();
+                        hist->SetLineColor(color);
+                        hist->SetLineStyle(groupStyles[g]);
+                        hist->SetMinimum(0.0);
+                        if (firstDraw) {
+                            hist->Draw("HIST");
+                            firstDraw = false;
+                        } else {
+                            hist->Draw("HIST SAME");
+                        }
+                    }
+                }
+                overlayLegend.Draw();
+                overlay.SaveAs(plotPath("S234_timingQuality_" + family.name + "_" +
+                    metrics[m].name + (normalized ? "_allSelections_unitArea.pdf" :
+                                                   "_allSelections_raw.pdf")).c_str());
             }
-            overlayLegend.Draw();
-            overlay.SaveAs(plotPath("S234_timingQuality_" + family.name + "_" +
-                metrics[m].name + "_allSelections_unitArea.pdf").c_str());
 
             TGraph medianGraphs[2];
             output.cd();
