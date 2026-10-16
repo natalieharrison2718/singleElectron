@@ -1811,6 +1811,8 @@ static std::size_t selectS234(
 static void writeS234TimingComparison();
 static void writeS234TimingRegions();
 static void writeS234FailureComposition();
+static void writeS234DistanceResponses();
+static void mergeResponseCounts(ResponseCounts& target, const ResponseCounts& source);
 
 static void aggregateDiagnostics()
 {
@@ -1919,6 +1921,7 @@ static void aggregateDiagnostics()
         // These writers need the candidate records, before diagnostic cleanup.
         writeS234TimingRegions();
         writeS234FailureComposition();
+        writeS234DistanceResponses();
     }
     slotDiagnostics.clear();
 }
@@ -2751,7 +2754,8 @@ static void drawInefficiencyPad(
 }
 
 static void writeInefficiencyPlots(const AnalysisMode& mode,
-                                   const std::vector<ResponseSeries>& series)
+                                   const std::vector<ResponseSeries>& series,
+                                   bool separateNominalSides = false)
 {
     const auto range = inefficiencyRange(series, mode.totalCandidates);
     const std::string nominalType = series.front().selectionType;
@@ -2785,6 +2789,21 @@ static void writeInefficiencyPlots(const AnalysisMode& mode,
                             relabeled, range, keep);
         canvas.SaveAs(plotPath(mode.prefix + "_inefficiencyVsPE_" + nominalTag +
                                "_logy.pdf").c_str());
+    }
+
+    if (separateNominalSides) {
+        for (int s = 0; s < 3; ++s) {
+            std::vector<std::unique_ptr<TObject>> keep;
+            TCanvas canvas(("cIneffSide_" + mode.prefix + "_" +
+                            RESPONSE_SIDE_NAMES[s]).c_str(), "", 1200, 800);
+            const std::vector<std::pair<const ResponseSeries*, SeriesStyle>> entries{
+                {&findSeries(series, nominalType, -1, s), {sideColors[s], 20 + s, 1}}};
+            drawInefficiencyPad(mode, head + atLeastLabel(MIN_LAYERS) + ", " +
+                                          RESPONSE_SIDE_LABELS[s] + yAxis,
+                                entries, range, keep);
+            canvas.SaveAs(plotPath(mode.prefix + "_inefficiencyVsPE_" + nominalTag + "_" +
+                                   RESPONSE_SIDE_NAMES[s] + "_logy.pdf").c_str());
+        }
     }
 
     // (b,c) Side-specific PDFs keep layer comparisons and intervals readable.
@@ -2826,7 +2845,7 @@ static void writeInefficiencyPlots(const AnalysisMode& mode,
 }
 
 // CSV, ROOT (counts tree + unclipped graphs), notes, and log-y PDFs.
-static void writeInefficiency(const AnalysisMode& mode)
+static void writeInefficiency(const AnalysisMode& mode, bool separateNominalSides = false)
 {
     validateLayerResponse(mode);
     
@@ -2963,7 +2982,7 @@ static void writeInefficiency(const AnalysisMode& mode)
     notes.close();
     if (!notes) throw std::runtime_error("Cannot write " + stem + ".txt");
 
-    writeInefficiencyPlots(mode, series);
+    writeInefficiencyPlots(mode, series, separateNominalSides);
 
     const auto nominal = inefficiencyPoint(total, mode.passCombined.front());
     const auto one = inefficiencyPoint(total, mode.passAtLeastOne[0].front());
@@ -3922,7 +3941,7 @@ struct FailureCompositionResult {
 static std::string cutText(double value)
 {
     std::ostringstream text;
-    text << std::setprecision(12) << value;
+    text << std::setprecision(std::numeric_limits<double>::max_digits10) << value;
     return text.str();
 }
 
@@ -4626,6 +4645,34 @@ static void writeS234FailureComposition()
     for (const auto& slot : slotDiagnostics)
         for (const auto& record : slot.s234) records.push_back(&record);
     writeFailureCompositionOutputs(computeS234FailureComposition(records));
+}
+
+static void writeS234DistanceResponses()
+{
+    std::vector<double> cuts(S234_DISTANCE_SCAN_MM.begin(), S234_DISTANCE_SCAN_MM.end());
+    if (selectionOptions.distanceMM) cuts.push_back(*selectionOptions.distanceMM);
+    std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+    std::vector<ResponseCounts> bands(cuts.size() + 1);
+    for (const auto& slot : slotDiagnostics)
+        for (const auto& record : slot.s234) {
+            if (record.quality != CandidateQuality::valid) continue;
+            const auto edge = std::lower_bound(cuts.begin(), cuts.end(), record.residualMM);
+            accumulateResponse(bands[edge - cuts.begin()], record.response);
+        }
+    ResponseCounts cumulative;
+    for (std::size_t i = 0; i < cuts.size(); ++i) {
+        const double cut = cuts[i];
+        mergeResponseCounts(cumulative, bands[i]);
+        // Keep the requested filename prefix; the selection is inclusive.
+        const std::string prefix = "S234_distanceLT" + cutText(cut);
+        const std::string description = "valid unambiguous S234, distance <= " +
+                                        cutText(cut) + " mm (no timing cut)";
+        AnalysisMode mode(prefix.c_str(), description.c_str(), true);
+        static_cast<ResponseCounts&>(mode) = cumulative;
+        if (mode.totalCandidates > 0) makeEfficiencyPlot(mode);
+        writeInefficiency(mode, true);
+    }
 }
 
 // Time-consistency diagnostic for the S234 reference; all output is post-loop.

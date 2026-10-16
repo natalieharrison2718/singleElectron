@@ -199,6 +199,10 @@ void testOutputs()
         record.failure.reset();
         record.response.side0 = index % 2 == 0 ? MIN_PE_THRESHOLD : 0;
         record.response.side1 = index % 3 == 0 ? MIN_PE_THRESHOLD : 0;
+        for (int layer = 0; layer < N_LAYERS; ++layer) {
+            record.response.layerSide[2 * layer] = record.response.side0;
+            record.response.layerSide[2 * layer + 1] = record.response.side1;
+        }
         record.response.s1Coincidences = 1;
         record.response.timeCompatibleS1 = 1;
         slotDiagnostics[index++ % 2].s234.push_back(std::move(record));

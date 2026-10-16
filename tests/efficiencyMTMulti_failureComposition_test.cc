@@ -31,6 +31,10 @@ CandidateDiagnostic record(int run, int subrun, int event, double residual,
     if (compatible > 0) {
         r.response.side0 = side0;
         r.response.side1 = side1;
+        for (int layer = 0; layer < N_LAYERS; ++layer) {
+            r.response.layerSide[2 * layer] = side0;
+            r.response.layerSide[2 * layer + 1] = side1;
+        }
     }
     return r;
 }
@@ -279,6 +283,12 @@ void testJointCutsAndArguments()
                 "--output-dir", "/tmp/joint-plots"}));
     CHECK(selectionOptions.freeRMS == 1.5 && selectionOptions.distanceMM == 300);
     CHECK(selectionOptions.outputDir == "/tmp/joint-plots");
+    CHECK(cutText(std::nextafter(300.0, 301.0)) != cutText(300));
+    const auto annotation = count8Label("side0", 1, 4);
+    CHECK(annotation.find("N_{pass}(8 PE)/D = 1/4") != std::string::npos);
+    CHECK(annotation.find("#epsilon = 0.25^{+") != std::string::npos);
+    CHECK(annotation.find("}_{-") != std::string::npos);
+    CHECK(count8Label("empty", 0, 0).find("#epsilon = NA") != std::string::npos);
     for (const char* option : {"--free-rms", "--distance-mm"}) {
         for (const char* value : {"-1", "nan", "inf", "1x", "1e999"}) {
            bool threw = false;
@@ -366,6 +376,7 @@ void testOutputs()
     slotDiagnostics.clear();
     slotDiagnostics.resize(2);
     auto records = population();
+    records[3].residualMM = 100; // distance plots include the boundary
     int nominalIndex = 0;
     for (std::size_t i = 0; i < records.size(); ++i) {
         records[i].time.valid = true;
@@ -385,6 +396,29 @@ void testOutputs()
                                          "_" + side + ".pdf")) > 0);
     CHECK(fs::file_size(plotPath("S234_failureComposition.txt")) > 0);
     CHECK(fs::file_size(plotPath("S234_failureComposition_availability.csv")) > 0);
+    for (double cut : S234_DISTANCE_SCAN_MM) {
+        const auto prefix = "S234_distanceLT" + cutText(cut);
+        for (const char* side : RESPONSE_SIDE_NAMES) {
+            for (const auto& suffix : {"_thresholdEff_" + std::string(side) + ".pdf",
+                    "_inefficiencyVsPE_atLeast3of4_" + std::string(side) + "_logy.pdf",
+                    "_inefficiencyVsPE_singleLayer_" + std::string(side) + "_logy.pdf",
+                    "_inefficiencyVsPE_atLeast1of4_singleLayer_vs_atLeast3of4_" +
+                        std::string(side) + "_logy.pdf"})
+                CHECK(fs::file_size(plotPath(prefix + suffix)) > 0);
+        }
+    }
+    std::ifstream distanceCSV(plotPath("S234_distanceLT100_inefficiencyVsPE.csv"));
+    std::string distanceRow;
+    std::getline(distanceCSV, distanceRow);
+    int nominalRows = 0;
+    while (std::getline(distanceCSV, distanceRow)) {
+        const auto c = columns(distanceRow);
+        if (c[1] != "nominal_at_least_3_of_4" || c[5] != "8") continue;
+        ++nominalRows;
+        CHECK(std::stoll(c[6]) == 4);
+        CHECK(std::stoll(c[7]) == (c[4] == "side0" ? 0 : 1));
+    }
+    CHECK(nominalRows == 3);
 
     std::ifstream csv(plotPath("S234_failureComposition.csv"));
     std::string row;

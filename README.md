@@ -298,6 +298,23 @@ fits fail an RMS cut. No weighted-fit axes are needed for these two cuts.
 The joint sample is the `cutflow / spatial_plus_free_rms` point, not the
 nominal S234 sample (which still uses 100 mm).
 
+Distance-only response outputs are also written for each existing distance-scan
+cut and the exact `--distance-mm` value. Their prefix is
+`S234_distanceLT<value>` for filename compatibility, but the selection is
+**inclusive distance <= value mm**, without any timing cut. They reuse the main
+mode plotting routines: legends show each curve's `Npass(8 PE)/D`, efficiency,
+and asymmetric 68.27% CP errors (NA for empty denominators). Outputs include:
+
+- `_thresholdEff_{combined_OR,side0,side1}.pdf`;
+- `_inefficiencyVsPE_atLeast3of4_{combined_OR,side0,side1}_logy.pdf`;
+- `_inefficiencyVsPE_singleLayer_{combined_OR,side0,side1}_logy.pdf`;
+- `_inefficiencyVsPE_atLeast1of4_singleLayer_vs_atLeast3of4_{combined_OR,side0,side1}_logy.pdf`;
+- `_inefficiencyVsPE.{csv,root,txt}`, preserving all per-curve counts and intervals.
+
+Each side/comparison is saved individually, in addition to the nominal
+three-side inefficiency overlay. Empty distance selections still get
+inefficiency PDFs labelled NA; their efficiency-only PDFs are skipped.
+
 At 8 PE (`FAILURE_COMPOSITION_PE`), `efficiencyMTMulti.cc` shows how the
 **composition of S1-veto failures** changes as spatial track quality tightens.
 It runs inside `aggregateDiagnostics()` before `slotDiagnostics` is cleared. It
