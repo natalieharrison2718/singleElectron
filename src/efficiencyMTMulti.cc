@@ -650,6 +650,50 @@ static std::vector<Coincidence<3>> enumerateS234(const Hits& hits)
     return triplets;
 }
 
+static std::vector<Coincidence<4>> enumerateS1234(
+    const std::vector<Coincidence<3>>& triplets, const Hits& hits)
+{
+    std::vector<Coincidence<4>> quads;
+    std::set<std::array<int, 4>> identities;
+    for (const auto& triplet : triplets) {
+        const float tMin = *std::min_element(triplet.times.begin(), triplet.times.end());
+        const float tMax = *std::max_element(triplet.times.begin(), triplet.times.end());
+        for (int s1 = 0; s1 < static_cast<int>(hits.size()); ++s1) {
+            if (hits[s1].sectorType != 1 ||
+                !withinTimeWindow(hits[s1].time, tMin, MAX_TIME_DIFF_S1) ||
+                !withinTimeWindow(hits[s1].time, tMax, MAX_TIME_DIFF_S1)) continue;
+            const std::array<int, 4> identity{
+                s1, triplet.indices[0], triplet.indices[1], triplet.indices[2]};
+            if (identities.insert(identity).second)
+                quads.push_back({identity, {hits[s1].time, triplet.times[0],
+                                           triplet.times[1], triplet.times[2]}});
+        }
+    }
+    return quads;
+}
+
+// Members are raw-quad indices, so every quad belongs to exactly one component.
+// Do not use mergeCoincidences<4>, whose Candidate represents only S2/S3/S4.
+static std::vector<std::vector<int>> mergeS1234(
+    const std::vector<Coincidence<4>>& quads)
+{
+    std::vector<std::vector<int>> adjacency(quads.size());
+    for (int i = 0; i < static_cast<int>(quads.size()); ++i) {
+        for (int j = i + 1; j < static_cast<int>(quads.size()); ++j) {
+            for (std::size_t sector = 0; sector < 4; ++sector) {
+                if (quads[i].indices[sector] == quads[j].indices[sector] ||
+                    withinTimeWindow(quads[i].times[sector], quads[j].times[sector],
+                                     MAX_TIME_DIFF_S234)) {
+                    adjacency[i].push_back(j);
+                    adjacency[j].push_back(i);
+                    break;
+                }
+            }
+        }
+    }
+    return buildConnectedComponents(adjacency);
+}
+
 static std::vector<Candidate> buildCandidatesS23(const Hits& hits)
 {
     return mergeCoincidences(enumerateS23(hits), MAX_TIME_DIFF_S2S3);
@@ -1604,6 +1648,18 @@ struct DenominatorEvent {
     DenominatorStages counts;
 };
 
+struct S1234Event {
+    int run, subrun, event;
+    // noTrkQual, trkQual; each stores all combinations, unique components.
+    std::array<std::array<long long, 2>, 2> counts{};
+};
+
+struct S1234Multiplicity {
+    // Families, all/unique, visible multiplicities 0..19 plus overflow >=20.
+    std::array<std::array<std::array<long long, 21>, 2>, 2> bins{};
+    std::vector<S1234Event> events;
+};
+
 struct CombinationSlot {
     // S23 raw, S234 raw, S234 nominal all, S234 merged before quality.
     std::array<ResponseCounts, 4> responses{};
@@ -1612,9 +1668,26 @@ struct CombinationSlot {
     std::array<DenominatorStages, 2> totals{};
     std::array<long long, 2> events{}, mismatches{}, rawMergedMismatches{}, matchedUniqueMismatches{};
     std::vector<DenominatorEvent> differences;
+    S1234Multiplicity s1234;
 };
 
 std::vector<CombinationSlot> combinationSlots;
+
+static void recordS1234(
+    S1234Multiplicity& output, int run, int subrun, int event, const Hits& hits,
+    const std::vector<Coincidence<3>>& triplets,
+    const std::vector<Coincidence<3>>& qualifiedTriplets)
+{
+    S1234Event row{run, subrun, event};
+    for (int family = 0; family < 2; ++family) {
+        const auto quads = enumerateS1234(family == 0 ? triplets : qualifiedTriplets, hits);
+        row.counts[family] = {static_cast<long long>(quads.size()),
+                            static_cast<long long>(mergeS1234(quads).size())};
+        for (int mode = 0; mode < 2; ++mode)
+            ++output.bins[family][mode][std::min(row.counts[family][mode], 20LL)];
+    }
+    output.events.push_back(row);
+}
 
 static void recordDenominators(CombinationSlot& slot, int run, int subrun, int event,
                                int analysis, const DenominatorStages& counts)
@@ -2130,6 +2203,7 @@ static void efficiency(
     }
     if (DO_S234) {
         const auto triplets = enumerateS234(recoHits);
+        std::vector<Coincidence<3>> qualifiedTriplets;
         builtS234 = mergeCoincidences(triplets, MAX_TIME_DIFF_S234);
         if (!builtS234.empty()) ++records.noQualityMergedEvents;
         if (!triplets.empty()) ++records.noQualityTupleEvents;
@@ -2151,11 +2225,14 @@ static void efficiency(
             }
             if (validGeometry) {
                 if (qualityRecord.trackQualityPass) {
+                    qualifiedTriplets.push_back(triplet);
                     accumulateResponse(records.s234TupleTrkQual, response);
                     hasQualifiedTuple = true;
                 }
             }
         }
+        recordS1234(combinations.s1234, run, subrun, event, recoHits,
+                    triplets, qualifiedTriplets);
         if (hasQualifiedTuple) ++records.trackQualityTupleEvents;
         for (const auto& candidate : builtS234)
             accumulateResponse(combinations.responses[3], evaluateCandidate(candidate, cache));
@@ -3694,48 +3771,80 @@ static void writeS234TrackQuality()
     struct Point {
         double cutMM, efficiency, binomialError, lower, upper;
         long long passed;
+        long long vetoTotal, vetoPassed;
+        double vetoEfficiency, vetoBinomialError, vetoLower, vetoUpper;
     };
-    const auto evaluate = [&](double cutMM, long long passed) {
+    const auto evaluate = [&](double cutMM, long long passed,
+                              long long vetoTotal, long long vetoPassed) {
         const long long total = quality.total;
         const double nan = std::numeric_limits<double>::quiet_NaN();
-        if (total <= 0) return Point{cutMM, nan, nan, nan, nan, passed};
+        if (vetoTotal != passed || vetoPassed < 0 || vetoPassed > vetoTotal) {
+            throw std::runtime_error("S234 track-quality veto population disagrees");
+        }
         const double efficiency = ratioOrNaN(passed, total);
+        const double vetoEfficiency = ratioOrNaN(vetoPassed, vetoTotal);
         return Point{
             cutMM, efficiency,
-            std::sqrt(efficiency * (1.0 - efficiency) / static_cast<double>(total)),
-            TEfficiency::ClopperPearson(total, passed, CONFIDENCE, false),
-            TEfficiency::ClopperPearson(total, passed, CONFIDENCE, true),
-            passed};
+            total > 0 ? std::sqrt(efficiency * (1.0 - efficiency) / total) : nan,
+            total > 0 ? TEfficiency::ClopperPearson(total, passed, CONFIDENCE, false) : nan,
+            total > 0 ? TEfficiency::ClopperPearson(total, passed, CONFIDENCE, true) : nan,
+            passed, vetoTotal, vetoPassed, vetoEfficiency,
+            vetoTotal > 0
+                ? std::sqrt(vetoEfficiency * (1.0 - vetoEfficiency) / vetoTotal) : nan,
+            vetoTotal > 0
+                ? TEfficiency::ClopperPearson(vetoTotal, vetoPassed, CONFIDENCE, false) : nan,
+            vetoTotal > 0
+                ? TEfficiency::ClopperPearson(vetoTotal, vetoPassed, CONFIDENCE, true) : nan};
     };
 
     std::vector<Point> scanPoints;
     for (std::size_t i = 0; i < quality.passScan.size(); ++i) {
-        scanPoints.push_back(evaluate(S234_DISTANCE_SCAN_MM[i], quality.passScan[i]));
+        scanPoints.push_back(evaluate(S234_DISTANCE_SCAN_MM[i], quality.passScan[i],
+                                     results.scan[i].retained, results.scan[i].pass[0]));
     }
-    const Point nominal = evaluate(NOMINAL_S234_DISTANCE_MM, quality.passNominal);
+    const Point nominal = evaluate(NOMINAL_S234_DISTANCE_MM, quality.passNominal,
+                                  modeS234.totalCandidates, modeS234.passCombined.front());
 
     std::ofstream csv(plotPath("S234_trackQualityEfficiency.csv"));
     if (!csv) throw std::runtime_error("Cannot open S234 track-quality CSV output");
     csv << "selection,residual_cut_mm,is_nominal,total_valid_unambiguous,passed,failed,"
-           "efficiency,binomial_error,cp68_lower,cp68_upper\n" << std::setprecision(17);
+           "efficiency,binomial_error,cp68_lower,cp68_upper,"
+           "veto_total_retained,veto_passed,veto_failed,veto_efficiency,veto_inefficiency,"
+           "veto_binomial_error,veto_efficiency_cp68_lower,veto_efficiency_cp68_upper,"
+           "veto_inefficiency_cp68_lower,veto_inefficiency_cp68_upper\n"
+        << std::setprecision(17);
 
     std::cout << "\n===== S234 TRACK-QUALITY ACCEPTANCE =====\n"
               << "Denominator: valid, unambiguous S2/S3/S4 triplets (no residual cut, "
                  "no S1 requirement): " << quality.total << '\n'
               << "Pass: S3 perpendicular residual from infinite S2->S4 line <= cut (mm).\n"
               << "Geometric/observational only; does not establish particle identity.\n"
+              << "Existing efficiency columns describe geometric acceptance, not S1 response.\n"
+              << "Veto efficiency = S1 combined-OR passes / candidates retained at each cut; "
+                 "veto inefficiency = failures / same denominator, at "
+              << MIN_PE_THRESHOLD << " PE. No S1 requirement in that denominator.\n"
               << "Errors: binomial sqrt(e(1-e)/N) and 68.27% Clopper-Pearson interval.\n";
 
     const auto writeRow = [&](const std::string& selection, const Point& point, bool isNominal) {
         csv << selection << ',' << point.cutMM << ',' << isNominal << ','
             << quality.total << ',' << point.passed << ','
             << quality.total - point.passed << ',' << point.efficiency << ','
-            << point.binomialError << ',' << point.lower << ',' << point.upper << '\n';
+            << point.binomialError << ',' << point.lower << ',' << point.upper << ','
+            << point.vetoTotal << ',' << point.vetoPassed << ','
+            << point.vetoTotal - point.vetoPassed << ',' << point.vetoEfficiency << ','
+            << 1.0 - point.vetoEfficiency << ',' << point.vetoBinomialError << ','
+            << point.vetoLower << ',' << point.vetoUpper << ','
+            << 1.0 - point.vetoUpper << ',' << 1.0 - point.vetoLower << '\n';
         std::cout << (isNominal ? "NOMINAL " : "") << "residual <= " << point.cutMM
                   << " mm: passed=" << point.passed << '/' << quality.total
                   << ", efficiency=" << format5(point.efficiency)
                   << " +/- " << format5(point.binomialError)
-                  << " (CP68 [" << format5(point.lower) << ", " << format5(point.upper) << "])\n";
+                  << " (CP68 [" << format5(point.lower) << ", " << format5(point.upper) << "])"
+                  << "; S1 veto passes/retained=" << point.vetoPassed << '/' << point.vetoTotal
+                  << ", veto efficiency=" << format5(point.vetoEfficiency)
+                  << ", veto inefficiency=" << format5(1.0 - point.vetoEfficiency)
+                  << " (inefficiency CP68 [" << format5(1.0 - point.vetoUpper) << ", "
+                  << format5(1.0 - point.vetoLower) << "])\n";
     };
     for (std::size_t i = 0; i < scanPoints.size(); ++i) {
         writeRow("distance_le_" + std::to_string(static_cast<int>(S234_DISTANCE_SCAN_MM[i])) +
@@ -3783,20 +3892,49 @@ static void writeS234TrackQuality()
     countsTree.SetDirectory(nullptr);
     Double_t countCut = 0;
     Long64_t countPassed = 0, countTotal = quality.total;
+    Long64_t vetoTotal = 0, vetoPassed = 0, vetoFailed = 0;
+    Double_t vetoEfficiency = 0, vetoInefficiency = 0, vetoError = 0;
+    Double_t vetoLower = 0, vetoUpper = 0, vetoIneffLower = 0, vetoIneffUpper = 0;
     Bool_t countNominal = false;
     countsTree.Branch("residualCutMM", &countCut, "residualCutMM/D");
     countsTree.Branch("passes", &countPassed, "passes/L");
     countsTree.Branch("total", &countTotal, "total/L");
     countsTree.Branch("isNominal", &countNominal, "isNominal/O");
+    countsTree.Branch("veto_total_retained", &vetoTotal, "veto_total_retained/L");
+    countsTree.Branch("veto_passed", &vetoPassed, "veto_passed/L");
+    countsTree.Branch("veto_failed", &vetoFailed, "veto_failed/L");
+    countsTree.Branch("veto_efficiency", &vetoEfficiency, "veto_efficiency/D");
+    countsTree.Branch("veto_inefficiency", &vetoInefficiency, "veto_inefficiency/D");
+    countsTree.Branch("veto_binomial_error", &vetoError, "veto_binomial_error/D");
+    countsTree.Branch("veto_efficiency_cp68_lower", &vetoLower, "veto_efficiency_cp68_lower/D");
+    countsTree.Branch("veto_efficiency_cp68_upper", &vetoUpper, "veto_efficiency_cp68_upper/D");
+    countsTree.Branch("veto_inefficiency_cp68_lower", &vetoIneffLower,
+                     "veto_inefficiency_cp68_lower/D");
+    countsTree.Branch("veto_inefficiency_cp68_upper", &vetoIneffUpper,
+                     "veto_inefficiency_cp68_upper/D");
+    const auto setVetoCounts = [&](const Point& point) {
+        vetoTotal = point.vetoTotal;
+        vetoPassed = point.vetoPassed;
+        vetoFailed = vetoTotal - vetoPassed;
+        vetoEfficiency = point.vetoEfficiency;
+        vetoInefficiency = 1.0 - vetoEfficiency;
+        vetoError = point.vetoBinomialError;
+        vetoLower = point.vetoLower;
+        vetoUpper = point.vetoUpper;
+        vetoIneffLower = 1.0 - vetoUpper;
+        vetoIneffUpper = 1.0 - vetoLower;
+    };
     for (const auto& point : scanPoints) {
         countCut = point.cutMM;
         countPassed = point.passed;
         countNominal = countCut == NOMINAL_S234_DISTANCE_MM;
+        setVetoCounts(point);
         if (countsTree.Fill() < 0) throw std::runtime_error("Cannot fill track-quality counts");
     }
     countCut = nominal.cutMM;
     countPassed = nominal.passed;
     countNominal = true;
+    setVetoCounts(nominal);
     if (countsTree.Fill() < 0 || countsTree.Write() <= 0) {
         throw std::runtime_error("Cannot write track-quality counts");
     }
@@ -3821,17 +3959,25 @@ static void writeS234TrackQuality()
     legend.AddEntry(&graph, "Passed / valid unambiguous S234", "lp");
     legend.AddEntry(&nominalGraph, "Nominal residual cut", "p");
     legend.Draw();
-    plotNotes({"S1 N_{pass}(8 PE)/D: N/A (track-quality acceptance, no S1 requirement)",
-               "Track-quality pass/D counts for every cut on following pages"});
+    plotNotes({"Curve: geometric acceptance, not S1 veto efficiency",
+               "CSV/ROOT: S1 veto efficiency and inefficiency conditional on retained candidates"});
     std::vector<std::string> table{
-        "S1 N_{pass}(8 PE)/D: N/A (track-quality acceptance, no S1 requirement)"};
+        "S1 veto D = retained candidates at each cut, with no S1 requirement",
+        "S1 combined OR at " + std::to_string(MIN_PE_THRESHOLD) +
+            " PE; inefficiency = 1 - efficiency; complementary CP68 bounds"};
     for (const auto& point : scanPoints) {
         table.push_back("distance <= " + std::to_string(static_cast<int>(point.cutMM)) +
             " mm: track-quality pass/D = " + std::to_string(point.passed) + "/" +
             std::to_string(quality.total) + (quality.total <= 0 ? " (NA)" : ""));
+        table.push_back("S1 veto pass/retained = " + std::to_string(point.vetoPassed) +
+            "/" + std::to_string(point.vetoTotal) + "; efficiency = " +
+            format5(point.vetoEfficiency) + "; inefficiency = " +
+            format5(1.0 - point.vetoEfficiency));
     }
     table.push_back("Nominal cut: track-quality pass/D = " + std::to_string(nominal.passed) +
         "/" + std::to_string(quality.total) + (quality.total <= 0 ? " (NA)" : ""));
+    table.push_back("Nominal S1 veto efficiency = " + format5(nominal.vetoEfficiency) +
+        "; veto inefficiency = " + format5(1.0 - nominal.vetoEfficiency));
     saveWithCountTable(canvas, plotPath("S234_trackQualityEfficiency.pdf"), table);
 }
 
@@ -6277,6 +6423,144 @@ static void copyNoTrackQualityBaselines()
     modeS234AllTrkQual.retentionBaseline = modeS234AllNoTrkQual.totalCandidates;
 }
 
+static void writeS1234Multiplicity()
+{
+    S1234Multiplicity totals;
+    for (const auto& slot : combinationSlots) {
+        for (int family = 0; family < 2; ++family)
+            for (int mode = 0; mode < 2; ++mode)
+                for (int bin = 0; bin <= 20; ++bin)
+                    totals.bins[family][mode][bin] += slot.s1234.bins[family][mode][bin];
+        totals.events.insert(totals.events.end(), slot.s1234.events.begin(),
+                             slot.s1234.events.end());
+    }
+    std::sort(totals.events.begin(), totals.events.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.run, a.subrun, a.event, a.counts) <
+               std::tie(b.run, b.subrun, b.event, b.counts);
+    });
+    for (int family = 0; family < 2; ++family) {
+        const std::string tag = family == 0 ? "S1234_noTrkQual" : "S1234_trkQual";
+        const std::string stem = plotPath(tag + "_multiplicity");
+        TFile output((stem + ".root").c_str(), "RECREATE");
+        std::ofstream csv(stem + ".csv"), eventsCSV(stem + "_events.csv"),
+                      notes(stem + ".txt");
+        if (output.IsZombie() || !csv || !eventsCSV || !notes)
+            throw std::runtime_error("Cannot open " + stem);
+        TH1D all("allCombinations", (tag + ";S1234 multiplicity;Events").c_str(),
+                 20, -0.5, 19.5);
+        TH1D unique("uniqueComponents", (tag + ";S1234 multiplicity;Events").c_str(),
+                    20, -0.5, 19.5);
+        all.SetDirectory(nullptr);
+        unique.SetDirectory(nullptr);
+        TTree binTree("binCounts", "Exact integer event counts including zero and overflow");
+        TTree eventTree("eventCounts", "All input event multiplicities, including zero");
+        binTree.SetDirectory(nullptr);
+        eventTree.SetDirectory(nullptr);
+        std::string mode;
+        Int_t bin = 0, multiplicity = 0;
+        Bool_t overflow = false;
+        Long64_t count = 0;
+        binTree.Branch("mode", &mode);
+        binTree.Branch("bin", &bin, "bin/I");
+        binTree.Branch("multiplicity", &multiplicity, "multiplicity/I");
+        binTree.Branch("overflow", &overflow, "overflow/O");
+        binTree.Branch("events", &count, "events/L");
+        csv << "mode,bin,multiplicity,overflow,events\n";
+        for (int m = 0; m < 2; ++m) {
+            mode = m == 0 ? "allCombinations" : "uniqueComponents";
+            auto& hist = m == 0 ? all : unique;
+            for (multiplicity = 0; multiplicity <= 20; ++multiplicity) {
+                bin = multiplicity + 1;
+                overflow = multiplicity == 20;
+                count = totals.bins[family][m][multiplicity];
+                hist.SetBinContent(bin, count);
+                hist.SetBinError(bin, std::sqrt(static_cast<double>(count)));
+                csv << mode << ',' << bin << ',' << multiplicity << ','
+                    << static_cast<int>(overflow) << ',' << count << '\n';
+                if (binTree.Fill() < 0) throw std::runtime_error("Cannot fill S1234 bins");
+            }
+            hist.SetEntries(totals.events.size());
+        }
+        Int_t run = 0, subrun = 0, event = 0;
+        Long64_t raw = 0, merged = 0, delta = 0;
+        eventTree.Branch("run", &run, "run/I");
+        eventTree.Branch("subrun", &subrun, "subrun/I");
+        eventTree.Branch("event", &event, "event/I");
+        eventTree.Branch("allCombinations", &raw, "allCombinations/L");
+        eventTree.Branch("uniqueComponents", &merged, "uniqueComponents/L");
+        eventTree.Branch("allMinusUnique", &delta, "allMinusUnique/L");
+        eventsCSV << "run,subrun,event,allCombinations,uniqueComponents,allMinusUnique\n";
+        for (const auto& row : totals.events) {
+            run = row.run; subrun = row.subrun; event = row.event;
+            raw = row.counts[family][0]; merged = row.counts[family][1];
+            delta = raw - merged;
+            eventsCSV << run << ',' << subrun << ',' << event << ','
+                      << raw << ',' << merged << ',' << delta << '\n';
+            if (eventTree.Fill() < 0) throw std::runtime_error("Cannot fill S1234 events");
+        }
+        notes << tag << ": all = distinct (S1,S2,S3,S4) index tuples; unique = connected "
+                 "components, not independent physical-track truth and not S1 veto denominators.\n"
+                 "Each finite S1 time must be within " << MAX_TIME_DIFF_S1
+              << " of BOTH S234 tuple time endpoints, inclusive; no S1 PE threshold.\n"
+                 "Components join on shared corresponding-sector index OR corresponding-sector "
+                 "time separation <= " << MAX_TIME_DIFF_S234
+              << ", transitively across all four sectors; every raw tuple belongs to one component.\n"
+              << (family == 0 ? "No geometry or track-quality cut.\n" :
+                  "Configured track-quality predicate filters underlying S234 tuples BEFORE "
+                  "S1 association and merging. " + trackQualityPolicyDescription() + "\n")
+              << "Histogram bins show 0..19; ROOT overflow and CSV multiplicity=20 contain >=20. "
+                 "Event rows include every input event, including zero counts.\n";
+        TLegend legend(0.45, 0.49, 0.89, 0.62);
+        TCanvas canvas((tag + "_multiplicityCanvas").c_str(), "", 1200, 800);
+        all.SetStats(false);
+        unique.SetStats(false);
+        all.SetLineColor(kBlue + 1);
+        unique.SetLineColor(kRed + 1);
+        all.SetLineWidth(2); unique.SetLineWidth(2);
+        all.SetMaximum(std::max(1.0, 1.2 * std::max(all.GetMaximum(), unique.GetMaximum())));
+        all.Draw("HIST");
+        unique.Draw("HIST SAME");
+        legend.AddEntry(&all, ("All tuples (overflow: " +
+            std::to_string(totals.bins[family][0][20]) + ")").c_str(), "l");
+        legend.AddEntry(&unique, ("Unique components (overflow: " +
+            std::to_string(totals.bins[family][1][20]) + ")").c_str(), "l");
+        legend.SetBorderSize(0);
+        legend.Draw();
+        std::vector<std::string> plotPolicy{
+            "No S1 PE threshold; finite S1 within 50 of BOTH S234 time endpoints, inclusive",
+            "Unique = shared-index OR corresponding-sector time #leq 25 connected components",
+            "Components are NOT independent track truth or S1 veto-efficiency denominators"};
+        if (family == 0) {
+            plotPolicy.push_back("noTrkQual: no geometry, fit, or track-quality cut");
+        } else {
+            const auto cut = [](const std::optional<double>& value) {
+                return value ? "#leq " + format5(*value) : std::string("off");
+            };
+            const std::string distance = selectionOptions.distanceMM
+                ? cut(selectionOptions.distanceMM) + " mm"
+                : hasExplicitTrackQualityCuts() ? "off" : "#leq 100 mm (default)";
+            plotPolicy.push_back(
+                "trkQual: filter S234 tuples BEFORE S1 association and merging; valid geometry required");
+            plotPolicy.push_back("Distance " + distance + "; free RMS " +
+                cut(selectionOptions.freeRMS) + "; delta RMS " + cut(selectionOptions.deltaRMS));
+            plotPolicy.push_back("Weighted #chi^{2}/ndof " +
+                cut(selectionOptions.spatialChi2NDoF) +
+                (selectionOptions.spatialChi2NDoF ? "; all three explicit long axes required" : ""));
+        }
+        plotNotes(plotPolicy);
+        canvas.Print((stem + ".pdf").c_str());
+        output.cd();
+        if (all.Write() <= 0 || unique.Write() <= 0 ||
+            binTree.Write() <= 0 || eventTree.Write() <= 0)
+            throw std::runtime_error("Cannot write " + stem);
+        csv.close(); eventsCSV.close(); notes.close();
+        if (!csv || !eventsCSV || !notes)
+            throw std::runtime_error("Cannot write S1234 text outputs");
+        output.Close();
+        gROOT->cd();
+    }
+}
+
 static void writeDenominatorComparison()
 {
     const std::string stem = plotPath("combinationComparison");
@@ -6655,6 +6939,7 @@ int main(int argc, char** argv)
         aggregateDiagnostics();
         aggregateCombinations();
         copyNoTrackQualityBaselines();
+        if (DO_S234) writeS1234Multiplicity();
         writeDenominatorComparison();
         const double diagnosticsSeconds =
             std::chrono::duration<double>(
