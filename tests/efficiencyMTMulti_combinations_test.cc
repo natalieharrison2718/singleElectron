@@ -5,6 +5,7 @@
 
 #include <TError.h>
 #include <TKey.h>
+#include <TLeaf.h>
 #include <set>
 #include <unistd.h>
 
@@ -237,8 +238,20 @@ struct Snapshot {
     std::array<std::array<double, 22>, 6> histograms{};
 };
 
-Snapshot runEvents(unsigned slots, bool reverse)
+Snapshot runEvents(unsigned slots, bool reverse, bool dataframe = false)
 {
+    auto input = events();
+    if (reverse) std::reverse(input.begin(), input.end());
+    std::unique_ptr<ROOT::RDataFrame> frame;
+    if (dataframe) {
+        if (slots > 1) ROOT::EnableImplicitMT(slots);
+        else if (ROOT::IsImplicitMTEnabled()) ROOT::DisableImplicitMT();
+        frame = std::make_unique<ROOT::RDataFrame>(input.size());
+        std::cout << "Synthetic RDataFrame requested slots=" << slots
+                  << ", actual slots=" << frame->GetNSlots() << '\n';
+        CHECK(slots == 1 ? frame->GetNSlots() == 1 : frame->GetNSlots() > 1);
+        slots = frame->GetNSlots();
+    }
     for (auto* mode : modes()) {
         static_cast<ResponseCounts&>(*mode) = ResponseCounts{};
         mode->tracksPerEvent->Reset();
@@ -248,15 +261,13 @@ Snapshot runEvents(unsigned slots, bool reverse)
     slotDiagnostics.resize(slots);
     combinationSlots.clear();
     combinationSlots.resize(slots);
-    auto input = events();
-    if (reverse) std::reverse(input.begin(), input.end());
     std::array<long long, 6> expected{}, expectedPass{};
     std::array<std::array<long long, 21>, 4> multiplicities{};
     std::vector<std::array<DenominatorStages, 2>> expectedStages(slots);
     std::array<long long, 2> mismatch{}, rawMismatch{}, matchedMismatch{};
     for (std::size_t i = 0; i < input.size(); ++i) {
         const auto& e = input[i];
-        efficiency(i % slots, e.number, e.run, e.subrun, e.hits);
+        if (!dataframe) efficiency(i % slots, e.number, e.run, e.subrun, e.hits);
         for (int m = 0; m < 6; ++m) {
             expected[m] += e.totals[m];
             if (e.passing) expectedPass[m] += e.totals[m];
@@ -273,16 +284,29 @@ Snapshot runEvents(unsigned slots, bool reverse)
             matchedMismatch[a] += stages[a].matched != stages[a].unique;
         }
     }
+    if (frame) {
+        frame->Define("event", [&](ULong64_t entry) { return input.at(entry).number; }, {"rdfentry_"})
+            .Define("run", [&](ULong64_t entry) { return input.at(entry).run; }, {"rdfentry_"})
+            .Define("subrun", [&](ULong64_t entry) { return input.at(entry).subrun; }, {"rdfentry_"})
+            .Define("crvcoincs", [&](ULong64_t entry) { return input.at(entry).hits; }, {"rdfentry_"})
+            .ForeachSlot(efficiency, {"event", "run", "subrun", "crvcoincs"});
+        frame.reset();
+        if (ROOT::IsImplicitMTEnabled()) ROOT::DisableImplicitMT();
+    }
     CHECK(totalEvents == input.size());
     std::array<long long, 2> foundMismatch{}, foundRawMismatch{}, foundMatchedMismatch{};
+    std::array<long long, 2> foundEvents{};
     for (unsigned s = 0; s < slots; ++s) {
         for (int a = 0; a < 2; ++a) {
             const auto& got = combinationSlots[s].totals[a];
             const auto& want = expectedStages[s][a];
-            CHECK(got.raw == want.raw && got.merged == want.merged &&
-                  got.unique == want.unique && got.matched == want.matched);
-            CHECK(combinationSlots[s].events[a] ==
-                  static_cast<long long>((input.size() + slots - 1 - s) / slots));
+            if (!dataframe) {
+                CHECK(got.raw == want.raw && got.merged == want.merged &&
+                      got.unique == want.unique && got.matched == want.matched);
+                CHECK(combinationSlots[s].events[a] ==
+                      static_cast<long long>((input.size() + slots - 1 - s) / slots));
+            }
+            foundEvents[a] += combinationSlots[s].events[a];
             foundMismatch[a] += combinationSlots[s].mismatches[a];
             foundRawMismatch[a] += combinationSlots[s].rawMergedMismatches[a];
             foundMatchedMismatch[a] += combinationSlots[s].matchedUniqueMismatches[a];
@@ -291,6 +315,7 @@ Snapshot runEvents(unsigned slots, bool reverse)
     CHECK(foundMismatch == mismatch);
     CHECK(foundRawMismatch == rawMismatch);
     CHECK(foundMatchedMismatch == matchedMismatch);
+    for (auto count : foundEvents) CHECK(count == static_cast<long long>(input.size()));
     // No debug files/trees exist: denominator bookkeeping must not need them.
     // Accumulate the legacy records without invoking unrelated fit diagnostics.
     for (const auto& slot : slotDiagnostics) {
@@ -339,6 +364,44 @@ void fileExists(const std::string& name)
     CHECK(std::filesystem::exists(plotPath(name)));
     if (std::filesystem::exists(plotPath(name)))
         CHECK(std::filesystem::file_size(plotPath(name)) > 0);
+}
+
+void testCount8CSV()
+{
+    const std::string selection = "Q_bin [10,20] \"quoted\"";
+    const std::string stem = plotPath("quoted_count8");
+    persistCount8(stem, {{selection, "combined_OR", 2, 3, true}});
+    std::ifstream csv(stem + "_8PECounts.csv");
+    std::string row;
+    CHECK(bool(std::getline(csv, row)));
+    CHECK(row == "selection,side,pe_threshold,passes,total,available,defined");
+    CHECK(bool(std::getline(csv, row)));
+    CHECK(row == "\"Q_bin [10,20] \"\"quoted\"\"\",\"combined_OR\",8,2,3,1,1");
+    CHECK(!std::getline(csv, row));
+    TFile root((stem + "_8PECounts.root").c_str());
+    CHECK(!root.IsZombie());
+    auto* tree = root.Get<TTree>("counts8PE");
+    CHECK(tree && tree->GetEntries() == 1);
+    if (!tree) return;
+    std::string* savedSelection = nullptr;
+    std::string* savedSide = nullptr;
+    Long64_t passes = 0, total = 0;
+    Int_t threshold = 0;
+    Bool_t available = false, defined = false;
+    tree->SetBranchAddress("selection", &savedSelection);
+    tree->SetBranchAddress("side", &savedSide);
+    tree->SetBranchAddress("peThreshold", &threshold);
+    tree->SetBranchAddress("passes", &passes);
+    tree->SetBranchAddress("total", &total);
+    tree->SetBranchAddress("available", &available);
+    tree->SetBranchAddress("defined", &defined);
+    tree->GetEntry(0);
+    CHECK(savedSelection && *savedSelection == selection);
+    CHECK(savedSide && *savedSide == "combined_OR");
+    CHECK(threshold == 8 && passes == 2 && total == 3 && available && defined);
+    tree->ResetBranchAddresses();
+    delete savedSelection;
+    delete savedSide;
 }
 
 void testDenominatorOutputs()
@@ -573,6 +636,58 @@ void testAnnotationEdges()
     }
     empty.tracksPerEvent = nullptr;
 }
+
+void testModernDiagnosticPlots()
+{
+    static_cast<ResponseCounts&>(modeS23) = ResponseCounts{};
+    static_cast<ResponseCounts&>(modeS234) = ResponseCounts{};
+    s234Stability = S234Stability{};
+    for (auto& slot : slotDiagnostics) {
+        for (auto& record : slot.s23) record.failure.reset();
+        for (auto& record : slot.s234) record.failure.reset();
+    }
+    aggregateDiagnostics();
+    CHECK(s234Stability.reference.retained > 0);
+    CHECK(modeS234.totalCandidates > 0);
+    writeS234Stability();
+    writeS234TrackQuality();
+    writeS234LineFitQuality();
+    writeS234VetoEfficiencyVsQ();
+    writeS234TimeConsistency();
+    const std::array<std::pair<const char*, const char*>, 6> outputs{{
+        {"S234_distanceStability", "distanceStability"},
+        {"S234_trackQualityEfficiency", "trackQualityCounts"},
+        {"S234_lineFitQuality", "lineFitQuality"},
+        {"S234_vetoEfficiencyVsQ", "vetoEfficiencyCounts"},
+        {"S234_timeConsistency", "timeConsistency"},
+        {"S234_timingComparison", "timingCandidates"}}};
+    for (const auto& [stem, name] : outputs) {
+        for (const char* suffix : {".pdf", ".csv", ".root"})
+            fileExists(std::string(stem) + suffix);
+        TFile root(plotPath(std::string(stem) + ".root").c_str());
+        auto* tree = root.Get<TTree>(name);
+        CHECK(tree && tree->GetEntries() > 0);
+    }
+    for (const char* stem : {"S234_distanceStability", "S234_lineFitQuality",
+                            "S234_vetoEfficiencyVsQ", "S234_timeConsistency"}) {
+        fileExists(std::string(stem) + "_8PECounts.csv");
+        fileExists(std::string(stem) + "_8PECounts.root");
+        TFile root(plotPath(std::string(stem) + "_8PECounts.root").c_str());
+        auto* tree = root.Get<TTree>("counts8PE");
+        CHECK(tree && tree->GetEntries() > 0);
+        if (tree) {
+            for (const char* name : {"selection", "side", "peThreshold",
+                                    "passes", "total", "available", "defined"})
+                CHECK(tree->GetBranch(name));
+        }
+    }
+    fileExists("S234_spaceVsFixedSpeedTiming.pdf");
+    fileExists("S234_spaceVsTimeConsistency.pdf");
+    makeS1Plots();
+    for (const char* name : {"sector1PEs.pdf", "sector1SidePEsPerLayer.pdf",
+                             "s1SidePEsCoinc.pdf"})
+        fileExists(name);
+}
 }
 
 int main()
@@ -580,11 +695,12 @@ int main()
     gROOT->SetBatch(true);
     TH1::AddDirectory(false);
     const auto oldHandler = SetErrorHandler(rootMessages);
-    const auto output = std::filesystem::current_path() /
-        (".efficiency_combinations_test_" + std::to_string(getpid()));
+    const auto output = std::filesystem::temp_directory_path() /
+        ("efficiency_combinations_test_" + std::to_string(getpid()));
     std::filesystem::create_directories(output);
     selectionOptions.outputDir = output.string();
     initializeThresholds();
+    testCount8CSV();
     testEnumerationAndMerging();
     testResponseCounts();
     initializeS1Histograms();
@@ -605,9 +721,15 @@ int main()
     const int canvases = gROOT->GetListOfCanvases()->GetSize();
     const auto first = runEvents(1, false);
     const auto second = runEvents(3, true);
+    const auto dataframeSingle = runEvents(1, false, true);
+    const auto dataframeMulti = runEvents(3, true, true);
     for (int m = 0; m < 6; ++m) {
         sameResponse(first.responses[m], second.responses[m]);
         CHECK(first.histograms[m] == second.histograms[m]);
+        sameResponse(first.responses[m], dataframeSingle.responses[m]);
+        sameResponse(first.responses[m], dataframeMulti.responses[m]);
+        CHECK(first.histograms[m] == dataframeSingle.histograms[m]);
+        CHECK(first.histograms[m] == dataframeMulti.histograms[m]);
     }
     testDenominatorOutputs();
     for (auto* mode : combinationModes()) {
@@ -619,9 +741,11 @@ int main()
     testOverlay(modeS234Merged, modeS234All, "S234_timeOnly");
     testOverlay(modeS234, modeS234AllNominal, "S234_nominal");
     testAnnotationEdges();
+    testModernDiagnosticPlots();
     CHECK(gROOT->GetListOfCanvases()->GetSize() == canvases);
     for (auto* mode : modes()) mode->tracksPerEvent = nullptr;
     slotDiagnostics.clear();
+    s234Stability = S234Stability{};
     owned.clear();
     std::filesystem::remove_all(output);
     SetErrorHandler(oldHandler);

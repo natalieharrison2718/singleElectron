@@ -2089,7 +2089,7 @@ static void persistCount8(const std::string& stem, const std::vector<PlotCount8>
         total = row.total;
         available = row.available;
         defined = available && total > 0;
-        csv << selection << ',' << side << ",8,";
+        csv << quotedCSVField(selection) << ',' << quotedCSVField(side) << ",8,";
         if (available) csv << passes; else csv << "NA";
         csv << ',' << total << ',' << available << ',' << defined << '\n';
         if (tree.Fill() < 0) throw std::runtime_error("Cannot fill 8 PE count tree");

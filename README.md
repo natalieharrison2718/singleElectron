@@ -264,15 +264,21 @@ Example (ROOT and CLHEP development environment required):
 ```bash
 cd /home/runner/work/singleElectron/singleElectron
 g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
-    src/efficiencyMTMulti.cc $(root-config --libs) -lROOTDataFrame \
+    src/efficiencyMTMulti.cc $(root-config --libs) -lROOTDataFrame -lCLHEP \
     -o /tmp/efficiencyMTMulti
 # Run from a directory containing ntuples125026.txt, listing your ROOT input files:
 /tmp/efficiencyMTMulti
 g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
     tests/efficiencyMTMulti_combinations_test.cc $(root-config --libs) \
-    -lROOTDataFrame -o /tmp/efficiency_combinations_test
+    -lROOTDataFrame -lCLHEP -o /tmp/efficiency_combinations_test
 /tmp/efficiency_combinations_test
 ```
+
+The synthetic regression covers tuple/component counting, transitive merging,
+nominal/invalid geometry, inclusive timing and distance boundaries, S1 response
+and pass/fail reconciliation, zero/overflow multiplicities, sorted event deltas,
+slot/thread-count invariance, output tree schemas, and plot generation including
+missing-8-PE/empty-population cases. It needs no production ntuples.
 
 `main()` remains argument-free: the existing argument-parser and weighted-fit
 helpers are preserved but are **not** newly integrated by this change. No
