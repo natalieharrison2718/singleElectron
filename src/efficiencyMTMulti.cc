@@ -34,6 +34,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "mu2e_namespace.hh"
@@ -357,10 +358,7 @@ Float_t tMaxTimeDiffS1 = MAX_TIME_DIFF_S1;
 Float_t tMaxTimeDiffS234 = MAX_TIME_DIFF_S234;
 Double_t tNominalDistanceMMConfig = NOMINAL_S234_DISTANCE_MM;
 
-struct AnalysisMode {
-    std::string prefix;
-    std::string description;
-
+struct ResponseCounts {
     long long totalCandidates = 0;
 
     Counts passCombined{};
@@ -375,6 +373,12 @@ struct AnalysisMode {
     // 1 = side0, 2 = side1. Layers are 0-based.
     std::array<std::array<Counts, 3>, N_LAYERS> passLayer{};
     std::array<Counts, 3> passAtLeastOne{};
+};
+
+struct AnalysisMode : ResponseCounts {
+    std::string prefix;
+    std::string description;
+    bool aggregateOnly = false;
 
     TH1D* tracksPerEvent = nullptr;
 
@@ -382,13 +386,17 @@ struct AnalysisMode {
     TTree* debugTree = nullptr;
     std::ofstream debugText;
 
-    AnalysisMode(const char* p, const char* d)
-        : prefix(p), description(d)
+    AnalysisMode(const char* p, const char* d, bool aggregate = false)
+        : prefix(p), description(d), aggregateOnly(aggregate)
     {}
 };
 
 AnalysisMode modeS23("S23", "S2/S3");
 AnalysisMode modeS234("S234", "S2/S3/S4 (unambiguous, valid, nominal distance cut)");
+AnalysisMode modeS23All("S23_allCombinations", "S23 all time-compatible pairs", true);
+AnalysisMode modeS234All("S234_allCombinations", "S234 all time-compatible triplets (no quality cuts)", true);
+AnalysisMode modeS234AllNominal("S234_allCombinations_nominal", "S234 all triplets (valid distance <=100 mm)", true);
+AnalysisMode modeS234Merged("S234_mergedTimeOnly", "S234 merged components (no quality cuts)", true);
 
 // ==========================
 // CANDIDATE BUILDING
@@ -403,7 +411,7 @@ struct Candidate {
 
 static bool withinTimeWindow(float a, float b, float window)
 {
-    return std::fabs(a - b) <= window;
+    return std::isfinite(a) && std::isfinite(b) && std::fabs(a - b) <= window;
 }
 
 static std::vector<std::vector<int>>
@@ -526,7 +534,7 @@ mergeCoincidences(const std::vector<Coincidence<N>>& coincidences,
     return candidates;
 }
 
-static std::vector<Candidate> buildCandidatesS23(const Hits& hits)
+static std::vector<Coincidence<2>> enumerateS23(const Hits& hits)
 {
     std::vector<int> s2, s3;
 
@@ -548,10 +556,10 @@ static std::vector<Candidate> buildCandidatesS23(const Hits& hits)
         }
     }
 
-    return mergeCoincidences(pairs, MAX_TIME_DIFF_S2S3);
+    return pairs;
 }
 
-static std::vector<Candidate> buildCandidatesS234(const Hits& hits)
+static std::vector<Coincidence<3>> enumerateS234(const Hits& hits)
 {
     std::vector<int> s2, s3, s4;
 
@@ -574,6 +582,8 @@ static std::vector<Candidate> buildCandidatesS234(const Hits& hits)
 
             for (const int i4 : s4) {
                 const float t4 = hits[i4].time;
+                // std::min/max can hide a NaN in the third argument.
+                if (!std::isfinite(t4)) continue;
                 const float tMin = std::min({t2, t3, t4});
                 const float tMax = std::max({t2, t3, t4});
 
@@ -584,7 +594,27 @@ static std::vector<Candidate> buildCandidatesS234(const Hits& hits)
         }
     }
 
-    return mergeCoincidences(triplets, MAX_TIME_DIFF_S234);
+    return triplets;
+}
+
+static std::vector<Candidate> buildCandidatesS23(const Hits& hits)
+{
+    return mergeCoincidences(enumerateS23(hits), MAX_TIME_DIFF_S2S3);
+}
+
+static std::vector<Candidate> buildCandidatesS234(const Hits& hits)
+{
+    return mergeCoincidences(enumerateS234(hits), MAX_TIME_DIFF_S234);
+}
+
+template <std::size_t N>
+static Candidate tupleCandidate(const Coincidence<N>& tuple)
+{
+    Candidate candidate{{tuple.indices[0]}, {tuple.indices[1]}, {},
+                        *std::min_element(tuple.times.begin(), tuple.times.end()),
+                        *std::max_element(tuple.times.begin(), tuple.times.end())};
+    if constexpr (N == 3) candidate.s4Indices = {tuple.indices[2]};
+    return candidate;
 }
 
 static bool isUnambiguousS234(const Candidate& candidate)
@@ -1253,6 +1283,8 @@ static CandidateResponse evaluateCandidate(
     response.s1Coincidences = static_cast<long long>(cache.size());
 
     for (const auto& hit : cache) {
+        if (!std::isfinite(hit.time) || !std::isfinite(candidate.tMin) ||
+            !std::isfinite(candidate.tMax)) continue;
         // Same time selection as the original implementation.
         if (std::fabs(hit.time - candidate.tMin) > MAX_TIME_DIFF_S1) {
             continue;
@@ -1393,6 +1425,52 @@ struct SlotDiagnostics {
 
 std::vector<SlotDiagnostics> slotDiagnostics;
 
+struct DenominatorStages {
+    long long raw = 0, merged = 0, unique = 0, matched = 0;
+
+    void add(const DenominatorStages& other)
+    {
+        raw += other.raw;
+        merged += other.merged;
+        unique += other.unique;
+        matched += other.matched;
+    }
+    bool differs() const
+    {
+        return raw != merged || merged != unique || matched != unique || raw != matched;
+    }
+};
+
+struct DenominatorEvent {
+    int run, subrun, event, analysis;
+    DenominatorStages counts;
+};
+
+struct CombinationSlot {
+    // S23 raw, S234 raw, S234 nominal all, S234 merged before quality.
+    std::array<ResponseCounts, 4> responses{};
+    // Visible bins 0..19 and overflow; one entry for every event, including zero.
+    std::array<std::array<long long, 21>, 4> multiplicity{};
+    std::array<DenominatorStages, 2> totals{};
+    std::array<long long, 2> events{}, mismatches{}, rawMergedMismatches{}, matchedUniqueMismatches{};
+    std::vector<DenominatorEvent> differences;
+};
+
+std::vector<CombinationSlot> combinationSlots;
+
+static void recordDenominators(CombinationSlot& slot, int run, int subrun, int event,
+                               int analysis, const DenominatorStages& counts)
+{
+    slot.totals[analysis].add(counts);
+    ++slot.events[analysis];
+    slot.rawMergedMismatches[analysis] += counts.raw != counts.merged;
+    slot.matchedUniqueMismatches[analysis] += counts.matched != counts.unique;
+    if (counts.differs()) {
+        ++slot.mismatches[analysis];
+        slot.differences.push_back({run, subrun, event, analysis, counts});
+    }
+}
+
 static void captureFailure(CandidateDiagnostic& record,
                            const Candidate& candidate, const Hits& hits)
 {
@@ -1428,7 +1506,7 @@ static void initializeMode(AnalysisMode& mode)
 {
     mode.tracksPerEvent = new TH1D(
         ("hTracksPerEvent" + mode.prefix).c_str(),
-        ("Unique " + mode.description +
+        (mode.description +
          " Candidates per Event;N_{cand};Events").c_str(),
         20, -0.5, 19.5);
     if (&mode == &modeS234) {
@@ -1438,7 +1516,7 @@ static void initializeMode(AnalysisMode& mode)
              " mm;N_{selected candidates};Events").c_str());
     }
 
-    if (!WRITE_DEBUG_FAILS) return;
+    if (!WRITE_DEBUG_FAILS || mode.aggregateOnly) return;
 
     const std::string stem = plotPath("ineffEvents_" + mode.prefix);
     mode.debugText.open(stem + ".txt");
@@ -1610,14 +1688,12 @@ static void dumpFailures(
 // ==========================
 // DEFERRED DIAGNOSTIC AGGREGATION
 // ==========================
-static void processCandidates(
-    AnalysisMode& mode,
-    const CandidateDiagnostic& record)
+static void accumulateResponse(ResponseCounts& mode, const CandidateResponse& response)
 {
     ++mode.totalCandidates;
     for (int i = 0; i < N_KEYS; ++i) {
-        const bool pass0 = record.response.side0 >= keyList[i];
-        const bool pass1 = record.response.side1 >= keyList[i];
+        const bool pass0 = response.side0 >= keyList[i];
+        const bool pass1 = response.side1 >= keyList[i];
         mode.passSide0[i] += pass0;
         mode.passSide1[i] += pass1;
         mode.passCombined[i] += pass0 || pass1;
@@ -1626,19 +1702,24 @@ static void processCandidates(
         mode.failCombined[i] += !(pass0 || pass1);
 
         for (int layer = 0; layer < N_LAYERS; ++layer) {
-            const bool layer0 = layerSidePasses(record.response, layer, 0, keyList[i]);
-            const bool layer1 = layerSidePasses(record.response, layer, 1, keyList[i]);
+            const bool layer0 = layerSidePasses(response, layer, 0, keyList[i]);
+            const bool layer1 = layerSidePasses(response, layer, 1, keyList[i]);
             mode.passLayer[layer][0][i] += layer0 || layer1;
             mode.passLayer[layer][1][i] += layer0;
             mode.passLayer[layer][2][i] += layer1;
         }
-        const bool any0 = atLeastOneLayerPasses(record.response, 0, keyList[i]);
-        const bool any1 = atLeastOneLayerPasses(record.response, 1, keyList[i]);
+        const bool any0 = atLeastOneLayerPasses(response, 0, keyList[i]);
+        const bool any1 = atLeastOneLayerPasses(response, 1, keyList[i]);
         mode.passAtLeastOne[0][i] += any0 || any1;
         mode.passAtLeastOne[1][i] += any0;
         mode.passAtLeastOne[2][i] += any1;
     }
 
+}
+
+static void processCandidates(AnalysisMode& mode, const CandidateDiagnostic& record)
+{
+    accumulateResponse(mode, record.response);
     dumpFailures(mode, record);
 }
 
@@ -1833,14 +1914,50 @@ static void efficiency(
     auto& records = slotDiagnostics.at(slot);
     std::size_t selectedS234 = 0;
 
-    if (DO_S23) candidatesS23 = buildCandidatesS23(recoHits);
-    if (DO_S234) builtS234 = buildCandidatesS234(recoHits);
-
     // Exactly one cache, shared by both analyses for this event.
     const auto cache = buildS1Cache(recoHits);
+    auto& combinations = combinationSlots.at(slot);
+    std::array<long long, 4> eventMultiplicity{};
+    if (DO_S23) {
+        const auto pairs = enumerateS23(recoHits);
+        candidatesS23 = mergeCoincidences(pairs, MAX_TIME_DIFF_S2S3);
+        for (const auto& pair : pairs)
+            accumulateResponse(combinations.responses[0],
+                               evaluateCandidate(tupleCandidate(pair), cache));
+        eventMultiplicity[0] = static_cast<long long>(pairs.size());
+        const auto merged = static_cast<long long>(candidatesS23.size());
+        recordDenominators(combinations, run, subrun, event, 0,
+                           {eventMultiplicity[0], merged, merged, eventMultiplicity[0]});
+    }
     if (DO_S234) {
+        const auto triplets = enumerateS234(recoHits);
+        builtS234 = mergeCoincidences(triplets, MAX_TIME_DIFF_S234);
+        for (const auto& triplet : triplets) {
+            const auto candidate = tupleCandidate(triplet);
+            const auto response = evaluateCandidate(candidate, cache);
+            accumulateResponse(combinations.responses[1], response);
+            // No ambiguity/fit requirement on raw tuples. Nominal matching only
+            // needs the same finite infinite-line distance as selectS234.
+            const double distance = s234ResidualMM(candidate, recoHits);
+            if (std::isfinite(distance) && distance >= 0.0 &&
+                distance <= NOMINAL_S234_DISTANCE_MM) {
+                accumulateResponse(combinations.responses[2], response);
+                ++eventMultiplicity[2];
+            }
+        }
+        for (const auto& candidate : builtS234)
+            accumulateResponse(combinations.responses[3], evaluateCandidate(candidate, cache));
+        eventMultiplicity[1] = static_cast<long long>(triplets.size());
+        eventMultiplicity[3] = static_cast<long long>(builtS234.size());
         selectedS234 = selectS234(builtS234, recoHits, cache, run, subrun, event,
                                  records.s234);
+        recordDenominators(combinations, run, subrun, event, 1,
+                           {eventMultiplicity[1], eventMultiplicity[3],
+                            static_cast<long long>(selectedS234), eventMultiplicity[2]});
+    }
+    for (std::size_t mode = 0; mode < eventMultiplicity.size(); ++mode) {
+        if ((mode == 0 && !DO_S23) || (mode != 0 && !DO_S234)) continue;
+        ++combinations.multiplicity[mode][std::min(eventMultiplicity[mode], 20LL)];
     }
 
     {
@@ -1868,6 +1985,154 @@ static void efficiency(
 // ==========================
 // SUMMARIES AND PLOTS
 // ==========================
+static int annotation8Index()
+{
+    const auto found = std::find(keyList.begin(), keyList.end(), 8);
+    return found == keyList.end() ? -1 : static_cast<int>(found - keyList.begin());
+}
+
+static std::string quotedCSVField(const std::string& value)
+{
+    std::string escaped = "\"";
+    for (const char character : value) {
+        if (character == '"') escaped += '"';
+        escaped += character;
+    }
+    return escaped + '"';
+}
+
+static std::string count8Label(const std::string& label, long long passes,
+                              long long denominator, bool available = true)
+{
+    return label + ": N_{pass}(8 PE)/D = " +
+        (available ? std::to_string(passes) : "NA") + "/" +
+        std::to_string(denominator) +
+        (!available || denominator <= 0 ? " (NA)" : "");
+}
+
+static std::string count8Label(const std::string& label, const Counts& passes,
+                              long long denominator)
+{
+    const int index = annotation8Index();
+    return count8Label(label, index >= 0 ? passes[index] : 0, denominator, index >= 0);
+}
+
+// DrawLatex returns pad-owned copies, not references to this stack object.
+static void plotNotes(const std::vector<std::string>& lines)
+{
+    gPad->SetTopMargin(std::max(0.25, 0.08 + 0.045 * lines.size()));
+    TLatex text;
+    text.SetNDC();
+    text.SetTextFont(42);
+    text.SetTextSize(0.028);
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        text.DrawLatex(0.11, 0.94 - 0.043 * i, lines[i].c_str());
+    }
+}
+
+static void histogramNotes(TH1& histogram,
+                           const std::vector<std::string>& extra = {})
+{
+    histogram.SetStats(false);
+    std::vector<std::string> lines{
+        "S1 N_{pass}(8 PE)/D: N/A (histogram only)",
+        "Entries = " + std::to_string(static_cast<long long>(histogram.GetEntries())) +
+        "; processed events = " + std::to_string(totalEvents.load())};
+    lines.insert(lines.end(), extra.begin(), extra.end());
+    plotNotes(lines);
+}
+
+struct PlotCount8 {
+    std::string selection, side;
+    long long passes, total;
+    bool available;
+};
+
+static void appendCount8(std::vector<PlotCount8>& rows, const std::string& selection,
+                         const StabilityCounts& counts)
+{
+    const int index = annotation8Index();
+    const std::array<const char*, 3> sides{"combined_OR", "side0", "side1"};
+    for (int side = 0; side < 3; ++side) {
+        const bool available = index >= 0 && (side == 0 || MIN_PE_THRESHOLD == 8);
+        const long long passes = !available ? -1 : side == 0
+            ? counts.outcomes[index][static_cast<std::size_t>(S1Outcome::pass)]
+            : counts.pass[side];
+        rows.push_back({selection, sides[side], passes, counts.retained, available});
+    }
+}
+
+static void persistCount8(const std::string& stem, const std::vector<PlotCount8>& rows)
+{
+    std::ofstream csv(stem + "_8PECounts.csv");
+    if (!csv) throw std::runtime_error("Cannot open 8 PE count CSV: " + stem);
+    csv << "selection,side,pe_threshold,passes,total,available,defined\n";
+    TFile output((stem + "_8PECounts.root").c_str(), "RECREATE");
+    if (output.IsZombie()) throw std::runtime_error("Cannot open 8 PE count ROOT: " + stem);
+    TTree tree("counts8PE", "Integer counts; passes=-1 when unavailable; defined requires D>0");
+    tree.SetDirectory(nullptr);
+    std::string selection, side;
+    Long64_t passes = 0, total = 0;
+    Int_t threshold = 8;
+    Bool_t available = false, defined = false;
+    tree.Branch("selection", &selection);
+    tree.Branch("side", &side);
+    tree.Branch("peThreshold", &threshold, "peThreshold/I");
+    tree.Branch("passes", &passes, "passes/L");
+    tree.Branch("total", &total, "total/L");
+    tree.Branch("available", &available, "available/O");
+    tree.Branch("defined", &defined, "defined/O");
+    for (const auto& row : rows) {
+        selection = row.selection;
+        side = row.side;
+        passes = row.passes;
+        total = row.total;
+        available = row.available;
+        defined = available && total > 0;
+        csv << selection << ',' << side << ",8,";
+        if (available) csv << passes; else csv << "NA";
+        csv << ',' << total << ',' << available << ',' << defined << '\n';
+        if (tree.Fill() < 0) throw std::runtime_error("Cannot fill 8 PE count tree");
+    }
+    csv.close();
+    if (!csv || tree.Write() <= 0) throw std::runtime_error("Cannot write 8 PE counts");
+    output.Close();
+    gROOT->cd();
+}
+
+static std::vector<std::string> count8Table(const std::vector<PlotCount8>& rows)
+{
+    std::vector<std::string> lines;
+    for (const auto& row : rows) {
+        lines.push_back(count8Label(row.selection + " / " + row.side,
+                                   row.passes, row.total, row.available));
+    }
+    return lines;
+}
+
+// Tables are additional pages in the same PDF, so every varying denominator is
+// visible without squeezing dozens of cut/bin counts into the response panel.
+static void saveWithCountTable(TCanvas& canvas, const std::string& filename,
+                               const std::vector<std::string>& lines)
+{
+    canvas.Print((filename + "[").c_str());
+    canvas.Print(filename.c_str());
+    constexpr std::size_t perPage = 22;
+    for (std::size_t begin = 0; begin < lines.size(); begin += perPage) {
+        TCanvas table("cCount8Table", "", 1200, 900);
+        TLatex text;
+        text.SetNDC();
+        text.SetTextFont(42);
+        text.SetTextSize(0.026);
+        text.DrawLatex(0.05, 0.95, "Integer counts (candidates, not independent events)");
+        for (std::size_t i = begin; i < std::min(begin + perPage, lines.size()); ++i) {
+            text.DrawLatex(0.05, 0.89 - 0.037 * (i - begin), lines[i].c_str());
+        }
+        table.Print(filename.c_str());
+    }
+    canvas.Print((filename + "]").c_str());
+}
+
 static void printSummary(const AnalysisMode& mode)
 {
     const double denominator =
@@ -1897,7 +2162,7 @@ static void printSummary(const AnalysisMode& mode)
                   << mode.failCombined[i] << "\n\n";
     }
 
-    std::cout << "Total unique " << mode.description
+    std::cout << "Total " << mode.description
               << " candidates: " << mode.totalCandidates << '\n';
 }
 
@@ -1965,6 +2230,11 @@ static void makeEfficiencyPlot(const AnalysisMode& mode)
     legend.AddEntry(&side1, "Side 1", "lep");
     legend.Draw();
 
+    plotNotes({count8Label("Combined", mode.passCombined, mode.totalCandidates),
+               count8Label("Side 0", mode.passSide0, mode.totalCandidates),
+               count8Label("Side 1", mode.passSide1, mode.totalCandidates),
+               "S1 response: #geq" + std::to_string(MIN_LAYERS) + " of " +
+               std::to_string(N_LAYERS) + " layers in one coincidence"});
     canvas.SaveAs(plotPath(prefix + "_thresholdEff.pdf").c_str());
 }
 
@@ -2017,18 +2287,72 @@ static void makeFailurePlot(const AnalysisMode& mode)
     side0.Draw("P SAME");
     side1.Draw("P SAME");
 
-    TLegend legend(0.65, 0.72, 0.9, 0.9);
+    TLegend legend(0.65, 0.5, 0.9, 0.68);
     legend.AddEntry(&combined, "Combined", "lep");
     legend.AddEntry(&side0, "Side 0", "lep");
     legend.AddEntry(&side1, "Side 1", "lep");
     legend.Draw();
 
+    plotNotes({count8Label("Combined", mode.passCombined, mode.totalCandidates),
+               count8Label("Side 0", mode.passSide0, mode.totalCandidates),
+               count8Label("Side 1", mode.passSide1, mode.totalCandidates),
+               "Graph shows N_{fail}; annotations explicitly show N_{pass}"});
     canvas.SaveAs(
         plotPath(mode.prefix + "_thresholdFailedEvents.pdf").c_str());
 }
 
 static void makeTracksPlot(const AnalysisMode& mode)
 {
+    const std::string stem = plotPath("uniqueTracksPerEvent_" + mode.prefix);
+    const std::string analysis = mode.prefix.substr(0, mode.prefix.find('_'));
+    std::ofstream csv(stem + ".csv");
+    if (!csv) throw std::runtime_error("Cannot open track multiplicity CSV: " + stem);
+    csv << "analysis,mode,policy,bin_index,lower_multiplicity,upper_multiplicity,"
+           "is_underflow,is_overflow,events,total_events,total_candidates\n"
+        << std::setprecision(17);
+    TFile output((stem + ".root").c_str(), "RECREATE");
+    if (output.IsZombie()) throw std::runtime_error("Cannot open track multiplicity ROOT: " + stem);
+    TTree bins("trackMultiplicity", "Integer event counts including underflow and overflow");
+    bins.SetDirectory(nullptr);
+    std::string analysisName = analysis, modeName = mode.prefix, policy = mode.description;
+    Int_t binIndex = 0;
+    Double_t lowerMultiplicity = 0, upperMultiplicity = 0;
+    Bool_t underflow = false, overflow = false;
+    Long64_t events = 0, totalEventCount = static_cast<Long64_t>(mode.tracksPerEvent->GetEntries());
+    Long64_t candidates = mode.totalCandidates;
+    bins.Branch("analysis", &analysisName);
+    bins.Branch("mode", &modeName);
+    bins.Branch("policy", &policy);
+    bins.Branch("binIndex", &binIndex, "binIndex/I");
+    bins.Branch("lowerMultiplicity", &lowerMultiplicity, "lowerMultiplicity/D");
+    bins.Branch("upperMultiplicity", &upperMultiplicity, "upperMultiplicity/D");
+    bins.Branch("isUnderflow", &underflow, "isUnderflow/O");
+    bins.Branch("isOverflow", &overflow, "isOverflow/O");
+    bins.Branch("events", &events, "events/L");
+    bins.Branch("totalEvents", &totalEventCount, "totalEvents/L");
+    bins.Branch("totalCandidates", &candidates, "totalCandidates/L");
+    const int binCount = mode.tracksPerEvent->GetNbinsX();
+    for (binIndex = 0; binIndex <= binCount + 1; ++binIndex) {
+        underflow = binIndex == 0;
+        overflow = binIndex == binCount + 1;
+        lowerMultiplicity = underflow ? -std::numeric_limits<double>::infinity()
+            : mode.tracksPerEvent->GetXaxis()->GetBinLowEdge(binIndex);
+        upperMultiplicity = overflow ? std::numeric_limits<double>::infinity()
+            : mode.tracksPerEvent->GetXaxis()->GetBinUpEdge(binIndex);
+        events = static_cast<Long64_t>(mode.tracksPerEvent->GetBinContent(binIndex));
+        csv << analysis << ',' << mode.prefix << ',' << quotedCSVField(mode.description) << ','
+            << binIndex << ',' << lowerMultiplicity << ',' << upperMultiplicity << ','
+            << underflow << ',' << overflow << ',' << events << ',' << totalEventCount
+            << ',' << candidates << '\n';
+        if (bins.Fill() < 0) throw std::runtime_error("Cannot fill track multiplicity tree");
+    }
+    csv.close();
+    if (!csv || bins.Write() <= 0 || mode.tracksPerEvent->Write() <= 0) {
+        throw std::runtime_error("Cannot write track multiplicity counts: " + stem);
+    }
+    output.Close();
+    gROOT->cd();
+
     TCanvas canvas(
         ("cTracksPerEvent" + mode.prefix).c_str(), "", 800, 600);
 
@@ -2036,8 +2360,16 @@ static void makeTracksPlot(const AnalysisMode& mode)
     mode.tracksPerEvent->SetLineColor(kBlack);
     mode.tracksPerEvent->Draw("HIST");
 
-    canvas.SaveAs(
-        plotPath("uniqueTracksPerEvent_" + mode.prefix + ".pdf").c_str());
+    std::vector<std::string> labels{
+        "Candidates = " + std::to_string(mode.totalCandidates) +
+        "; overflow events = " +
+        std::to_string(static_cast<Long64_t>(mode.tracksPerEvent->GetBinContent(binCount + 1)))};
+    if (annotation8Index() >= 0 && mode.totalCandidates > 0) {
+        labels.push_back(count8Label("Candidate response reference (combined)",
+                                    mode.passCombined, mode.totalCandidates));
+    }
+    histogramNotes(*mode.tracksPerEvent, labels);
+    canvas.SaveAs((stem + ".pdf").c_str());
 }
 
 static void makeS1Plots()
@@ -2049,6 +2381,7 @@ static void makeS1Plots()
         TCanvas canvas("cS1PEs", "", 800, 600);
         canvas.SetLogy();
         hS1PEs->Draw();
+        histogramNotes(*hS1PEs);
         canvas.SaveAs(plotPath("sector1PEs.pdf").c_str());
     }
 
@@ -2059,11 +2392,13 @@ static void makeS1Plots()
         canvas.cd(1);
         gPad->SetLogy();
         hS1SidePEs->Draw();
+        histogramNotes(*hS1SidePEs);
 
         canvas.cd(2);
         gPad->SetLogy();
         hS1SidePEsZoom->GetXaxis()->SetRangeUser(0, 50);
         hS1SidePEsZoom->Draw();
+        histogramNotes(*hS1SidePEsZoom);
 
         canvas.SaveAs(
             plotPath("sector1SidePEsPerLayer.pdf").c_str());
@@ -2087,9 +2422,12 @@ static void makeS1Plots()
 
             side0->Draw();
             side1->Draw("SAME");
+            histogramNotes(*side0, {"Layer " + std::to_string(layer + 1) +
+                "; side 1 entries = " +
+                std::to_string(static_cast<long long>(side1->GetEntries())) + " (side 0 above)"});
 
             auto legend =
-                std::make_unique<TLegend>(0.65, 0.75, 0.9, 0.9);
+                std::make_unique<TLegend>(0.65, 0.58, 0.9, 0.72);
             legend->AddEntry(side0, "Side 0", "l");
             legend->AddEntry(side1, "Side 1", "l");
             legend->Draw();
@@ -2108,6 +2446,9 @@ static void makeS1Plots()
 
             zoom0->Draw();
             zoom1->Draw("SAME");
+            histogramNotes(*zoom0, {"Layer " + std::to_string(layer + 1) +
+                "; side 1 entries = " +
+                std::to_string(static_cast<long long>(zoom1->GetEntries())) + " (side 0 above)"});
         }
 
         canvas.SaveAs(plotPath("s1SidePEsCoinc.pdf").c_str());
@@ -2295,7 +2636,7 @@ static void drawInefficiencyPad(
 {
     gPad->SetLogy();
     gPad->SetGridy();
-    gPad->SetTopMargin(0.3);
+    gPad->SetTopMargin(0.4);
     const double xMin = keyList.front() - STEP_PE;
     const double xMax = keyList.back() + STEP_PE;
     gPad->DrawFrame(xMin, range.first, xMax, range.second, title.c_str());
@@ -2304,13 +2645,11 @@ static void drawInefficiencyPad(
         latex.SetNDC();
         latex.SetTextSize(0.04);
         latex.DrawLatex(0.15, 0.4, "No candidates: N_{cand} = 0, inefficiency undefined (NA)");
-        return;
     }
-    auto legend = std::make_unique<TLegend>(0.1, 0.71, 0.95, 0.92);
-    legend->SetNColumns(2);
+    auto legend = std::make_unique<TLegend>(0.1, 0.61, 0.96, 0.94);
     legend->SetBorderSize(0);
     legend->SetFillStyle(0);
-    legend->SetTextSize(0.03);
+    legend->SetTextSize(0.027);
     for (const auto& [entry, style] : entries) {
         auto measured = std::make_unique<TGraphAsymmErrors>();
         auto limits = std::make_unique<TGraph>();
@@ -2325,7 +2664,8 @@ static void drawInefficiencyPad(
         limits->SetMarkerColor(style.color);
         if (measured->GetN() > 0) measured->Draw("P SAME");
         if (limits->GetN() > 0) limits->Draw("P SAME");
-        legend->AddEntry(measured.get(), entry->label.c_str(), "lep");
+        const auto label = count8Label(entry->label, *entry->pass, mode.totalCandidates);
+        legend->AddEntry(measured.get(), label.c_str(), "lep");
         keep.push_back(std::move(measured));
         keep.push_back(std::move(limits));
     }
@@ -2436,7 +2776,8 @@ static void writeInefficiency(const AnalysisMode& mode)
     if (!csv || !notes) throw std::runtime_error("Cannot open " + stem + " outputs");
     csv << "mode,selection_type,required_layers,layer_index,side,pe_threshold,total,passes,"
            "failures,efficiency,inefficiency,inefficiency_cp68_lower,inefficiency_cp68_upper,"
-           "efficiency_cp68_lower,efficiency_cp68_upper,plotted_as\n" << std::setprecision(17);
+           "efficiency_cp68_lower,efficiency_cp68_upper,plotted_as,analysis,policy\n"
+        << std::setprecision(17);
 
     TFile output((stem + ".root").c_str(), "RECREATE");
     if (output.IsZombie()) throw std::runtime_error("Cannot open " + stem + ".root");
@@ -2446,11 +2787,15 @@ static void writeInefficiency(const AnalysisMode& mode)
                 "layerIndex 0-based, -1 = not a fixed layer").c_str());
     tree.SetDirectory(nullptr);
     std::string modeName = mode.prefix, selectionType, side;
+    std::string analysis = mode.prefix.substr(0, mode.prefix.find('_')), policy = mode.description;
     Int_t requiredLayers = 0, layerIndex = -1, sideIndex = 0, peThreshold = 0;
     Long64_t totalCount = total, passes = 0, failures = 0;
     Double_t efficiency = 0, inefficiencyValue = 0, lower = 0, upper = 0;
+    Double_t efficiencyLower = 0, efficiencyUpper = 0;
     Double_t confidence = INEFFICIENCY_CL;
     tree.Branch("mode", &modeName);
+    tree.Branch("analysis", &analysis);
+    tree.Branch("policy", &policy);
     tree.Branch("selectionType", &selectionType);
     tree.Branch("requiredLayers", &requiredLayers, "requiredLayers/I");
     tree.Branch("layerIndex", &layerIndex, "layerIndex/I");
@@ -2461,6 +2806,8 @@ static void writeInefficiency(const AnalysisMode& mode)
     tree.Branch("passes", &passes, "passes/L");
     tree.Branch("failures", &failures, "failures/L");
     tree.Branch("efficiency", &efficiency, "efficiency/D");
+    tree.Branch("efficiencyLower", &efficiencyLower, "efficiencyLower/D");
+    tree.Branch("efficiencyUpper", &efficiencyUpper, "efficiencyUpper/D");
     tree.Branch("inefficiency", &inefficiencyValue, "inefficiency/D");
     tree.Branch("inefficiencyLower", &lower, "inefficiencyLower/D");
     tree.Branch("inefficiencyUpper", &upper, "inefficiencyUpper/D");
@@ -2485,13 +2832,16 @@ static void writeInefficiency(const AnalysisMode& mode)
             inefficiencyValue = point.inefficiency;
             lower = point.lower;
             upper = point.upper;
+            efficiencyLower = 1.0 - upper;
+            efficiencyUpper = 1.0 - lower;
             const char* plotted = total <= 0 ? "omitted_no_candidates"
                                 : point.failures == 0 ? "upper_limit" : "measured";
             csv << mode.prefix << ',' << selectionType << ',' << requiredLayers << ',';
             if (layerIndex >= 0) csv << layerIndex; else csv << "NA";
             csv << ',' << side << ',' << peThreshold << ',' << total << ',' << passes << ','
                 << failures << ',' << efficiency << ',' << inefficiencyValue << ',' << lower << ','
-                << upper << ',' << 1.0 - upper << ',' << 1.0 - lower << ',' << plotted << '\n';
+                << upper << ',' << efficiencyLower << ',' << efficiencyUpper << ',' << plotted
+                << ',' << analysis << ',' << quotedCSVField(policy) << '\n';
 
 	    if (tree.Fill() < 0) {
                 throw std::runtime_error("Cannot fill inefficiency tree");
@@ -2750,6 +3100,14 @@ static void writeS234S1Diagnostics(const S234Stability& results)
 static void writeS234Stability()
 {
     const auto& results = s234Stability;
+    std::vector<PlotCount8> annotationCounts;
+    appendCount8(annotationCounts, "No distance cut reference", results.reference);
+    for (std::size_t i = 0; i < results.scan.size(); ++i) {
+        appendCount8(annotationCounts, "distance <= " +
+            std::to_string(static_cast<int>(S234_DISTANCE_SCAN_MM[i])) + " mm",
+            results.scan[i]);
+    }
+    persistCount8(plotPath("S234_distanceStability"), annotationCounts);
 
     long long bandTotal = 0;
     std::array<long long, 3> bandPass{};
@@ -2949,14 +3307,27 @@ static void writeS234Stability()
     legend.AddEntry(&efficiencyGraphs[0], "Combined (side0 OR side1)", "lp");
     legend.AddEntry(&efficiencyGraphs[1], "Side 0", "lp");
     legend.AddEntry(&efficiencyGraphs[2], "Side 1", "lp");
-    legend.AddEntry(&referenceGraph, "No distance cut: combined reference", "l");
+    if (referenceGraph.GetN() > 0) {
+        legend.AddEntry(&referenceGraph, "No distance cut: combined reference", "l");
+    }
     legend.Draw();
+    plotNotes({"8 PE: per-cut, per-side N_{pass}/D on following count pages",
+               "D = candidates retained by that distance cut; reference labeled separately"});
     canvas.cd(2);
     gPad->DrawFrame(0.0, 0.0, S234_DISTANCE_SCAN_MM.back() * 1.05, 1.05,
                    "Valid unambiguous reference only (empty reference: NaN);"
                    "Maximum distance (mm);Retained / no-cut reference");
     if (fractionGraph.GetN() > 0) fractionGraph.Draw("LP SAME");
-    canvas.SaveAs(plotPath("S234_distanceStability.pdf").c_str());
+    plotNotes({"S1 N_{pass}(8 PE)/D: N/A for retained-fraction curve",
+               "Actual retained/reference counts on following pages"});
+    auto table = count8Table(annotationCounts);
+    for (std::size_t i = 0; i < results.scan.size(); ++i) {
+        table.push_back("distance <= " + std::to_string(static_cast<int>(S234_DISTANCE_SCAN_MM[i])) +
+            " mm: retained/reference = " + std::to_string(results.scan[i].retained) + "/" +
+            std::to_string(results.reference.retained) +
+            (results.reference.retained <= 0 ? " (NA)" : ""));
+    }
+    saveWithCountTable(canvas, plotPath("S234_distanceStability.pdf"), table);
 }
 
 // Track-quality acceptance of the S234 reference sample, independent of S1.
@@ -3074,6 +3445,27 @@ static void writeS234TrackQuality()
     TFile output(plotPath("S234_trackQualityEfficiency.root").c_str(), "RECREATE");
     if (output.IsZombie()) throw std::runtime_error("Cannot open S234 track-quality ROOT output");
     output.cd();
+    TTree countsTree("trackQualityCounts", "Integer counts underlying track-quality acceptance");
+    countsTree.SetDirectory(nullptr);
+    Double_t countCut = 0;
+    Long64_t countPassed = 0, countTotal = quality.total;
+    Bool_t countNominal = false;
+    countsTree.Branch("residualCutMM", &countCut, "residualCutMM/D");
+    countsTree.Branch("passes", &countPassed, "passes/L");
+    countsTree.Branch("total", &countTotal, "total/L");
+    countsTree.Branch("isNominal", &countNominal, "isNominal/O");
+    for (const auto& point : scanPoints) {
+        countCut = point.cutMM;
+        countPassed = point.passed;
+        countNominal = countCut == NOMINAL_S234_DISTANCE_MM;
+        if (countsTree.Fill() < 0) throw std::runtime_error("Cannot fill track-quality counts");
+    }
+    countCut = nominal.cutMM;
+    countPassed = nominal.passed;
+    countNominal = true;
+    if (countsTree.Fill() < 0 || countsTree.Write() <= 0) {
+        throw std::runtime_error("Cannot write track-quality counts");
+    }
     if (graph.Write() <= 0 || nominalGraph.Write() <= 0) {
         throw std::runtime_error("Cannot write S234 track-quality graphs");
     }
@@ -3095,13 +3487,32 @@ static void writeS234TrackQuality()
     legend.AddEntry(&graph, "Passed / valid unambiguous S234", "lp");
     legend.AddEntry(&nominalGraph, "Nominal residual cut", "p");
     legend.Draw();
-    canvas.SaveAs(plotPath("S234_trackQualityEfficiency.pdf").c_str());
+    plotNotes({"S1 N_{pass}(8 PE)/D: N/A (track-quality acceptance, no S1 requirement)",
+               "Track-quality pass/D counts for every cut on following pages"});
+    std::vector<std::string> table{
+        "S1 N_{pass}(8 PE)/D: N/A (track-quality acceptance, no S1 requirement)"};
+    for (const auto& point : scanPoints) {
+        table.push_back("distance <= " + std::to_string(static_cast<int>(point.cutMM)) +
+            " mm: track-quality pass/D = " + std::to_string(point.passed) + "/" +
+            std::to_string(quality.total) + (quality.total <= 0 ? " (NA)" : ""));
+    }
+    table.push_back("Nominal cut: track-quality pass/D = " + std::to_string(nominal.passed) +
+        "/" + std::to_string(quality.total) + (quality.total <= 0 ? " (NA)" : ""));
+    saveWithCountTable(canvas, plotPath("S234_trackQualityEfficiency.pdf"), table);
 }
 
 // Independent of the nominal residual selection; all output is post-loop.
 static void writeS234LineFitQuality()
 {
     const auto& results = s234Stability;
+    std::vector<PlotCount8> annotationCounts;
+    appendCount8(annotationCounts, "No-cut reference", results.reference);
+    for (std::size_t i = 0; i < results.lineFitScan.size(); ++i) {
+        appendCount8(annotationCounts, "Q <= " +
+            std::to_string(static_cast<int>(S234_LINE_FIT_Q_SCAN_MM2[i])) + " mm2",
+            results.lineFitScan[i]);
+    }
+    persistCount8(plotPath("S234_lineFitQuality"), annotationCounts);
     StabilityCounts bandSum, cumulative;
     for (const auto& band : results.lineFitBands) {
         validateS1Outcomes(band);
@@ -3243,13 +3654,23 @@ static void writeS234LineFitQuality()
     for (std::size_t s = 0; s < sides.size(); ++s) {
         legend.AddEntry(&efficiencyGraphs[s], sides[s], "lp");
     }
-    legend.AddEntry(&referenceLine, "No-cut combined reference", "l");
+    if (reference > 0) legend.AddEntry(&referenceLine, "No-cut combined reference", "l");
     legend.Draw();
+    plotNotes({"8 PE: per-cut, per-side N_{pass}/D on following count pages",
+               "D = candidates retained by that Q cut; reference labeled separately"});
     canvas.cd(2);
     gPad->SetLogx();
     gPad->DrawFrame(xMin, 0.0, xMax, 1.05, fractionGraph.GetTitle());
     if (fractionGraph.GetN() > 0) fractionGraph.Draw("LP SAME");
-    canvas.SaveAs(plotPath("S234_lineFitQuality.pdf").c_str());
+    plotNotes({"S1 N_{pass}(8 PE)/D: N/A for retained-fraction curve",
+               "Actual retained/reference counts on following pages"});
+    auto table = count8Table(annotationCounts);
+    for (std::size_t i = 0; i < results.lineFitScan.size(); ++i) {
+        table.push_back("Q <= " + std::to_string(static_cast<int>(S234_LINE_FIT_Q_SCAN_MM2[i])) +
+            " mm2: retained/reference = " + std::to_string(results.lineFitScan[i].retained) +
+            "/" + std::to_string(reference) + (reference <= 0 ? " (NA)" : ""));
+    }
+    saveWithCountTable(canvas, plotPath("S234_lineFitQuality.pdf"), table);
     std::cout << "\nS234 line-fit Q scan: " << plotPath("S234_lineFitQuality.txt") << '\n';
 }
 
@@ -3457,6 +3878,8 @@ static void writeS234TimingComparison()
         comparison.cd(p + 1);
         gPad->SetLogz();
         groups[p].comparison->Draw("COLZ");
+        histogramNotes(*groups[p].comparison,
+            {"Partition candidates = " + std::to_string(groups[p].retained)});
     }
     comparison.SaveAs(plotPath("S234_timingComparison.pdf").c_str());
     TCanvas cross("cS234FixedSpeedCross", "", 1400, 1200);
@@ -3465,6 +3888,8 @@ static void writeS234TimingComparison()
         cross.cd(i + 1);
         gPad->SetLogz();
         crossPlots[i]->Draw("COLZ");
+        histogramNotes(*crossPlots[i],
+            {"Geometry reference candidates = " + std::to_string(reference)});
     }
     cross.SaveAs(plotPath("S234_spaceVsFixedSpeedTiming.pdf").c_str());
 }
@@ -3473,6 +3898,14 @@ static void writeS234TimeConsistency()
 {
     auto& results = s234Stability;
     const auto reference = results.reference.retained;
+    std::vector<PlotCount8> annotationCounts;
+    appendCount8(annotationCounts, "No-cut reference", results.reference);
+    for (std::size_t i = 0; i < results.timeScan.size(); ++i) {
+        std::ostringstream label;
+        label << "RMS <= " << S234_TIME_RMS_SCAN[i];
+        appendCount8(annotationCounts, label.str(), results.timeScan[i]);
+    }
+    persistCount8(plotPath("S234_timeConsistency"), annotationCounts);
     StabilityCounts bandSum, cumulative, orderSum;
     for (const auto& band : results.timeBands) {
         validateS1Outcomes(band);
@@ -3689,29 +4122,45 @@ static void writeS234TimeConsistency()
         for (std::size_t s = 0; s < sides.size(); ++s) {
             legend.AddEntry(&efficiencyGraphs[s], sides[s], "lp");
         }
-        legend.AddEntry(&referenceLine, "No-cut combined reference", "l");
+        if (reference > 0) legend.AddEntry(&referenceLine, "No-cut combined reference", "l");
         legend.Draw();
+        plotNotes({"8 PE: per-cut, per-side N_{pass}/D on following count pages",
+                   "D = candidates retained by that RMS cut; reference labeled separately"});
         canvas.cd(2);
         gPad->DrawFrame(xMin, 0.0, xMax, 1.05, fractionGraph.GetTitle());
         if (fractionGraph.GetN() > 0) fractionGraph.Draw("LP SAME");
+        plotNotes({"S1 N_{pass}(8 PE)/D: N/A for retained-fraction curve",
+                   "Actual retained/reference counts on following pages"});
         canvas.cd(3);
         gPad->SetLogy();
         results.hTimeRMS->SetLineColor(kBlack);
         results.hTimeRMS->Draw("HIST");
+        histogramNotes(*results.hTimeRMS);
         canvas.cd(4);
         gPad->SetLogy();
         results.hInverseBetaEff->SetLineColor(kBlack);
         results.hInverseBetaEff->Draw("HIST");
-        canvas.SaveAs(plotPath("S234_timeConsistency.pdf").c_str());
+        histogramNotes(*results.hInverseBetaEff);
+        auto table = count8Table(annotationCounts);
+        for (std::size_t i = 0; i < results.timeScan.size(); ++i) {
+            std::ostringstream label;
+            label << "RMS <= " << S234_TIME_RMS_SCAN[i] << ": retained/reference = "
+                  << results.timeScan[i].retained << '/' << reference
+                  << (reference <= 0 ? " (NA)" : "");
+            table.push_back(label.str());
+        }
+        saveWithCountTable(canvas, plotPath("S234_timeConsistency.pdf"), table);
 
         TCanvas spaceTime("cS234SpaceTime", "", 1400, 600);
         spaceTime.Divide(2, 1);
         spaceTime.cd(1);
         gPad->SetLogz();
         results.hTimeRMSVsResidual->Draw("COLZ");
+        histogramNotes(*results.hTimeRMSVsResidual);
         spaceTime.cd(2);
         gPad->SetLogz();
         results.hTimeRMSVsLog10Q->Draw("COLZ");
+        histogramNotes(*results.hTimeRMSVsLog10Q);
         spaceTime.SaveAs(plotPath("S234_spaceVsTimeConsistency.pdf").c_str());
     }
     // Release after the canvases are gone and before static destruction.
@@ -3729,6 +4178,20 @@ static void writeS234VetoEfficiencyVsQ()
 {
     const auto& results = s234Stability;
     const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<PlotCount8> annotationCounts;
+    appendCount8(annotationCounts, "No-cut reference (not a Q-bin)", results.reference);
+    for (std::size_t bin = 0; bin < results.lineFitBands.size(); ++bin) {
+        std::ostringstream label;
+        label << "Q " << (bin == 0 ? "[" : "(")
+              << (bin == 0 ? 0.0 : S234_LINE_FIT_Q_SCAN_MM2[bin - 1]) << ',';
+        if (bin < S234_LINE_FIT_Q_SCAN_MM2.size()) {
+            label << S234_LINE_FIT_Q_SCAN_MM2[bin] << ']';
+        } else {
+            label << "inf) (overflow, not plotted)";
+        }
+        appendCount8(annotationCounts, label.str(), results.lineFitBands[bin]);
+    }
+    persistCount8(plotPath("S234_vetoEfficiencyVsQ"), annotationCounts);
 
     // Reconcile all finite-Q bands, including the overflow band.
     long long validQCount = 0;
@@ -3842,6 +4305,30 @@ static void writeS234VetoEfficiencyVsQ()
         throw std::runtime_error("Cannot open " + stem + ".root");
     }
     output.cd();
+    TTree countTree("vetoEfficiencyCounts", "Integer counts for all disjoint Q bins, including overflow");
+    countTree.SetDirectory(nullptr);
+    Int_t countBin = 0, countSide = 0, countThreshold = MIN_PE_THRESHOLD;
+    Double_t countLower = 0, countUpper = 0;
+    Long64_t countTotal = 0, countPasses = 0;
+    countTree.Branch("binIndex", &countBin, "binIndex/I");
+    countTree.Branch("sideIndex", &countSide, "sideIndex/I");
+    countTree.Branch("peThreshold", &countThreshold, "peThreshold/I");
+    countTree.Branch("qLowerMM2", &countLower, "qLowerMM2/D");
+    countTree.Branch("qUpperMM2", &countUpper, "qUpperMM2/D");
+    countTree.Branch("total", &countTotal, "total/L");
+    countTree.Branch("passes", &countPasses, "passes/L");
+    for (std::size_t bin = 0; bin < results.lineFitBands.size(); ++bin) {
+        countBin = static_cast<int>(bin);
+        countLower = bin == 0 ? 0.0 : S234_LINE_FIT_Q_SCAN_MM2[bin - 1];
+        countUpper = bin < S234_LINE_FIT_Q_SCAN_MM2.size()
+            ? S234_LINE_FIT_Q_SCAN_MM2[bin] : std::numeric_limits<double>::infinity();
+        countTotal = results.lineFitBands[bin].retained;
+        for (countSide = 0; countSide < 3; ++countSide) {
+            countPasses = results.lineFitBands[bin].pass[countSide];
+            if (countTree.Fill() < 0) throw std::runtime_error("Cannot fill Q-bin counts");
+        }
+    }
+    if (countTree.Write() <= 0) throw std::runtime_error("Cannot write Q-bin counts");
     for (auto& graph : graphs) {
         if (graph.Write() <= 0) {
             throw std::runtime_error(
@@ -3878,7 +4365,9 @@ static void writeS234VetoEfficiencyVsQ()
     }
     legend.Draw();
 
-    canvas.SaveAs((stem + ".pdf").c_str());
+    plotNotes({"8 PE: each bin and side has its own N_{pass}/D on following count pages",
+               "D = candidates in that disjoint Q bin; reference is not a bin"});
+    saveWithCountTable(canvas, stem + ".pdf", count8Table(annotationCounts));
 
     std::cout
         << "\nQ-binned veto efficiency: " << stem << ".{pdf,root,csv}\n"
@@ -3895,6 +4384,300 @@ static void writeS234VetoEfficiencyVsQ()
 // ==========================
 // MAIN
 // ==========================
+static void mergeResponseCounts(ResponseCounts& target, const ResponseCounts& source)
+{
+    target.totalCandidates += source.totalCandidates;
+    const auto add = [](Counts& a, const Counts& b) {
+        for (int i = 0; i < N_KEYS; ++i) a[i] += b[i];
+    };
+    add(target.passCombined, source.passCombined);
+    add(target.passSide0, source.passSide0);
+    add(target.passSide1, source.passSide1);
+    add(target.failCombined, source.failCombined);
+    add(target.failSide0, source.failSide0);
+    add(target.failSide1, source.failSide1);
+    for (int side = 0; side < 3; ++side) {
+        add(target.passAtLeastOne[side], source.passAtLeastOne[side]);
+        for (int layer = 0; layer < N_LAYERS; ++layer)
+            add(target.passLayer[layer][side], source.passLayer[layer][side]);
+    }
+}
+
+static std::array<AnalysisMode*, 4> combinationModes()
+{
+    return {&modeS23All, &modeS234All, &modeS234AllNominal, &modeS234Merged};
+}
+
+static void aggregateCombinations()
+{
+    const auto modes = combinationModes();
+    std::array<long long, 4> eventTotals{};
+    for (const auto& slot : combinationSlots) {
+        for (std::size_t i = 0; i < modes.size(); ++i) {
+            if ((i == 0 && !DO_S23) || (i != 0 && !DO_S234)) continue;
+            mergeResponseCounts(*modes[i], slot.responses[i]);
+            for (int bin = 0; bin <= 20; ++bin) {
+                // Weighted Fill preserves event counts, including zero/overflow.
+                if (slot.multiplicity[i][bin])
+                    modes[i]->tracksPerEvent->Fill(bin, slot.multiplicity[i][bin]);
+                eventTotals[i] += slot.multiplicity[i][bin];
+            }
+        }
+    }
+    for (std::size_t i = 0; i < modes.size(); ++i) {
+        if (modes[i]->tracksPerEvent) modes[i]->tracksPerEvent->SetEntries(eventTotals[i]);
+    }
+}
+
+static void writeDenominatorComparison()
+{
+    const std::string stem = plotPath("combinationComparison");
+    std::ofstream csv(stem + ".csv"), summary(stem + ".txt");
+    TFile output((stem + ".root").c_str(), "RECREATE");
+    if (!csv || !summary || output.IsZombie())
+        throw std::runtime_error("Cannot open denominator comparison outputs");
+    TTree tree("denominatorComparison", "Sparse mismatching events, independent of S1 and debug flags");
+    tree.SetDirectory(nullptr);
+    std::string analysis, policy;
+    Int_t run = 0, subrun = 0, event = 0;
+    Long64_t raw = 0, merged = 0, unique = 0, matched = 0;
+    Long64_t rawMinusMerged = 0, mergedMinusUnique = 0, matchedMinusUnique = 0;
+    tree.Branch("run", &run);
+    tree.Branch("subrun", &subrun);
+    tree.Branch("event", &event);
+    tree.Branch("analysis", &analysis);
+    tree.Branch("policy", &policy);
+    tree.Branch("allCombinations", &raw);
+    tree.Branch("mergedComponents", &merged);
+    tree.Branch("finalUnique", &unique);
+    tree.Branch("matchedAllCombinations", &matched);
+    tree.Branch("rawMinusMerged", &rawMinusMerged);
+    tree.Branch("mergedMinusUnique", &mergedMinusUnique);
+    tree.Branch("matchedMinusUnique", &matchedMinusUnique);
+    const char* columns = "analysis,policy,raw_all,merged_components,final_unique,matched_all,"
+                          "raw_minus_merged,merged_minus_unique,matched_minus_unique";
+    csv << "run,subrun,event," << columns << '\n';
+    std::vector<DenominatorEvent> rows;
+    std::array<DenominatorStages, 2> totals{}, deltaSums{};
+    std::array<long long, 2> events{}, mismatches{}, rawMismatch{}, nominalMismatch{};
+    for (auto& slot : combinationSlots) {
+        for (int a = 0; a < 2; ++a) {
+            totals[a].add(slot.totals[a]);
+            events[a] += slot.events[a];
+            mismatches[a] += slot.mismatches[a];
+            rawMismatch[a] += slot.rawMergedMismatches[a];
+            nominalMismatch[a] += slot.matchedUniqueMismatches[a];
+        }
+        rows.insert(rows.end(), slot.differences.begin(), slot.differences.end());
+        std::vector<DenominatorEvent>().swap(slot.differences);
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.run, a.subrun, a.event, a.analysis, a.counts.raw, a.counts.merged,
+                        a.counts.unique, a.counts.matched) <
+               std::tie(b.run, b.subrun, b.event, b.analysis, b.counts.raw, b.counts.merged,
+                        b.counts.unique, b.counts.matched);
+    });
+    const auto load = [&](int a, const DenominatorStages& counts) {
+        analysis = a == 0 ? "S23" : "S234";
+        policy = a == 0 ? "time_only" : "time_only_and_valid_distance_le100";
+        raw = counts.raw; merged = counts.merged;
+        unique = counts.unique; matched = counts.matched;
+        rawMinusMerged = raw - merged;
+        mergedMinusUnique = merged - unique;
+        matchedMinusUnique = matched - unique;
+    };
+    const auto writeCounts = [&](std::ostream& stream) {
+        stream << analysis << ',' << policy << ',' << raw << ',' << merged << ','
+               << unique << ',' << matched << ',' << rawMinusMerged << ','
+               << mergedMinusUnique << ',' << matchedMinusUnique;
+    };
+    for (const auto& row : rows) {
+        run = row.run; subrun = row.subrun; event = row.event;
+        load(row.analysis, row.counts);
+        if (tree.Fill() < 0) throw std::runtime_error("Cannot fill denominatorComparison");
+        csv << run << ',' << subrun << ',' << event << ',';
+        writeCounts(csv);
+        csv << '\n';
+        deltaSums[row.analysis].raw += rawMinusMerged;
+        deltaSums[row.analysis].merged += mergedMinusUnique;
+        deltaSums[row.analysis].matched += matchedMinusUnique;
+        std::cout << "Denominator mismatch RUN " << run << ", SUBRUN " << subrun
+                  << ", EVENT " << event << " [" << analysis << "]: all=" << raw
+                  << ", merged=" << merged << ", final unique=" << unique
+                  << ", matched all=" << matched << '\n';
+    }
+    TTree sums("denominatorTotals", "All-event sums, including omitted equal-count events");
+    sums.SetDirectory(nullptr);
+    Long64_t eventCount = 0, mismatchCount = 0, rawMismatchCount = 0, nominalMismatchCount = 0;
+    sums.Branch("analysis", &analysis);
+    sums.Branch("policy", &policy);
+    sums.Branch("events", &eventCount);
+    sums.Branch("mismatchingEvents", &mismatchCount);
+    sums.Branch("rawMergedMismatchingEvents", &rawMismatchCount);
+    sums.Branch("matchedUniqueMismatchingEvents", &nominalMismatchCount);
+    sums.Branch("allCombinations", &raw);
+    sums.Branch("mergedComponents", &merged);
+    sums.Branch("finalUnique", &unique);
+    sums.Branch("matchedAllCombinations", &matched);
+    sums.Branch("rawMinusMerged", &rawMinusMerged);
+    sums.Branch("mergedMinusUnique", &mergedMinusUnique);
+    sums.Branch("matchedMinusUnique", &matchedMinusUnique);
+    std::ofstream totalsCSV(stem + "_totals.csv");
+    if (!totalsCSV) throw std::runtime_error("Cannot open denominator totals CSV");
+    totalsCSV << "events,mismatching_events,raw_merged_mismatching_events,"
+                 "matched_unique_mismatching_events," << columns << '\n';
+    summary << "Unique means connected merged components, NOT at most one candidate/event.\n"
+               "Raw/time-only comparison: tuple counting versus transitive shared-index OR "
+               "corresponding-sector close-time components, no quality cuts on either.\n"
+               "S23 accepts all components: final_unique=merged_components and matched_all=raw_all "
+               "(no extra quality stage). S234 final unique additionally rejects ambiguous "
+               "components, invalid coordinates/degenerate S2-S4 lines and distance >100 mm.\n"
+               "S234 matched all: each tuple tested for the same valid distance <=100 mm; "
+               "ambiguity rejection applies only to merged components. Thus nominal differences "
+               "are not solely deduplication. Raw all never requires geometry/fit validity.\n"
+               "S1 never defines a denominator. Counts below require running the input analysis.\n";
+    std::cout << "Denominator policies: time-only all tuples versus connected merged components; "
+                 "S23 final unique=merged and matched all=raw (no extra quality cuts). "
+                 "S234 final unique also requires unambiguity "
+                 "and valid distance <=100 mm; nominal all applies the same distance per tuple "
+                 "without component ambiguity rejection. Nominal differences are not only merging.\n";
+    for (int a = 0; a < 2; ++a) {
+        if ((a == 0 && !DO_S23) || (a == 1 && !DO_S234)) continue;
+        load(a, totals[a]);
+        const auto& all = a == 0 ? modeS23All : modeS234All;
+        const auto& finalMode = a == 0 ? modeS23 : modeS234;
+        const auto& mergedMode = a == 0 ? modeS23 : modeS234Merged;
+        const auto& matchedMode = a == 0 ? modeS23All : modeS234AllNominal;
+        if (raw != all.totalCandidates || unique != finalMode.totalCandidates ||
+            merged != mergedMode.totalCandidates || matched != matchedMode.totalCandidates ||
+            rawMinusMerged != deltaSums[a].raw ||
+            mergedMinusUnique != deltaSums[a].merged ||
+            matchedMinusUnique != deltaSums[a].matched)
+            throw std::runtime_error("Event and aggregate denominator accounting disagrees");
+        eventCount = events[a]; mismatchCount = mismatches[a];
+        rawMismatchCount = rawMismatch[a]; nominalMismatchCount = nominalMismatch[a];
+        if (sums.Fill() < 0) throw std::runtime_error("Cannot fill denominatorTotals");
+        totalsCSV << eventCount << ',' << mismatchCount << ',' << rawMismatchCount << ','
+                  << nominalMismatchCount << ',';
+        writeCounts(totalsCSV);
+        totalsCSV << '\n';
+        std::ostringstream text;
+        text << analysis << ": events=" << eventCount << ", any-stage mismatches=" << mismatchCount
+             << "; raw all=" << raw << ", merged=" << merged << ", final unique=" << unique
+             << ", matched all=" << matched << "; raw-minus-merged=" << rawMinusMerged
+             << " (" << rawMismatchCount << " events), merged-minus-final=" << mergedMinusUnique
+             << ", matched-minus-final=" << matchedMinusUnique << " (" << nominalMismatchCount
+             << " events)\n";
+        summary << text.str();
+        std::cout << text.str();
+    }
+    output.cd();
+    if (tree.Write() <= 0 || sums.Write() <= 0)
+        throw std::runtime_error("Cannot write denominator comparison trees");
+    csv.close();
+    totalsCSV.close();
+    summary.close();
+    if (!csv || !totalsCSV || !summary)
+        throw std::runtime_error("Cannot write denominator comparison text outputs");
+    output.Close();
+    gROOT->cd();
+    combinationSlots.clear();
+}
+
+static void writeCombinationOverlay(const AnalysisMode& unique, const AnalysisMode& all,
+                                    const std::string& tag, const std::string& policy)
+{
+    const std::string stem = plotPath(tag + "_combinationComparison");
+    TFile output((stem + ".root").c_str(), "RECREATE");
+    std::ofstream csv(stem + ".csv");
+    if (output.IsZombie() || !csv) throw std::runtime_error("Cannot open " + stem);
+    csv << "mode,policy,side,pe_threshold,total,passes,failures,efficiency,efficiency_lower,efficiency_upper\n"
+        << std::setprecision(17);
+    TTree counts("comparisonResponse", "Plotted integer counts and pointwise CP efficiency intervals");
+    counts.SetDirectory(nullptr);
+    std::string modeName, policyName = policy, sideName;
+    Int_t threshold = 0;
+    Long64_t denominator = 0, passes = 0, failures = 0;
+    Double_t efficiencyValue = 0, lower = 0, upper = 0;
+    counts.Branch("mode", &modeName);
+    counts.Branch("policy", &policyName);
+    counts.Branch("side", &sideName);
+    counts.Branch("peThreshold", &threshold);
+    counts.Branch("total", &denominator);
+    counts.Branch("passes", &passes);
+    counts.Branch("failures", &failures);
+    counts.Branch("efficiency", &efficiencyValue);
+    counts.Branch("efficiencyLower", &lower);
+    counts.Branch("efficiencyUpper", &upper);
+    std::array<std::array<TGraphAsymmErrors, 2>, 3> graphs;
+    // Primitives outlive the canvas, which must be destroyed first.
+    std::array<TLegend, 3> legends;
+    TCanvas canvas((tag + "_comparison").c_str(), "", 1500, 850);
+    canvas.Divide(3, 1);
+    const auto index8 = std::find(keyList.begin(), keyList.end(), 8);
+    for (int side = 0; side < 3; ++side) {
+        canvas.cd(side + 1);
+        auto& frame = *gPad->DrawFrame(MIN_PE_THRESHOLD, 0, MAX_PE_THRESHOLD, 1.05);
+        frame.SetTitle((tag + ": " + RESPONSE_SIDE_NAMES[side] +
+                        ";S1 PE threshold (PE);Efficiency (" +
+                        atLeastLabel(MIN_LAYERS) + ")").c_str());
+        auto& legend = legends[side];
+        legend.SetX1NDC(0.12); legend.SetX2NDC(0.89);
+        legend.SetY1NDC(0.72); legend.SetY2NDC(0.89);
+        legend.SetTextSize(0.025); legend.SetBorderSize(0); legend.SetFillStyle(0);
+        for (int m = 0; m < 2; ++m) {
+            const auto& mode = m == 0 ? unique : all;
+            const Counts& pass = side == 0 ? mode.passCombined :
+                                 side == 1 ? mode.passSide0 : mode.passSide1;
+            auto& graph = graphs[side][m];
+            modeName = mode.prefix;
+            sideName = RESPONSE_SIDE_NAMES[side];
+            for (int i = 0; i < N_KEYS; ++i) {
+                const auto point = inefficiencyPoint(mode.totalCandidates, pass[i]);
+                threshold = keyList[i]; denominator = mode.totalCandidates;
+                passes = point.passes; failures = point.failures;
+                efficiencyValue = point.efficiency;
+                lower = 1.0 - point.upper; upper = 1.0 - point.lower;
+                if (counts.Fill() < 0) throw std::runtime_error("Cannot fill comparisonResponse");
+                csv << mode.prefix << ',' << policy << ',' << RESPONSE_SIDE_NAMES[side]
+                    << ',' << keyList[i] << ',' << mode.totalCandidates << ',' << point.passes
+                    << ',' << point.failures << ',' << point.efficiency << ','
+                    << 1.0 - point.upper << ',' << 1.0 - point.lower << '\n';
+                if (mode.totalCandidates <= 0) continue;
+                const int p = graph.GetN();
+                graph.SetPoint(p, keyList[i], point.efficiency);
+                graph.SetPointError(p, 0, 0, point.upper - point.inefficiency,
+                                    point.inefficiency - point.lower);
+            }
+            graph.SetName((mode.prefix + "_" + RESPONSE_SIDE_NAMES[side]).c_str());
+            graph.SetLineColor(m == 0 ? kBlue : kRed);
+            graph.SetMarkerColor(m == 0 ? kBlue : kRed);
+            graph.SetMarkerStyle(m == 0 ? 20 : 24);
+            graph.Draw("LP SAME");
+            std::ostringstream label;
+            label << mode.prefix << ": Npass(8)/D=";
+            if (index8 == keyList.end() || mode.totalCandidates <= 0) label << "NA";
+            else label << pass[index8 - keyList.begin()] << '/' << mode.totalCandidates;
+            legend.AddEntry(&graph, label.str().c_str(), "lp");
+            output.cd();
+            if (graph.Write() <= 0) throw std::runtime_error("Cannot write comparison graph");
+        }
+        legend.Draw();
+        TLatex text;
+        text.SetNDC(); text.SetTextSize(0.025);
+        text.DrawLatex(0.12, 0.67, policy.c_str());
+        text.DrawLatex(0.12, 0.63, ("#DeltaD (all - components) = " +
+                       std::to_string(all.totalCandidates - unique.totalCandidates)).c_str());
+    }
+    canvas.SaveAs((stem + ".pdf").c_str());
+    output.cd();
+    if (counts.Write() <= 0) throw std::runtime_error("Cannot write comparisonResponse");
+    csv.close();
+    if (!csv) throw std::runtime_error("Cannot write " + stem + ".csv");
+    output.Close();
+    gROOT->cd();
+}
+
 // Define EFFICIENCY_V5_NO_MAIN to include this file in synthetic tests.
 #ifndef EFFICIENCY_V5_NO_MAIN
 int main()
@@ -3955,9 +4738,14 @@ int main()
 
         if (DO_S23) initializeMode(modeS23);
         if (DO_S234) initializeMode(modeS234);
+        for (auto* mode : combinationModes()) {
+            if ((mode == &modeS23All && DO_S23) || (mode != &modeS23All && DO_S234))
+                initializeMode(*mode);
+        }
 
         ROOT::RDataFrame dataFrame(chain);
         slotDiagnostics.resize(dataFrame.GetNSlots());
+        combinationSlots.resize(dataFrame.GetNSlots());
 
         const auto start = std::chrono::steady_clock::now();
 
@@ -3971,6 +4759,8 @@ int main()
 
         const auto diagnosticsStart = std::chrono::steady_clock::now();
         aggregateDiagnostics();
+        aggregateCombinations();
+        writeDenominatorComparison();
         const double diagnosticsSeconds =
             std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - diagnosticsStart).count();
@@ -3982,6 +4772,17 @@ int main()
 #endif
         if (DO_S23) finishMode(modeS23);
         if (DO_S234) finishMode(modeS234);
+        for (auto* mode : combinationModes()) {
+            if ((mode == &modeS23All && DO_S23) || (mode != &modeS23All && DO_S234))
+                finishMode(*mode);
+        }
+        if (DO_S23)
+            writeCombinationOverlay(modeS23, modeS23All, "S23_timeOnly", "Time only; no quality cuts");
+        if (DO_S234) {
+            writeCombinationOverlay(modeS234Merged, modeS234All, "S234_timeOnly", "Time only; no quality cuts");
+            writeCombinationOverlay(modeS234, modeS234AllNominal, "S234_nominal",
+                                    "Valid d#leq100; components also unambiguous");
+        }
         if (DO_S234) {
             writeS234Stability();
             writeS234TrackQuality();

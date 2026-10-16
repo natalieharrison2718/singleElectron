@@ -167,6 +167,118 @@ Compile the main analysis with `-DEFFICIENCY_DEBUG_CLEANUP` to print markers
 before mode finalization, before final S1 plotting, and after its canvases have
 been destroyed. Normal builds do not print these markers.
 
+### All-combinations comparison in `efficiencyMTMulti.cc`
+
+This executable now runs the existing S23/S234 modes **and** parallel
+all-combinations modes (controlled by the existing `DO_S23`/`DO_S234` constants).
+It enumerates each accepted index pair/triplet once; shared hits do not remove
+tuples, and no multiplicity cap is applied. Multiplicity histogram overflow is
+retained, not discarded.
+
+The denominators are independent of S1:
+
+| Prefix | Denominator |
+| --- | --- |
+| `S23` | Connected merged S23 components, without ambiguity rejection |
+| `S23_allCombinations` | All time-compatible S23 index pairs |
+| `S234_mergedTimeOnly` | Connected merged S234 components **before** ambiguity/geometry cuts |
+| `S234_allCombinations` | All time-compatible S234 index triplets, **without** geometry/fit/ambiguity cuts |
+| `S234` | Existing unambiguous, valid merged S234 components, distance **<=100 mm** |
+| `S234_allCombinations_nominal` | All triplets with valid infinite-S2/S4-line distance **<=100 mm** |
+
+“Unique” means connected components, **not** at most one candidate per event.
+The shared-index OR corresponding-sector close-time graph and its transitive
+merging are unchanged. Nominal S234 comparisons apply the same geometry and
+inclusive distance cut, but component ambiguity rejection has no tuple-level
+equivalent: their differences must not be attributed solely to deduplication.
+Raw/time-only comparisons isolate counting/merging without additional quality
+cuts. A merged component's S1 time window spans all its member hits, whereas a
+tuple's window spans that tuple only; response differences can therefore also
+reflect those different windows.
+
+All modes use the same modern response: S23 `|t2-t3|<=25`, S234
+`max(t)-min(t)<=25`, and S1 within **50 of both window endpoints**. A nominal
+pass requires >=3/4 layers on one side of **one** compatible S1 coincidence;
+combined means side0 OR side1. Multiple compatible S1 coincidences cannot
+double-count a tuple or pool layers for the multiplicity requirement. Fixed-layer
+and >=1-layer series use the same existing definitions. NaN PE never passes
+(positive infinite PE retains the existing comparison behavior). Nonfinite
+candidate/S1 times are now explicitly rejected in both modern and tuple modes:
+this fixes NaN S4 times being hidden by `min/max` and NaN S1 times slipping
+through rejection comparisons. Raw tuples retain invalid **positions**.
+
+This reproduces legacy **counting**, not the old macro's full selection.
+That macro used a 30-unit spread, S1 in `[tFirst-30,tLast+30]`, and an
+existence-only numerator with no PE requirement. No exact-macro or invented
+PE-dependent version of that numerator is included here.
+
+All files are under `../../plots/efficiency` relative to the working directory.
+For each prefix above, outputs include:
+
+- `<prefix>_thresholdEff.pdf`, `<prefix>_thresholdFailedEvents.pdf`;
+- `uniqueTracksPerEvent_<prefix>.pdf` (the historical filename; new modes
+  explicitly describe tuples/components in the plot);
+- `<prefix>_inefficiencyVsPE_atLeast3of4_logy.pdf`,
+  `<prefix>_inefficiencyVsPE_singleLayer_logy.pdf`,
+  `<prefix>_inefficiencyVsPE_atLeast1of4_logy.pdf`;
+- `<prefix>_inefficiencyVsPE.{root,csv,txt}`: ROOT tree **`inefficiency`**
+  has aggregate response rows per mode/policy, response type, side, layer and PE,
+  with integer total/passes/failures, efficiency/inefficiency and pointwise
+  68.27% Clopper–Pearson bounds. Shared-hit tuples, candidates in one event and
+  nested thresholds are correlated: these are **descriptive** intervals, not
+  independent-trial significance claims.
+
+`uniqueTracksPerEvent_<prefix>.{root,csv}` persist multiplicity bin counts,
+including underflow/overflow (ROOT tree **`trackMultiplicity`**). Diagnostic
+response plots also write `*_8PECounts.{root,csv}` with tree **`counts8PE`**;
+their count-table pages distinguish each cut/bin and side. Track-quality
+acceptance and Q-binned response ROOT files additionally contain integer-count
+trees **`trackQualityCounts`** and **`vetoEfficiencyCounts`**, respectively.
+
+Overlays are `S23_timeOnly_combinationComparison.{pdf,root,csv}`,
+`S234_timeOnly_combinationComparison.{pdf,root,csv}`, and
+`S234_nominal_combinationComparison.{pdf,root,csv}`. Their ROOT tree
+**`comparisonResponse`** retains each plotted integer count and CP interval.
+Each response panel lists its own `Npass(8 PE)/D`; missing 8 PE or empty
+populations are NA. Inefficiency annotations use **pass**, not fail, as the
+numerator. Histogram-only panels state N/A when no matching S1 candidate
+population exists; quality scans include cut/bin-specific count tables.
+
+`combinationComparison.root` contains **`denominatorComparison`** (sparse
+mismatching event rows, one per event/analysis) and **`denominatorTotals`**
+(all-event sums, including omitted equal-count events).
+`combinationComparison.csv`, `combinationComparison_totals.csv` and
+`combinationComparison.txt` contain corresponding event rows, reconciled
+totals and policy explanations. Rows report run/subrun/event, raw tuples,
+pre-quality merged components, final unique and nominal-matched tuples, with
+signed differences. Every any-stage mismatch is also printed after the loop,
+sorted by run/subrun/event/analysis, including zero-versus-nonzero counts,
+regardless of S1 response or `WRITE_DEBUG_FAILS`. Per-slot aggregate response
+counters and multiplicities avoid storing all-threshold candidate records for
+new modes; only mismatching event summaries are retained.
+For S23 there is no additional quality stage: `final_unique` duplicates
+`merged_components`, and `matched_all` duplicates `raw_all`.
+
+Example (ROOT and CLHEP development environment required):
+
+```bash
+cd /home/runner/work/singleElectron/singleElectron
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    src/efficiencyMTMulti.cc $(root-config --libs) -lROOTDataFrame \
+    -o /tmp/efficiencyMTMulti
+# Run from a directory containing ntuples125026.txt, listing your ROOT input files:
+/tmp/efficiencyMTMulti
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_combinations_test.cc $(root-config --libs) \
+    -lROOTDataFrame -o /tmp/efficiency_combinations_test
+/tmp/efficiency_combinations_test
+```
+
+`main()` remains argument-free: the existing argument-parser and weighted-fit
+helpers are preserved but are **not** newly integrated by this change. No
+dataset denominator differences can be reported until the analysis is run
+on that dataset.
+
 ## Running the main program: truthPDGEventWide_all
 
 Binary location (after compile):
