@@ -62,6 +62,11 @@ constexpr double NOMINAL_S234_DISTANCE_MM = 100.0;
 constexpr std::array<double, 10> S234_DISTANCE_SCAN_MM{
     10, 20, 30, 50, 75, 100, 150, 200, 300, 500};
 static_assert(NOMINAL_S234_DISTANCE_MM > 0.0);
+// Separate S1 inefficiency-vs-PE output sample with a STRICT cut d < this value
+// (d == value excluded and counted separately). The legacy nominal selection
+// above stays inclusive (d <= NOMINAL_S234_DISTANCE_MM).
+constexpr double S234_STRICT_DISTANCE_CUT_MM = 100.0;
+static_assert(S234_STRICT_DISTANCE_CUT_MM > 0.0);
 static_assert([] {
     double previous = 0.0;
     for (double edge : S234_DISTANCE_SCAN_MM) {
@@ -227,10 +232,9 @@ Float_t tMaxTimeDiffS1 = MAX_TIME_DIFF_S1;
 Float_t tMaxTimeDiffS234 = MAX_TIME_DIFF_S234;
 Double_t tNominalDistanceMMConfig = NOMINAL_S234_DISTANCE_MM;
 
-struct AnalysisMode {
-    std::string prefix;
-    std::string description;
-
+// S1 response counters for one candidate population, filled post-loop from
+// already-evaluated CandidateResponse values (see addResponse()).
+struct ResponseCounts {
     long long totalCandidates = 0;
 
     Counts passCombined{};
@@ -245,6 +249,11 @@ struct AnalysisMode {
     // 1 = side0, 2 = side1. Layers are 0-based.
     std::array<std::array<Counts, 3>, N_LAYERS> passLayer{};
     std::array<Counts, 3> passAtLeastOne{};
+};
+
+struct AnalysisMode : ResponseCounts {
+    std::string prefix;
+    std::string description;
 
     TH1D* tracksPerEvent = nullptr;
 
@@ -258,7 +267,62 @@ struct AnalysisMode {
 };
 
 AnalysisMode modeS23("S23", "S2/S3");
-AnalysisMode modeS234("S234", "S2/S3/S4 (unambiguous, valid, nominal distance cut)");
+// Legacy inclusive nominal selection (d <= NOMINAL_S234_DISTANCE_MM): tracks per
+// event, failure dumps, threshold efficiency/failed-count plots and the distance
+// scan cross-checks. Its counts are NOT written to S234_inefficiencyVsPE.*.
+AnalysisMode modeS234("S234",
+    "S2/S3/S4 (unambiguous, valid, legacy inclusive nominal distance <= 100 mm)");
+
+static std::string formatMM(double value)
+{
+    std::ostringstream text;
+    text << std::setprecision(15) << value;
+    return text.str();
+}
+
+// Population written by writeInefficiency() with explicit selection metadata.
+// No debug file/tree is attached: failures are dumped only for modeS234.
+struct ResponseSample : ResponseCounts {
+    std::string prefix;        // output file stem and graph-name prefix
+    std::string description;
+    std::string label;         // human-readable selection
+    std::string selectionTag;  // machine-readable selection (CSV column)
+    bool distanceCutEnabled = false;
+    double distanceCutMM = std::numeric_limits<double>::quiet_NaN();
+    bool distanceCutInclusive = false;
+
+    ResponseSample(std::string p, std::string d, std::string l, std::string tag,
+                   bool cut, double cutMM)
+        : prefix(std::move(p)), description(std::move(d)), label(std::move(l)),
+          selectionTag(std::move(tag)), distanceCutEnabled(cut),
+          distanceCutMM(cut ? cutMM : std::numeric_limits<double>::quiet_NaN())
+    {}
+};
+
+// Both samples use the valid unambiguous S234 reference, unchanged candidate
+// time windows and S1 matching, and no line-fit Q or timing-fit selection.
+struct S234ResponseSamples {
+    // Default output S234_inefficiencyVsPE.*: no distance cut.
+    ResponseSample noCut{
+        "S234",
+        "valid unambiguous S2/S3/S4 (no distance cut)",
+        "No distance cut: all valid unambiguous S2/S3/S4 candidates",
+        "no_distance_cut", false, 0.0};
+    // Strict d < S234_STRICT_DISTANCE_CUT_MM.
+    ResponseSample distanceCut{
+        "S234_distanceLT" + formatMM(S234_STRICT_DISTANCE_CUT_MM) + "mm",
+        "valid unambiguous S2/S3/S4 with S3 distance from S2-S4 line < " +
+            formatMM(S234_STRICT_DISTANCE_CUT_MM) + " mm (strict)",
+        "S3 distance from S2-S4 line d < " + formatMM(S234_STRICT_DISTANCE_CUT_MM) +
+            " mm (strict)",
+        "distance_lt_" + formatMM(S234_STRICT_DISTANCE_CUT_MM) + "_mm",
+        true, S234_STRICT_DISTANCE_CUT_MM};
+    // Exactly d == S234_STRICT_DISTANCE_CUT_MM: excluded from the strict sample.
+    ResponseCounts boundary;
+    long long aboveCut = 0;
+};
+
+S234ResponseSamples s234Samples; // Populated only after ForeachSlot returns.
 
 // ==========================
 // CANDIDATE BUILDING
@@ -1058,7 +1122,8 @@ static void dumpFailures(
     AnalysisMode& mode,
     const CandidateDiagnostic& record)
 {
-    if (!record.failure) return;
+    // No dump without a capture or an initialized debug output.
+    if (!record.failure || !mode.debugTree) return;
     const auto& details = *record.failure;
 
     mode.debugText
@@ -1140,35 +1205,40 @@ static void dumpFailures(
 // ==========================
 // DEFERRED DIAGNOSTIC AGGREGATION
 // ==========================
+// Same response definitions for every population; no new hit or S1 scans.
+static void addResponse(ResponseCounts& counts, const CandidateResponse& response)
+{
+    ++counts.totalCandidates;
+    for (int i = 0; i < N_KEYS; ++i) {
+        const bool pass0 = response.side0 >= keyList[i];
+        const bool pass1 = response.side1 >= keyList[i];
+        counts.passSide0[i] += pass0;
+        counts.passSide1[i] += pass1;
+        counts.passCombined[i] += pass0 || pass1;
+        counts.failSide0[i] += !pass0;
+        counts.failSide1[i] += !pass1;
+        counts.failCombined[i] += !(pass0 || pass1);
+
+        for (int layer = 0; layer < N_LAYERS; ++layer) {
+            const bool layer0 = layerSidePasses(response, layer, 0, keyList[i]);
+            const bool layer1 = layerSidePasses(response, layer, 1, keyList[i]);
+            counts.passLayer[layer][0][i] += layer0 || layer1;
+            counts.passLayer[layer][1][i] += layer0;
+            counts.passLayer[layer][2][i] += layer1;
+        }
+        const bool any0 = atLeastOneLayerPasses(response, 0, keyList[i]);
+        const bool any1 = atLeastOneLayerPasses(response, 1, keyList[i]);
+        counts.passAtLeastOne[0][i] += any0 || any1;
+        counts.passAtLeastOne[1][i] += any0;
+        counts.passAtLeastOne[2][i] += any1;
+    }
+}
+
 static void processCandidates(
     AnalysisMode& mode,
     const CandidateDiagnostic& record)
 {
-    ++mode.totalCandidates;
-    for (int i = 0; i < N_KEYS; ++i) {
-        const bool pass0 = record.response.side0 >= keyList[i];
-        const bool pass1 = record.response.side1 >= keyList[i];
-        mode.passSide0[i] += pass0;
-        mode.passSide1[i] += pass1;
-        mode.passCombined[i] += pass0 || pass1;
-        mode.failSide0[i] += !pass0;
-        mode.failSide1[i] += !pass1;
-        mode.failCombined[i] += !(pass0 || pass1);
-
-        for (int layer = 0; layer < N_LAYERS; ++layer) {
-            const bool layer0 = layerSidePasses(record.response, layer, 0, keyList[i]);
-            const bool layer1 = layerSidePasses(record.response, layer, 1, keyList[i]);
-            mode.passLayer[layer][0][i] += layer0 || layer1;
-            mode.passLayer[layer][1][i] += layer0;
-            mode.passLayer[layer][2][i] += layer1;
-        }
-        const bool any0 = atLeastOneLayerPasses(record.response, 0, keyList[i]);
-        const bool any1 = atLeastOneLayerPasses(record.response, 1, keyList[i]);
-        mode.passAtLeastOne[0][i] += any0 || any1;
-        mode.passAtLeastOne[1][i] += any0;
-        mode.passAtLeastOne[2][i] += any1;
-    }
-
+    addResponse(mode, record.response);
     dumpFailures(mode, record);
 }
 
@@ -1300,6 +1370,15 @@ static void aggregateDiagnostics()
                 ++s234Stability.invalidTime;
             }
             if (record.candidateIndex >= 0) processCandidates(modeS234, record);
+            // Inefficiency-vs-PE samples: same responses, no debug dumps.
+            addResponse(s234Samples.noCut, record.response);
+            if (record.residualMM < S234_STRICT_DISTANCE_CUT_MM) {
+                addResponse(s234Samples.distanceCut, record.response);
+            } else if (record.residualMM == S234_STRICT_DISTANCE_CUT_MM) {
+                addResponse(s234Samples.boundary, record.response);
+            } else {
+                ++s234Samples.aboveCut;
+            }
         }
         slot.s23.clear();
     }
@@ -1695,7 +1774,7 @@ static std::string atLeastLabel(int minimum)
            " layers";
 }
 
-static std::vector<ResponseSeries> responseSeries(const AnalysisMode& mode)
+static std::vector<ResponseSeries> responseSeries(const ResponseCounts& mode)
 {
     std::vector<ResponseSeries> series;
     const std::array<const Counts*, 3> nominal{
@@ -1732,7 +1811,7 @@ static const ResponseSeries& findSeries(const std::vector<ResponseSeries>& serie
 }
 
 // Post-loop consistency of the layer-level counts with the nominal counts.
-static void validateLayerResponse(const AnalysisMode& mode)
+static void validateLayerResponse(const ResponseCounts& mode, const std::string& prefix)
 {
     const long long total = mode.totalCandidates;
     const std::array<const Counts*, 3> nominal{
@@ -1740,12 +1819,15 @@ static void validateLayerResponse(const AnalysisMode& mode)
     const std::array<const Counts*, 3> nominalFail{
         &mode.failCombined, &mode.failSide0, &mode.failSide1};
     const auto fail = [&](const char* what) {
-        throw std::runtime_error(mode.prefix + " layer-response check failed: " + what);
+        throw std::runtime_error(prefix + " layer-response check failed: " + what);
     };
     for (int i = 0; i < N_KEYS; ++i) {
         for (int s = 0; s < 3; ++s) {
             const long long one = mode.passAtLeastOne[s][i];
             if ((*nominal[s])[i] + (*nominalFail[s])[i] != total) fail("pass+fail");
+            if ((*nominal[s])[i] < 0 || (*nominal[s])[i] > total) fail("nominal range");
+            if (i > 0 && ((*nominal[s])[i] > (*nominal[s])[i - 1] ||
+                          (*nominalFail[s])[i] < (*nominalFail[s])[i - 1])) fail("nesting");
             if (one < 0 || one > total) fail("at-least-one range");
             if ((*nominal[s])[i] > one) fail("nominal multiplicity exceeds at-least-one");
             for (int layer = 0; layer < N_LAYERS; ++layer) {
@@ -1767,6 +1849,10 @@ static void validateLayerResponse(const AnalysisMode& mode)
             mode.passAtLeastOne[0][i] >
                 mode.passAtLeastOne[1][i] + mode.passAtLeastOne[2][i]) {
             fail("at-least-one combined is not side0 OR side1");
+        }
+        if (mode.passCombined[i] < std::max(mode.passSide0[i], mode.passSide1[i]) ||
+            mode.passCombined[i] > mode.passSide0[i] + mode.passSide1[i]) {
+            fail("nominal combined is not side0 OR side1");
         }
     }
 }
@@ -1819,7 +1905,7 @@ struct SeriesStyle {
 };
 
 static void drawInefficiencyPad(
-    const AnalysisMode& mode, const std::string& title,
+    const ResponseCounts& mode, const std::string& title,
     const std::vector<std::pair<const ResponseSeries*, SeriesStyle>>& entries,
     std::pair<double, double> range,
     std::vector<std::unique_ptr<TObject>>& keep)
@@ -1869,7 +1955,9 @@ static void drawInefficiencyPad(
     keep.push_back(std::move(legend));
 }
 
-static void writeInefficiencyPlots(const AnalysisMode& mode,
+// shortSelection (may be empty) is appended to the pad-title prefix.
+static void writeInefficiencyPlots(const ResponseCounts& mode, const std::string& prefix,
+                                   const std::string& shortSelection,
                                    const std::vector<ResponseSeries>& series)
 {
     const auto range = inefficiencyRange(series, mode.totalCandidates);
@@ -1878,7 +1966,9 @@ static void writeInefficiencyPlots(const AnalysisMode& mode,
     const std::string nominalTag = "atLeast" + std::to_string(MIN_LAYERS) + "of" +
                                    std::to_string(N_LAYERS);
     const std::string yAxis = ";S1 PE threshold (PE);Inefficiency = N_{fail} / N_{cand}";
-    const std::string head = mode.prefix + ", N_{cand} = " +
+    const std::string head = prefix +
+                             (shortSelection.empty() ? "" : " (" + shortSelection + ")") +
+                             ", N_{cand} = " +
                              std::to_string(mode.totalCandidates) + ", 68.27% CP: ";
     const std::array<int, 3> sideColors{kBlack, kBlue, kRed};
     const std::array<int, N_LAYERS> layerColors{kBlue, kRed, kGreen + 2, kMagenta + 1};
@@ -1898,11 +1988,11 @@ static void writeInefficiencyPlots(const AnalysisMode& mode,
             relabeledSeries[s].label = RESPONSE_SIDE_LABELS[s];
             relabeled.push_back({&relabeledSeries[s], {sideColors[s], 20 + s, 1}});
         }
-        TCanvas canvas(("cIneff_" + mode.prefix).c_str(), "", 900, 700);
+        TCanvas canvas(("cIneff_" + prefix).c_str(), "", 900, 700);
         drawInefficiencyPad(mode, head + atLeastLabel(MIN_LAYERS) +
                                       " in one coincidence" + yAxis,
                             relabeled, range, keep);
-        canvas.SaveAs(plotPath(mode.prefix + "_inefficiencyVsPE_" + nominalTag +
+        canvas.SaveAs(plotPath(prefix + "_inefficiencyVsPE_" + nominalTag +
                                "_logy.pdf").c_str());
     }
 
@@ -1911,7 +2001,7 @@ static void writeInefficiencyPlots(const AnalysisMode& mode,
     const std::array<int, 3> panelOrder{1, 2, 0};
     {
         std::vector<std::unique_ptr<TObject>> keep;
-        TCanvas canvas(("cIneffLayers_" + mode.prefix).c_str(), "", 2100, 700);
+        TCanvas canvas(("cIneffLayers_" + prefix).c_str(), "", 2100, 700);
         canvas.Divide(3, 1);
         for (int p = 0; p < 3; ++p) {
             const int s = panelOrder[p];
@@ -1926,11 +2016,11 @@ static void writeInefficiencyPlots(const AnalysisMode& mode,
                                           RESPONSE_SIDE_LABELS[s] + yAxis,
                                 entries, range, keep);
         }
-        canvas.SaveAs(plotPath(mode.prefix + "_inefficiencyVsPE_singleLayer_logy.pdf").c_str());
+        canvas.SaveAs(plotPath(prefix + "_inefficiencyVsPE_singleLayer_logy.pdf").c_str());
     }
     {
         std::vector<std::unique_ptr<TObject>> keep;
-        TCanvas canvas(("cIneffMultiplicity_" + mode.prefix).c_str(), "", 2100, 700);
+        TCanvas canvas(("cIneffMultiplicity_" + prefix).c_str(), "", 2100, 700);
         canvas.Divide(3, 1);
         for (int s = 0; s < 3; ++s) {
             canvas.cd(s + 1);
@@ -1945,38 +2035,116 @@ static void writeInefficiencyPlots(const AnalysisMode& mode,
 				", " + RESPONSE_SIDE_LABELS[s] + yAxis,
                                 entries, range, keep);
         }
-        canvas.SaveAs(plotPath(mode.prefix + "_inefficiencyVsPE_atLeast1of" +
+        canvas.SaveAs(plotPath(prefix + "_inefficiencyVsPE_atLeast1of" +
 			       std::to_string(N_LAYERS) + "_singleLayer_vs_" + nominalTag +
                                "_logy.pdf").c_str());
     }
     gStyle->SetTitleFontSize(titleSize);
 }
 
-// CSV, ROOT (counts tree + unclipped graphs), notes, and log-y PDFs.
-static void writeInefficiency(const AnalysisMode& mode)
+// Persisted selection metadata (one entry) so readers never have to infer the
+// population from the file name. Absent from S23 and from pre-metadata files.
+static void writeSampleSelectionTree(const ResponseSample& sample)
 {
-    validateLayerResponse(mode);
-    
+    const auto& samples = s234Samples;
+    Int_t metadataSchemaVersion = 1;
+    std::string samplePrefix = sample.prefix, sampleDescription = sample.description;
+    std::string selectionLabel = sample.label, selectionTag = sample.selectionTag;
+    std::string referenceDefinition =
+        "valid unambiguous S2/S3/S4: exactly one S2, S3 and S4 coincidence after merging, "
+        "finite positions, distinct S2/S4 positions, finite S3 residual";
+    std::string distanceMetric =
+        "perpendicular distance of S3 from the infinite S2-S4 line (mm)";
+    std::string distanceCutOperator = !sample.distanceCutEnabled ? "none"
+                                    : sample.distanceCutInclusive ? "<=" : "<";
+    Bool_t distanceCutEnabled = sample.distanceCutEnabled;
+    Bool_t distanceCutInclusive = sample.distanceCutInclusive;
+    Double_t distanceCutMM = sample.distanceCutMM;
+    Bool_t lineFitQCutApplied = false, timingFitCutApplied = false;
+    Bool_t s1RequiredInDenominator = false;
+    Long64_t totalCandidates = sample.totalCandidates;
+    Long64_t noCutReferenceCandidates = samples.noCut.totalCandidates;
+    Double_t boundaryDistanceMM = S234_STRICT_DISTANCE_CUT_MM;
+    Long64_t candidatesAtBoundaryDistance = samples.boundary.totalCandidates;
+    Double_t legacyNominalDistanceMM = NOMINAL_S234_DISTANCE_MM;
+    Long64_t legacyInclusiveNominalCandidates = modeS234.totalCandidates;
+    Double_t confidenceLevel = INEFFICIENCY_CL;
+    Int_t firstPEThreshold = keyList.front(), lastPEThreshold = keyList.back();
+    Int_t stepPE = STEP_PE, nThresholds = N_KEYS, minLayers = MIN_LAYERS, nLayers = N_LAYERS;
+    Double_t maxTimeDiffS1 = MAX_TIME_DIFF_S1, maxTimeDiffS2S3 = MAX_TIME_DIFF_S2S3;
+    Double_t maxTimeDiffS234 = MAX_TIME_DIFF_S234;
+
+    TTree meta("sampleSelection",
+               "Selection metadata for this inefficiency file (one entry)");
+    meta.SetDirectory(nullptr);
+    meta.Branch("metadataSchemaVersion", &metadataSchemaVersion, "metadataSchemaVersion/I");
+    meta.Branch("samplePrefix", &samplePrefix);
+    meta.Branch("sampleDescription", &sampleDescription);
+    meta.Branch("selectionLabel", &selectionLabel);
+    meta.Branch("selectionTag", &selectionTag);
+    meta.Branch("referenceDefinition", &referenceDefinition);
+    meta.Branch("distanceMetric", &distanceMetric);
+    meta.Branch("distanceCutEnabled", &distanceCutEnabled, "distanceCutEnabled/O");
+    meta.Branch("distanceCutOperator", &distanceCutOperator);
+    meta.Branch("distanceCutInclusive", &distanceCutInclusive, "distanceCutInclusive/O");
+    meta.Branch("distanceCutMM", &distanceCutMM, "distanceCutMM/D");
+    meta.Branch("lineFitQCutApplied", &lineFitQCutApplied, "lineFitQCutApplied/O");
+    meta.Branch("timingFitCutApplied", &timingFitCutApplied, "timingFitCutApplied/O");
+    meta.Branch("s1RequiredInDenominator", &s1RequiredInDenominator,
+                "s1RequiredInDenominator/O");
+    meta.Branch("totalCandidates", &totalCandidates, "totalCandidates/L");
+    meta.Branch("noCutReferenceCandidates", &noCutReferenceCandidates,
+                "noCutReferenceCandidates/L");
+    meta.Branch("boundaryDistanceMM", &boundaryDistanceMM, "boundaryDistanceMM/D");
+    meta.Branch("candidatesAtBoundaryDistance", &candidatesAtBoundaryDistance,
+                "candidatesAtBoundaryDistance/L");
+    meta.Branch("legacyNominalDistanceMM", &legacyNominalDistanceMM,
+                "legacyNominalDistanceMM/D");
+    meta.Branch("legacyInclusiveNominalCandidates", &legacyInclusiveNominalCandidates,
+                "legacyInclusiveNominalCandidates/L");
+    meta.Branch("confidenceLevel", &confidenceLevel, "confidenceLevel/D");
+    meta.Branch("firstPEThreshold", &firstPEThreshold, "firstPEThreshold/I");
+    meta.Branch("lastPEThreshold", &lastPEThreshold, "lastPEThreshold/I");
+    meta.Branch("stepPE", &stepPE, "stepPE/I");
+    meta.Branch("nThresholds", &nThresholds, "nThresholds/I");
+    meta.Branch("minLayers", &minLayers, "minLayers/I");
+    meta.Branch("nLayers", &nLayers, "nLayers/I");
+    meta.Branch("maxTimeDiffS1", &maxTimeDiffS1, "maxTimeDiffS1/D");
+    meta.Branch("maxTimeDiffS2S3", &maxTimeDiffS2S3, "maxTimeDiffS2S3/D");
+    meta.Branch("maxTimeDiffS234", &maxTimeDiffS234, "maxTimeDiffS234/D");
+    if (meta.Fill() < 0 || meta.Write() <= 0) {
+        throw std::runtime_error("Cannot write sampleSelection metadata for " + sample.prefix);
+    }
+}
+
+// CSV, ROOT (counts tree + unclipped graphs), notes, and log-y PDFs.
+// sample == nullptr (S23) keeps the original output layout exactly.
+static void writeInefficiency(const ResponseCounts& mode, const std::string& prefix,
+                              const std::string& description, const ResponseSample* sample)
+{
+    validateLayerResponse(mode, prefix);
 
     const auto series = responseSeries(mode);
     const long long total = mode.totalCandidates;
-    const std::string stem = plotPath(mode.prefix + "_inefficiencyVsPE");
+    const std::string stem = plotPath(prefix + "_inefficiencyVsPE");
 
     std::ofstream csv(stem + ".csv");
     std::ofstream notes(stem + ".txt");
     if (!csv || !notes) throw std::runtime_error("Cannot open " + stem + " outputs");
     csv << "mode,selection_type,required_layers,layer_index,side,pe_threshold,total,passes,"
            "failures,efficiency,inefficiency,inefficiency_cp68_lower,inefficiency_cp68_upper,"
-           "efficiency_cp68_lower,efficiency_cp68_upper,plotted_as\n" << std::setprecision(17);
+           "efficiency_cp68_lower,efficiency_cp68_upper,plotted_as"
+        << (sample ? ",sample_selection" : "") << '\n' << std::setprecision(17);
 
     TFile output((stem + ".root").c_str(), "RECREATE");
     if (output.IsZombie()) throw std::runtime_error("Cannot open " + stem + ".root");
     output.cd();
     TTree tree("inefficiency",
-               (mode.prefix + " S1 candidate-level response; inefficiency = failures/total; "
+               (prefix + (sample ? " [" + sample->label + "]" : std::string()) +
+                " S1 candidate-level response; inefficiency = failures/total; "
                 "layerIndex 0-based, -1 = not a fixed layer").c_str());
     tree.SetDirectory(nullptr);
-    std::string modeName = mode.prefix, selectionType, side;
+    std::string modeName = prefix, selectionType, side;
     Int_t requiredLayers = 0, layerIndex = -1, sideIndex = 0, peThreshold = 0;
     Long64_t totalCount = total, passes = 0, failures = 0;
     Double_t efficiency = 0, inefficiencyValue = 0, lower = 0, upper = 0;
@@ -2018,11 +2186,13 @@ static void writeInefficiency(const AnalysisMode& mode)
             upper = point.upper;
             const char* plotted = total <= 0 ? "omitted_no_candidates"
                                 : point.failures == 0 ? "upper_limit" : "measured";
-            csv << mode.prefix << ',' << selectionType << ',' << requiredLayers << ',';
+            csv << prefix << ',' << selectionType << ',' << requiredLayers << ',';
             if (layerIndex >= 0) csv << layerIndex; else csv << "NA";
             csv << ',' << side << ',' << peThreshold << ',' << total << ',' << passes << ','
                 << failures << ',' << efficiency << ',' << inefficiencyValue << ',' << lower << ','
-                << upper << ',' << 1.0 - upper << ',' << 1.0 - lower << ',' << plotted << '\n';
+                << upper << ',' << 1.0 - upper << ',' << 1.0 - lower << ',' << plotted;
+            if (sample) csv << ',' << sample->selectionTag;
+            csv << '\n';
 
 	    if (tree.Fill() < 0) {
                 throw std::runtime_error("Cannot fill inefficiency tree");
@@ -2030,7 +2200,7 @@ static void writeInefficiency(const AnalysisMode& mode)
 	}
 	    
         // Unclipped graphs: true intervals; zero failures stored as upper limits.
-        std::string name = mode.prefix + "_" + entry.selectionType;
+        std::string name = prefix + "_" + entry.selectionType;
         if (entry.layer >= 0) name += "_layer" + std::to_string(entry.layer);
         name += std::string("_") + RESPONSE_SIDE_NAMES[entry.side];
         TGraphAsymmErrors measured;
@@ -2050,12 +2220,48 @@ static void writeInefficiency(const AnalysisMode& mode)
 
 
     if (tree.Write() <= 0) throw std::runtime_error("Cannot write inefficiency tree");
+    if (sample) writeSampleSelectionTree(*sample);
     output.Close();
     gROOT->cd();
 
-    notes << mode.prefix << " normalized S1 inefficiency vs PE threshold (data only)\n"
-          << "Denominator for every series: the " << total << " " << mode.description
-          << " candidates used by the existing efficiency (no S1 requirement).\n"
+    notes << prefix << " normalized S1 inefficiency vs PE threshold (data only)\n";
+    if (sample) {
+        const auto& samples = s234Samples;
+        notes << "Sample selection: " << sample->label << " (tag " << sample->selectionTag
+              << "; also in ROOT tree sampleSelection and CSV column sample_selection).\n"
+              << "Denominator for every series, PE threshold, layer and side: the " << total
+              << " " << description << " candidates (no S1 requirement).\n"
+              << "Reference: valid unambiguous S2/S3/S4 (exactly one S2, S3 and S4 coincidence "
+                 "after merging; finite positions; distinct S2/S4 positions; finite residual). "
+                 "Candidate-building windows unchanged: |t2-t3| <= " << MAX_TIME_DIFF_S2S3
+              << ", S2/S3/S4 time spread <= " << MAX_TIME_DIFF_S234 << ".\n";
+        if (sample->distanceCutEnabled) {
+            notes << "Distance cut: S3 perpendicular distance from the infinite S2-S4 line d "
+                  << (sample->distanceCutInclusive ? "<= " : "< ")
+                  << formatMM(sample->distanceCutMM) << " mm ("
+                  << (sample->distanceCutInclusive ? "inclusive" : "strict; d == cut excluded")
+                  << ").\n";
+        } else {
+            notes << "Distance cut: none (every valid unambiguous candidate, any S3 residual).\n";
+        }
+        notes << "No line-fit Q cut and no free-slope or fixed-speed timing-fit selection.\n"
+              << "Population counts: no-cut reference = " << samples.noCut.totalCandidates
+              << "; d < " << formatMM(S234_STRICT_DISTANCE_CUT_MM) << " mm = "
+              << samples.distanceCut.totalCandidates << "; d == "
+              << formatMM(S234_STRICT_DISTANCE_CUT_MM) << " mm exactly = "
+              << samples.boundary.totalCandidates << "; d > "
+              << formatMM(S234_STRICT_DISTANCE_CUT_MM) << " mm = " << samples.aboveCut
+              << "; legacy inclusive nominal d <= " << formatMM(NOMINAL_S234_DISTANCE_MM)
+              << " mm (S234_thresholdEff, ineffEvents_S234, distance scans) = "
+              << modeS234.totalCandidates << ".\n"
+              << "S234_inefficiencyVsPE.* files written before the sampleSelection tree existed "
+                 "used the legacy inclusive d <= " << formatMM(NOMINAL_S234_DISTANCE_MM)
+              << " mm sample, not the no-cut reference; rerun to regenerate.\n";
+    } else {
+        notes << "Denominator for every series: the " << total << " " << description
+              << " candidates used by the existing efficiency (no S1 requirement).\n";
+    }
+    notes
           << "Time compatibility: both candidate-window endpoints within " << MAX_TIME_DIFF_S1
           << " time units of the S1 coincidence time, as in the existing selection.\n"
           << "nominal_at_least_" << MIN_LAYERS << "_of_" << N_LAYERS << ": >= " << MIN_LAYERS
@@ -2080,11 +2286,11 @@ static void writeInefficiency(const AnalysisMode& mode)
     notes.close();
     if (!notes) throw std::runtime_error("Cannot write " + stem + ".txt");
 
-    writeInefficiencyPlots(mode, series);
+    writeInefficiencyPlots(mode, prefix, sample ? sample->label : std::string(), series);
 
     const auto nominal = inefficiencyPoint(total, mode.passCombined.front());
     const auto one = inefficiencyPoint(total, mode.passAtLeastOne[0].front());
-    std::cout << mode.prefix << " inefficiency at " << keyList.front() << " PE (combined): "
+    std::cout << prefix << " inefficiency at " << keyList.front() << " PE (combined): "
               << "at least " << MIN_LAYERS << " of " << N_LAYERS << " = "
               << nominal.inefficiency
               << ", at least 1 of " << N_LAYERS << " = " << one.inefficiency;
@@ -2095,7 +2301,19 @@ static void writeInefficiency(const AnalysisMode& mode)
     std::cout << "\nInefficiency outputs: " << stem << ".{csv,root,txt} and *_logy.pdf\n";
 }
 
-static void finishMode(AnalysisMode& mode)
+static void writeInefficiency(const AnalysisMode& mode)
+{
+    writeInefficiency(mode, mode.prefix, mode.description, nullptr);
+}
+
+static void writeInefficiency(const ResponseSample& sample)
+{
+    writeInefficiency(sample, sample.prefix, sample.description, &sample);
+}
+
+// writeResponseOutputs = false: the mode's inefficiency-vs-PE files are written
+// by a different population (modeS234 -> writeS234ResponseSamples()).
+static void finishMode(AnalysisMode& mode, bool writeResponseOutputs = true)
 {
     if (mode.debugFile) {
         mode.debugFile->cd();
@@ -2106,6 +2324,9 @@ static void finishMode(AnalysisMode& mode)
         }
 
         mode.debugFile->Close();
+        // Delete now: ROOT's exit cleanup would otherwise free the closed file
+        // before this global's unique_ptr does (double delete at exit).
+        mode.debugFile.reset();
         mode.debugTree = nullptr;
         mode.debugText.close();
         gROOT->cd();
@@ -2122,7 +2343,114 @@ static void finishMode(AnalysisMode& mode)
 
     makeFailurePlot(mode);
     makeTracksPlot(mode);
-    writeInefficiency(mode);
+    if (writeResponseOutputs) {
+        writeInefficiency(mode);
+    } else {
+        validateLayerResponse(mode, mode.prefix);
+    }
+}
+
+// Every counter array of one population, in a fixed order.
+static std::vector<const Counts*> countArrays(const ResponseCounts& counts)
+{
+    std::vector<const Counts*> arrays{
+        &counts.passCombined, &counts.passSide0, &counts.passSide1,
+        &counts.failCombined, &counts.failSide0, &counts.failSide1};
+    for (const auto& layer : counts.passLayer) {
+        for (const auto& side : layer) arrays.push_back(&side);
+    }
+    for (const auto& side : counts.passAtLeastOne) arrays.push_back(&side);
+    return arrays;
+}
+
+// Post-loop reconciliation of the inefficiency samples. Each check compares
+// populations with matching definitions only.
+static void validateS234ResponseSamples()
+{
+    const auto& samples = s234Samples;
+    const auto& noCut = samples.noCut;
+    const auto& strict = samples.distanceCut;
+    const auto& reference = s234Stability.reference;
+    const auto fail = [](const std::string& what) {
+        throw std::runtime_error("S234 response-sample check failed: " + what);
+    };
+    validateLayerResponse(noCut, noCut.prefix);
+    validateLayerResponse(strict, strict.prefix);
+    validateLayerResponse(samples.boundary, "S234 boundary");
+
+    // No-cut sample == stability reference (independently accumulated).
+    const auto passIndex = static_cast<std::size_t>(S1Outcome::pass);
+    if (noCut.totalCandidates != reference.retained) fail("no-cut total != reference");
+    for (int i = 0; i < N_KEYS; ++i) {
+        if (noCut.passCombined[i] != reference.outcomes[i][passIndex]) {
+            fail("no-cut combined passes != reference S1 outcomes");
+        }
+    }
+    if (noCut.passCombined.front() != reference.pass[0] ||
+        noCut.passSide0.front() != reference.pass[1] ||
+        noCut.passSide1.front() != reference.pass[2]) {
+        fail("no-cut side passes != reference");
+    }
+
+    // Partition d < cut, d == cut, d > cut of the no-cut reference.
+    if (strict.totalCandidates + samples.boundary.totalCandidates + samples.aboveCut !=
+        noCut.totalCandidates) {
+        fail("distance partition does not reconcile with no-cut total");
+    }
+    const auto strictArrays = countArrays(strict);
+    const auto noCutArrays = countArrays(noCut);
+    const auto boundaryArrays = countArrays(samples.boundary);
+    for (std::size_t a = 0; a < strictArrays.size(); ++a) {
+        for (int i = 0; i < N_KEYS; ++i) {
+            if ((*strictArrays[a])[i] + (*boundaryArrays[a])[i] > (*noCutArrays[a])[i]) {
+                fail("strict sample is not a subset of the no-cut reference");
+            }
+        }
+    }
+
+    // Legacy inclusive selection (d <= nominal) == strict + exact boundary,
+    // only when both use the same distance value.
+    if (S234_STRICT_DISTANCE_CUT_MM == NOMINAL_S234_DISTANCE_MM) {
+        if (modeS234.totalCandidates !=
+                strict.totalCandidates + samples.boundary.totalCandidates ||
+            s234Stability.trackQuality.passNominal != modeS234.totalCandidates) {
+            fail("legacy inclusive nominal != strict + boundary");
+        }
+        const auto legacyArrays = countArrays(modeS234);
+        for (std::size_t a = 0; a < strictArrays.size(); ++a) {
+            for (int i = 0; i < N_KEYS; ++i) {
+                if ((*legacyArrays[a])[i] != (*strictArrays[a])[i] + (*boundaryArrays[a])[i]) {
+                    fail("legacy inclusive counts != strict + boundary counts");
+                }
+            }
+        }
+    }
+    // The inclusive cumulative scan at the cut value covers d <= cut.
+    for (std::size_t q = 0; q < S234_DISTANCE_SCAN_MM.size(); ++q) {
+        if (S234_DISTANCE_SCAN_MM[q] == S234_STRICT_DISTANCE_CUT_MM &&
+            s234Stability.scan[q].retained !=
+                strict.totalCandidates + samples.boundary.totalCandidates) {
+            fail("inclusive scan at the cut != strict + boundary");
+        }
+    }
+}
+
+// Default S234_inefficiencyVsPE.* (no distance cut) and the strict-cut set.
+static void writeS234ResponseSamples()
+{
+    validateS234ResponseSamples();
+    const auto& samples = s234Samples;
+    writeInefficiency(samples.noCut);
+    writeInefficiency(samples.distanceCut);
+    std::cout << "S234 inefficiency samples: no distance cut = "
+              << samples.noCut.totalCandidates << " (" << samples.noCut.prefix
+              << "_inefficiencyVsPE.*); d < " << formatMM(S234_STRICT_DISTANCE_CUT_MM)
+              << " mm = " << samples.distanceCut.totalCandidates << " ("
+              << samples.distanceCut.prefix << "_inefficiencyVsPE.*); exactly d == "
+              << formatMM(S234_STRICT_DISTANCE_CUT_MM) << " mm (excluded from strict) = "
+              << samples.boundary.totalCandidates << "; legacy inclusive d <= "
+              << formatMM(NOMINAL_S234_DISTANCE_MM) << " mm = "
+              << modeS234.totalCandidates << '\n';
 }
 
 static double ratioOrNaN(long long numerator, long long denominator)
@@ -2222,7 +2550,14 @@ static void writeS234S1Diagnostics(const S234Stability& results)
             << "\nRejected invalid metric cases: " << results.invalidMetric
             << "\nValid unambiguous reference (no distance cut): " << results.reference.retained
             << "\nNominal distance <= " << NOMINAL_S234_DISTANCE_MM
-            << " mm; retained candidates: " << modeS234.totalCandidates
+            << " mm (legacy inclusive; cumulative scans, S234_thresholdEff, ineffEvents_S234); "
+               "retained candidates: " << modeS234.totalCandidates
+            << "\nInefficiency-vs-PE samples: S234_inefficiencyVsPE.* = no distance cut ("
+            << s234Samples.noCut.totalCandidates << "); "
+            << s234Samples.distanceCut.prefix << "_inefficiencyVsPE.* = strict d < "
+            << S234_STRICT_DISTANCE_CUT_MM << " mm (" << s234Samples.distanceCut.totalCandidates
+            << "); exactly d == " << S234_STRICT_DISTANCE_CUT_MM << " mm: "
+            << s234Samples.boundary.totalCandidates
             << "\nNominal S1 threshold: " << MIN_PE_THRESHOLD
             << " PE; at least " << MIN_LAYERS << " layers on either side of one coincidence.\n"
             << "Time compatibility uses both candidate-window endpoints within "
@@ -2938,7 +3273,8 @@ static void writeS234TimingComparison()
          << "Reference=" << reference << ", valid paired timing=" << validTiming
          << ", invalid paired timing=" << reference - validTiming << ".\n"
          << "Tree: timingCandidates; hypothesis arrays ordered [+1,-1], direction 0 invalid; "
-            "s1Pass ordered [combined_OR,side0,side1]; candidateIndex -1 means non-nominal.\n"
+            "s1Pass ordered [combined_OR,side0,side1]; candidateIndex -1 means outside the "
+            "legacy inclusive nominal d <= 100 mm selection.\n"
          << "Plots include overflow in ROOT histograms, not necessarily in displayed ranges; "
             "Q<=0/nonfinite is excluded only from log10(Q) plots.\n";
     output.cd();
@@ -3502,8 +3838,10 @@ int main()
         std::cout << "\nPRINTING THRESHOLD SUMMARIES:\n";
 
         if (DO_S23) finishMode(modeS23);
-        if (DO_S234) finishMode(modeS234);
         if (DO_S234) {
+            // Legacy inclusive nominal outputs; response files come from the samples.
+            finishMode(modeS234, false);
+            writeS234ResponseSamples();
             writeS234Stability();
             writeS234TrackQuality();
             writeS234LineFitQuality();

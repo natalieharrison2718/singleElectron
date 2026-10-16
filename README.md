@@ -152,6 +152,139 @@ g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
 The test includes the analysis source with `EFFICIENCY_V5_NO_MAIN` defined and
 writes its outputs under a temporary directory.
 
+## efficiencyMTMulti: S234 inefficiency-vs-PE samples
+
+`src/efficiencyMTMulti.cc` now writes **two independent, complete** S234
+inefficiency-vs-PE output sets. Each set has the ROOT graphs, the `inefficiency`
+counts tree, a `sampleSelection` metadata tree, CSV, TXT notes and three log-y
+PDFs.
+
+| Output stem (in `PLOT_DIR`) | Population (denominator) |
+|---|---|
+| `S234_inefficiencyVsPE` | **No distance cut**: every valid, unambiguous S2/S3/S4 reference candidate, any S3 residual |
+| `S234_distanceLT100mm_inefficiencyVsPE` | Same reference with the **strict** cut `d < 100 mm` (`S234_STRICT_DISTANCE_CUT_MM`) |
+
+`d` is the perpendicular distance of S3 from the infinite S2-S4 line.
+
+**Behaviour change:** the old default `S234_inefficiencyVsPE.*` described the
+legacy nominal selection, inclusive `d <= 100 mm`. The new default applies no
+spatial track-quality cut. Its graph names are unchanged, for example
+`S234_single_layer_layer0_combined_OR` and `S234_nominal_at_least_3_of_4_combined_OR`.
+The strict set uses the prefix `S234_distanceLT100mm` in every file name and
+graph name, for example `S234_distanceLT100mm_single_layer_layer0_combined_OR`.
+
+What the two sets share:
+
+- Neither applies a line-fit Q cut or a free-slope or fixed-speed timing-fit
+  selection.
+- Both keep the reference validity rules: exactly one S2, S3 and S4 after merging,
+  finite positions, distinct S2/S4 positions, and a finite residual.
+- Both keep the candidate-building time windows (`MAX_TIME_DIFF_S2S3`,
+  `MAX_TIME_DIFF_S234`), the S1 time matching (`MAX_TIME_DIFF_S1`, both window
+  endpoints) and the response definitions.
+- In both, the denominators are fixed across PE thresholds, layers and sides, and
+  do not require S1.
+
+The responses come from the single S1 evaluation already done per valid
+candidate, so there are no extra hit scans. S23 outputs are unchanged.
+
+Candidates exactly at `d == 100 mm` are excluded from the strict sample and
+counted separately. The TXT notes and the metadata branch
+`candidatesAtBoundaryDistance` report this count, together with the
+`d < 100`, `d == 100`, `d > 100` and legacy `d <= 100` populations. Post-loop
+checks require the following, or the run stops with an error:
+
+- the no-cut sample equals the distance-stability reference;
+- strict + boundary + above-cut equals no-cut;
+- strict is a subset of no-cut;
+- legacy inclusive equals strict + boundary;
+- all counts are monotone in the threshold.
+
+The legacy inclusive `d <= 100 mm` selection (`modeS234`) is kept for the
+existing diagnostics that are defined on it. These are `S234_thresholdEff.pdf`,
+`S234_thresholdFailedEvents.pdf`, `uniqueTracksPerEvent_S234.pdf`,
+`ineffEvents_S234.{txt,root}`, the cumulative distance scans, the track-quality
+"nominal" row and the timing-comparison `candidateIndex`. Their internal
+cross-checks still compare inclusive with inclusive.
+
+`sampleSelection` metadata records, among other things:
+
+- `distanceCutEnabled`, `distanceCutOperator` (`none` or `<`),
+  `distanceCutInclusive` and `distanceCutMM` (NaN if no cut);
+- `lineFitQCutApplied = false` and `timingFitCutApplied = false`;
+- the totals and the threshold grid.
+
+**Rerun required:** `S234_inefficiencyVsPE.*` files made before this change
+have no `sampleSelection` tree and contain the inclusive `d <= 100 mm` sample.
+They must not be read as no-cut. Rerun `efficiencyMTMulti` to regenerate both
+samples.
+
+Build and run as before. efficiencyMTMulti is not a CMake target. It reads
+`INPUT_FILE_LIST` and writes to `PLOT_DIR` (`../../plots/efficiency` relative to
+the working directory):
+
+```
+g++ -std=c++20 -O2 $(root-config --cflags) -Isrc src/efficiencyMTMulti.cc \
+    $(root-config --libs) -o efficiencyMTMulti
+./efficiencyMTMulti
+```
+
+### Plot macro: `macros/plot_s234_combined_layers.C`
+
+The macro is self-contained. It takes an input **ROOT file** and an optional
+output stem, and plots the combined (side 0 OR side 1) inefficiency for layers
+0-3 plus the `>= MIN_LAYERS of N` reference:
+
+```
+root -l -b -q 'macros/plot_s234_combined_layers.C("plots/efficiency/S234_inefficiencyVsPE.root")'
+root -l -b -q 'macros/plot_s234_combined_layers.C("plots/efficiency/S234_distanceLT100mm_inefficiencyVsPE.root")'
+# optional: output stem, a label for legacy files without metadata, details line on/off
+root -l -b -q 'macros/plot_s234_combined_layers.C("old/S234_inefficiencyVsPE.root", "old/legacy_le100", "Legacy d <= 100 mm (inclusive)", true)'
+```
+
+By default it writes `<input without .root>_combinedLayers.{pdf,png}`. A stem
+ending in `.pdf` or `.png` has that extension removed.
+
+How the macro reads and checks the file:
+
+- It reads the mode prefix, layers and thresholds from the `inefficiency` tree
+  and the selection from `sampleSelection`. Nothing is hardcoded.
+- It refuses files whose schema or numbers are inconsistent. Every row must have
+  the same denominator, pass + fail must equal the total, every series must use
+  the same threshold grid, the stored Clopper-Pearson bounds must be consistent
+  and match the confidence level, failures must be monotone, and the metadata
+  must agree with the tree.
+- For legacy files without metadata it prints a warning and labels the
+  selection **unknown**, unless the caller supplies a label. A caller label never
+  overrides metadata that is present.
+
+How it draws:
+
+- Points use the stored asymmetric Clopper-Pearson errors.
+- Zero-failure points are drawn as open down-triangles at the stored upper limit.
+  No zeros are drawn on the log axis.
+- An empty sample produces a "no candidates" plot.
+
+Synthetic tests (no data or Mu2e environment needed) cover the following:
+
+- the `d < 100`, `d == 100` and `d > 100` classification;
+- no-cut and legacy reconciliation, subset and monotonicity;
+- unchanged S23 output;
+- legacy-only failure dumps;
+- empty samples;
+- both output files and their metadata;
+- the macro on both files, on a metadata-free legacy copy, and on invalid inputs.
+
+```
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_distanceSamples_test.cc \
+    $(root-config --libs) -o /tmp/efficiency_samples_test && /tmp/efficiency_samples_test
+```
+
+The full Mu2e dataset was not available when this was developed. The changes
+were checked only with these synthetic tests and the existing timing test, using
+a standalone ROOT 6 build.
+
 ## Running the main program: truthPDGEventWide_all
 
 Binary location (after compile):
