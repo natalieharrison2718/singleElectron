@@ -72,6 +72,20 @@ It is written to `S234_trackQualityEfficiency.{csv,root,pdf}` in the efficiency
 plot directory. It is a geometric, observational quantity, not particle
 identification.
 
+The existing CSV `efficiency`, `passed`, `failed`, and interval columns retain
+their **geometric acceptance** meaning. Appended `veto_total_retained`,
+`veto_passed`, and `veto_failed` count the candidates retained by each residual
+cut and their S1 combined-OR response at `MIN_PE_THRESHOLD` (8 PE).
+`veto_efficiency = veto_passed / veto_total_retained` and
+`veto_inefficiency = veto_failed / veto_total_retained`. The denominator has
+**no S1 requirement**, so absent or out-of-time S1 remains a failure.
+Both fractions have explicit CP68 bounds; inefficiency bounds are
+`[1 - efficiency_upper, 1 - efficiency_lower]`, and their binomial error is
+shared. Empty denominators give NaN. The `trackQualityCounts` ROOT tree has
+matching appended fields. These residual-scan outputs remain independent of
+the configured CLI quality cuts; the separately labeled `trkQual` families use
+those configured cuts.
+
 An independent three-point line-fit scan uses
 `Q = sum(d_perpendicular^2)` for the unweighted best-fit infinite 3D line
 through the S2/S3/S4 centroid. Q is in mm², not a calibrated chi-square or
@@ -151,6 +165,292 @@ g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
 
 The test includes the analysis source with `EFFICIENCY_V5_NO_MAIN` defined and
 writes its outputs under a temporary directory.
+
+The S234 timing-quality test checks cumulative weighted and legacy residual
+selections, S1 timing partitions, timing-fit validity, and output reconciliation:
+
+```
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_timingQuality_test.cc \
+    $(root-config --libs) -lROOTDataFrame \
+    -o /tmp/efficiency_timing_quality_test && /tmp/efficiency_timing_quality_test
+```
+
+The main `efficiencyMTMulti.cc` shutdown regression exercises batch S1 and
+normalized-inefficiency plotting, debug-tree persistence, and explicit debug-file
+destruction (including a missing-tree case), without an input dataset:
+
+```
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_shutdown_test.cc \
+    $(root-config --libs) -o /tmp/efficiency_shutdown_test && /tmp/efficiency_shutdown_test
+```
+
+It treats ROOT warnings/errors as failures and writes to a temporary directory.
+Compile the main analysis with `-DEFFICIENCY_DEBUG_CLEANUP` to print markers
+before mode finalization, before final S1 plotting, and after its canvases have
+been destroyed. Normal builds do not print these markers.
+
+### All-combinations comparison in `efficiencyMTMulti.cc`
+
+This executable now runs the existing S23/S234 modes **and** parallel
+all-combinations modes (controlled by the existing `DO_S23`/`DO_S234` constants).
+It enumerates each accepted index pair/triplet once; shared hits do not remove
+tuples, and no multiplicity cap is applied. Multiplicity histogram overflow is
+retained, not discarded.
+
+The denominators are independent of S1:
+
+| Prefix | Denominator |
+| --- | --- |
+| `S23` | Connected merged S23 components, without ambiguity rejection |
+| `S23_allCombinations` | All time-compatible S23 index pairs |
+| `S234_mergedTimeOnly` | Connected merged S234 components **before** ambiguity/geometry cuts |
+| `S234_allCombinations` | All time-compatible S234 index triplets, **without** geometry/fit/ambiguity cuts |
+| `S234` | Existing unambiguous, valid merged S234 components, distance **<=100 mm** |
+| `S234_allCombinations_nominal` | All triplets with valid infinite-S2/S4-line distance **<=100 mm** |
+
+“Unique” means connected components, **not** at most one candidate per event.
+The shared-index OR corresponding-sector close-time graph and its transitive
+merging are unchanged. Nominal S234 comparisons apply the same geometry and
+inclusive distance cut, but component ambiguity rejection has no tuple-level
+equivalent: their differences must not be attributed solely to deduplication.
+Raw/time-only comparisons isolate counting/merging without additional quality
+cuts. A merged component's S1 time window spans all its member hits, whereas a
+tuple's window spans that tuple only; response differences can therefore also
+reflect those different windows.
+
+The normalized S234 PE analysis also writes explicit policy families:
+
+| Prefix | Counting and selection policy |
+| --- | --- |
+| `S234_noTrkQual` | Time-compatible merged components, including ambiguous components; no geometry, fit, or quality requirement |
+| `S234_allCombinations_noTrkQual` | Every time-compatible tuple, independently counted; no geometry, fit, or quality requirement |
+| `S234_trkQual` | Geometrically valid, unambiguous merged components passing the configured cuts |
+| `S234_allCombinations_trkQual` | Geometrically valid tuples passing the same cuts independently per tuple; no component-ambiguity rejection |
+
+For example, run `efficiencyMTMulti --distance-mm 300 --free-rms 1.5` to apply
+both inclusive requirements (`distance <= 300 mm` AND `free-slope RMS <= 1.5`)
+to the `trkQual` families. Specifying any quality cut uses exactly the enabled
+cuts; it does not also impose the legacy 100 mm distance threshold. With no
+quality cuts specified, `trkQual` explicitly defaults to valid geometry and
+distance `<=100 mm` (timing and weighted-fit cuts off). A weighted chi2/ndof cut
+requires all three explicit long-axis options and a valid converged weighted fit.
+The noTrkQual families never acquire this default cut. The original `S234`,
+`S234_allCombinations`, and nominal comparison outputs remain available with
+their historical denominators.
+
+Each family writes the same PE-threshold series for combined_OR, side0, and
+side1, including fixed layers, `>=1` layer, and `>=MIN_LAYERS` in one
+coincidence. Its plots show the active cuts, counting/ambiguity policy, 8 PE
+pass/fail/denominator counts, candidate retention relative to that mode's own
+noTrkQual baseline, and how many distinct input events contributed candidates
+out of the total events processed. Candidate denominators need not agree across
+merged-component and tuple counting. `S234_<policy>_uniqueVsAllCombinations`
+comparison plots show the S1 response for merged S2/S3/S4 components versus
+raw S2/S3/S4 tuples; S1 is a response, not an added denominator requirement.
+
+All modes use the same modern response: S23 `|t2-t3|<=25`, S234
+`max(t)-min(t)<=25`, and S1 within **50 of both window endpoints**. A nominal
+pass requires >=3/4 layers on one side of **one** compatible S1 coincidence;
+combined means side0 OR side1. Multiple compatible S1 coincidences cannot
+double-count a tuple or pool layers for the multiplicity requirement. Fixed-layer
+and >=1-layer series use the same existing definitions. NaN PE never passes
+(positive infinite PE retains the existing comparison behavior). Nonfinite
+candidate/S1 times are now explicitly rejected in both modern and tuple modes:
+this fixes NaN S4 times being hidden by `min/max` and NaN S1 times slipping
+through rejection comparisons. Raw tuples retain invalid **positions**.
+
+This reproduces legacy **counting**, not the old macro's full selection.
+That macro used a 30-unit spread, S1 in `[tFirst-30,tLast+30]`, and an
+existence-only numerator with no PE requirement. No exact-macro or invented
+PE-dependent version of that numerator is included here.
+
+All files are under `../../plots/efficiency` relative to the working directory.
+For each prefix above, outputs include:
+
+- `<prefix>_thresholdEff.pdf`, `<prefix>_thresholdFailedEvents.pdf`;
+- `uniqueTracksPerEvent_<prefix>.pdf` (the historical filename; new modes
+  explicitly describe tuples/components in the plot);
+- `<prefix>_inefficiencyVsPE_atLeast3of4_logy.pdf`,
+  `<prefix>_inefficiencyVsPE_singleLayer_logy.pdf`,
+  `<prefix>_inefficiencyVsPE_atLeast1of4_logy.pdf`;
+- `<prefix>_inefficiencyVsPE.{root,csv,txt}`: ROOT tree **`inefficiency`**
+  has aggregate response rows per mode/policy, response type, side, layer and PE,
+  with integer total/passes/failures, efficiency/inefficiency and pointwise
+  68.27% Clopper–Pearson bounds. Shared-hit tuples, candidates in one event and
+  nested thresholds are correlated: these are **descriptive** intervals, not
+  independent-trial significance claims.
+
+`uniqueTracksPerEvent_<prefix>.{root,csv}` persist multiplicity bin counts,
+including underflow/overflow (ROOT tree **`trackMultiplicity`**). Diagnostic
+response plots also write `*_8PECounts.{root,csv}` with tree **`counts8PE`**;
+their count-table pages distinguish each cut/bin and side. Track-quality
+acceptance and Q-binned response ROOT files additionally contain integer-count
+trees **`trackQualityCounts`** and **`vetoEfficiencyCounts`**, respectively.
+
+Overlays are `S23_timeOnly_combinationComparison.{pdf,root,csv}`,
+`S234_timeOnly_combinationComparison.{pdf,root,csv}`, and
+`S234_nominal_combinationComparison.{pdf,root,csv}`. Their ROOT tree
+**`comparisonResponse`** retains each plotted integer count and CP interval.
+Each response panel lists its own `Npass(8 PE)/D`; missing 8 PE or empty
+populations are NA. Inefficiency annotations use **pass**, not fail, as the
+numerator. Histogram-only panels state N/A when no matching S1 candidate
+population exists; quality scans include cut/bin-specific count tables.
+
+`combinationComparison.root` contains **`denominatorComparison`** (sparse
+mismatching event rows, one per event/analysis) and **`denominatorTotals`**
+(all-event sums, including omitted equal-count events).
+`combinationComparison.csv`, `combinationComparison_totals.csv` and
+`combinationComparison.txt` contain corresponding event rows, reconciled
+totals and policy explanations. Rows report run/subrun/event, raw tuples,
+pre-quality merged components, final unique and nominal-matched tuples, with
+signed differences. Every any-stage mismatch is also printed after the loop,
+sorted by run/subrun/event/analysis, including zero-versus-nonzero counts,
+regardless of S1 response or `WRITE_DEBUG_FAILS`. Per-slot aggregate response
+counters and multiplicities avoid storing all-threshold candidate records for
+new modes; only mismatching event summaries are retained.
+For S23 there is no additional quality stage: `final_unique` duplicates
+`merged_components`, and `matched_all` duplicates `raw_all`.
+
+Example (ROOT and CLHEP development environment required):
+
+```bash
+cd /home/runner/work/singleElectron/singleElectron
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    src/efficiencyMTMulti.cc $(root-config --libs) -lROOTDataFrame \
+    -o /tmp/efficiencyMTMulti
+# Run from a directory containing ntuples125026.txt, listing your ROOT input files:
+/tmp/efficiencyMTMulti
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_combinations_test.cc $(root-config --libs) \
+    -lROOTDataFrame -o /tmp/efficiency_combinations_test
+/tmp/efficiency_combinations_test
+```
+
+`main()` now parses the existing options (`--help` lists them); with no
+arguments the behaviour and output directory are unchanged. These options feed
+**only** the diagnostic below and never change the nominal S234 selection or
+S1 association. No dataset denominator differences can be reported until the
+analysis is run on that dataset.
+
+### S234 failure composition versus track-quality selection
+
+This extends the composition-vs-cut implementation from task
+`fdb9d1f6-83d7-4f84-8ce8-b7cd5f363e4a` (merged in PR #17); it reuses its
+reference population, failure categories, and candidate/event counting.
+For the inclusive joint selection **free-slope RMS <= 1.5 ns AND distance
+<= 300 mm**, run:
+
+```bash
+/tmp/efficiencyMTMulti --free-rms 1.5 --distance-mm 300 --output-dir /tmp/joint-plots
+```
+
+Both cuts accept arbitrary finite nonnegative values, including zero; a
+nonempty output path is required after `--output-dir`. Invalid/nonfinite timing
+fits fail an RMS cut. No weighted-fit axes are needed for these two cuts.
+The joint sample is the `cutflow / spatial_plus_free_rms` point, not the
+nominal S234 sample (which still uses 100 mm).
+
+At 8 PE (`FAILURE_COMPOSITION_PE`), `efficiencyMTMulti.cc` shows how the
+**composition of S1-veto failures** changes as spatial track quality tightens.
+It runs inside `aggregateDiagnostics()` before `slotDiagnostics` is cleared. It
+uses only the per-component `CandidateDiagnostic` records, which exist for
+every built S234 component regardless of `WRITE_DEBUG_FAILS`. It does **not**
+use `FailureDetails`, which has nominal failures only and no S1 hits.
+
+- **Reference (no additional cuts):** valid, unambiguous S234 merged
+  components. Each has exactly one S2/S3/S4 hit, finite positions, distinct
+  S2/S4 positions and a finite S3 residual. The reference is taken **before**
+  the nominal 100 mm cut and any timing cut. Ambiguous, invalid-coordinate,
+  degenerate (S2 = S4) and invalid-residual components are excluded and
+  counted in the notes. S23 is **out of scope**: two-point tracks have no
+  three-point spatial quality, so it is listed as *not applicable*.
+- **Independent cumulative spatial scans** each start at `none` and then go
+  from loosest to tightest. Each point is a subset of the previous point,
+  which is checked at run time.
+  - `weighted_chi2ndof`: coordinate-uncertainty-weighted line-fit chi2/ndof
+    (ndof = 2), with points `S234_WEIGHTED_CHI2NDOF_SCAN` = 1000, 100, 50, 20,
+    10, 5, 3, 2, 1 and 0.5. It is available **only** when
+    `--s2-long-axis --s3-long-axis --s4-long-axis` are all given. The fit
+    assumes the `BAR_SIGMA_TRANS_MM` = 10 mm and `BAR_SIGMA_LONG_MM` = 137 mm
+    resolutions. Without the axes the scan is reported as **UNAVAILABLE** and
+    nothing is substituted for it.
+  - `legacy_residual_mm`: the separately labelled legacy unweighted scan of
+    S3 distance from the S2/S4 line, using `S234_DISTANCE_SCAN_MM`.
+  - `legacy_unweighted_q_mm2`: the separately labelled legacy unweighted
+    line-fit Q, using `S234_LINE_FIT_Q_SCAN_MM2`. A component with an invalid
+    Q fails every cut.
+- **Joint scans** use the same reference and counters:
+  - `distance_free_rms`: holds `--free-rms` fixed and scans distance, without
+    weighted or delta-RMS cuts. Its first point applies only the RMS cut.
+  - `spatial_free_rms`: holds the configured spatial cuts fixed and scans
+    free-slope RMS, without a delta-RMS cut. Its first point applies only the
+    spatial cuts.
+
+  These scans use the existing distance/RMS grids, insert the exact requested
+  cut values if off-grid, and deduplicate and sort from loosest to tightest.
+  They are unavailable unless their fixed cut is configured. Retention always
+  uses the original reference, not the fixed-cut starting population.
+- **Staged combined cutflow** (`cutflow`), built only from configured options:
+  1. `none`;
+  2. `spatial` (`--spatial-chi2-ndof`, which requires a valid weighted fit,
+     AND/OR `--distance-mm`);
+  3. `spatial_plus_free_rms` (adds `--free-rms`);
+  4. `spatial_plus_timing_delta` (adds `--delta-rms`, which requires a valid
+     fixed-speed fit).
+
+  No timing cut is assumed. Stages that are not configured are NA and are not
+  plotted. The scan points are diagnostic choices, not validated working
+  points.
+- **Categories** (exclusive), using each side's own response:
+  - `no_s1_coincidence`;
+  - `no_time_compatible_s1`;
+  - `insufficient_layers_above_threshold`.
+
+  The side columns are `combined_OR`, `side0` and `side1`. For example, a
+  component can pass `side0` while failing `side1` as insufficient.
+- **Fractions:**
+  - **composition** = N_category / N_failed *at that selection*. The three
+    fractions sum to 1.
+  - **inefficiency** = N_failed / N_selected.
+  - **absolute category rate** = N_category / N_selected; these sum to
+    inefficiency, not 1. This is a fraction of the selected population, not
+    a rate per unit time or a fraction of the original reference.
+  - **retention** = N_selected / N_reference.
+
+  Each fraction has a pointwise 68.27% Clopper-Pearson (kFCP) interval, and
+  the three category fractions are correlated. An empty denominator is NA and
+  is not plotted.
+- **Candidate versus event level:** the candidate level counts each selected
+  component once. The event level groups by `(run, subrun, event)`:
+  - An event is selected if at least one of its components is selected.
+  - It **fails** a side only if none of its selected components passes that
+    side. An event with one passing and one failing component is a pass and
+    is excluded from the event-failure denominator.
+  - The event category is "no S1" if the event has no S1 coincidence. If it
+    has one but no selected component has a time-compatible S1, the category
+    is "no time-compatible S1". Otherwise it is "insufficient layers".
+  - Candidate and event counts are stored in separate rows.
+
+Artifacts (in `--output-dir`, default `PLOT_DIR`):
+
+| File | What it contains |
+|---|---|
+| `S234_failureComposition.csv` | Integer counts and full-precision fractions, one row per scan/point/level/side. |
+| `S234_failureComposition.txt` | Notes and a table rounded to five significant figures. |
+| `S234_failureComposition_availability.csv` | Which scans are available or not applicable, and why. |
+| `S234_failureComposition.root` | Trees `failureComposition`, `scanAvailability` and `reference`, plus `TGraphAsymmErrors` named `frac_*`, `rate_*`, `inefficiency_*` and `retention_*`. Category rates and their CP bounds are in `rate`, `rateLow`, `rateHigh` arrays, in failure-category order; CSV appends matching `rate_*` columns. |
+| `S234_failureComposition_{candidate,event}_{combined_OR,side0,side1}.pdf` | Notes, then for each scan a page with failure composition, absolute category rates, and inefficiency/retention panels, followed by integer-count tables. |
+
+Synthetic test (no data needed):
+
+```bash
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_failureComposition_test.cc $(root-config --libs) \
+    -lROOTDataFrame -o /tmp/efficiency_failure_composition_test
+/tmp/efficiency_failure_composition_test
+```
 
 ## Running the main program: truthPDGEventWide_all
 
@@ -251,3 +551,55 @@ What gets produced:
 - If CMake cannot locate dependencies, set `CMAKE_PREFIX_PATH` to the prefixes of your installed packages or `spack load` the packages before running the compile script.
 - If you want to enable histogram writing, edit `truthPDGEventWide_all.cc` and change `ifHist` to `true` (or expose it as a runtime option).
 - The `EventWide` constructor prints the cut values it reads on startup — confirm these prints to ensure your selection JSON was loaded correctly.
+
+## S1234 coincidence multiplicity diagnostics
+
+`efficiencyMTMulti` also writes separate `S1234_noTrkQual_multiplicity` and
+`S1234_trkQual_multiplicity` families:
+
+- **All combinations:** distinct `(S1,S2,S3,S4)` hit-index tuples. Start with the
+  existing time-compatible S234 tuples, then associate every finite S1 time
+  within `MAX_TIME_DIFF_S1` (50) of **both** tuple time endpoints, inclusive.
+  There is **no S1 PE threshold**; different S1 indices remain distinct.
+- **Unique:** connected components of those quadruples, using shared indices
+  in the same sector **OR** corresponding-sector times within the existing
+  S234 merge window (25), transitively across all four sectors. Components
+  partition the raw tuples exactly; they are **not independent physical-track
+  truth**, and S1234 counts are **not S1 veto-efficiency denominators**.
+- `noTrkQual` has no geometry/fit/quality requirement. `trkQual` filters the
+  underlying **S234 tuples before S1 association and merging**, using the existing
+  configured predicate: finite nondegenerate geometry and all active cuts ANDed.
+  With no explicit quality cuts, the default distance is <=100 mm. Explicit
+  cuts replace that default: e.g. `--distance-mm 300 --free-rms 1.5` does not
+  secretly retain the nominal 100 mm cut. A weighted spatial cut requires all
+  three explicit long axes; axes are never inferred.
+
+Each family writes an all-versus-unique overlay PDF, notes `.txt`, integer
+bin-count `.csv`, per-event `_events.csv`, and `.root` with histograms
+`allCombinations`/`uniqueComponents` and integer trees `binCounts`/`eventCounts`.
+Every input event contributes, including multiplicity zero. Visible histogram
+bins are 0..19; ROOT overflow and CSV rows marked `overflow=1` (multiplicity 20)
+contain **all multiplicities >=20**. Event rows retain exact uncapped counts,
+`run/subrun/event`, and `allMinusUnique`. Existing S23/S234 counters and veto
+denominators are unchanged.
+
+Example invocation (using the existing input file-list configuration):
+
+```bash
+./run_dir/efficiencyMTMulti --distance-mm 300 --free-rms 1.5 \
+    --output-dir plots/efficiency
+```
+
+Focused synthetic tests (ROOT/CLHEP development environment, no input data required):
+
+```bash
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_s1234_test.cc $(root-config --libs) \
+    -lROOTDataFrame -o run_dir/efficiency_s1234_test
+./run_dir/efficiency_s1234_test
+
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_veto_test.cc $(root-config --libs) \
+    -lROOTDataFrame -o run_dir/efficiency_veto_test
+./run_dir/efficiency_veto_test
+```

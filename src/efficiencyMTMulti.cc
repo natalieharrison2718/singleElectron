@@ -1351,6 +1351,72 @@ struct CandidateResponse {
     long long timeCompatibleS1 = 0;
 };
 
+constexpr std::array<double, 7> S234_S1_WINDOW_SCAN{
+    MAX_TIME_DIFF_S1, 60, 75, 100, 150, 200, 300};
+
+struct NearestS1Timing {
+    bool candidateTimeFinite = false;
+    bool hasS1 = false;
+    bool hasFiniteS1 = false;
+    bool valid = false;
+    int cacheIndex = -1;
+    double time = std::numeric_limits<double>::quiet_NaN();
+    double dtMin = std::numeric_limits<double>::quiet_NaN();
+    double dtMax = std::numeric_limits<double>::quiet_NaN();
+    double absDtMin = std::numeric_limits<double>::quiet_NaN();
+    double absDtMax = std::numeric_limits<double>::quiet_NaN();
+    double midpointOffset = std::numeric_limits<double>::quiet_NaN();
+    double requiredWindow = std::numeric_limits<double>::quiet_NaN();
+};
+
+static NearestS1Timing nearestS1Timing(
+    const Candidate& candidate, const std::vector<S1CachedHit>& cache)
+{
+    NearestS1Timing result;
+    result.candidateTimeFinite = std::isfinite(candidate.tMin) && std::isfinite(candidate.tMax);
+    result.hasS1 = !cache.empty();
+    for (std::size_t i = 0; i < cache.size(); ++i) {
+        if (!std::isfinite(cache[i].time)) continue;
+        result.hasFiniteS1 = true;
+        if (!result.candidateTimeFinite) continue;
+        const double dtMin = double(cache[i].time) - candidate.tMin;
+        const double dtMax = double(cache[i].time) - candidate.tMax;
+        const double required = std::max(std::fabs(dtMin), std::fabs(dtMax));
+        // Strict improvement preserves the first cache entry on an exact tie.
+        if (result.valid && required >= result.requiredWindow) continue;
+        result.valid = true;
+        result.cacheIndex = static_cast<int>(i);
+        result.time = cache[i].time;
+        result.dtMin = dtMin;
+        result.dtMax = dtMax;
+        result.absDtMin = std::fabs(dtMin);
+        result.absDtMax = std::fabs(dtMax);
+        result.midpointOffset = double(cache[i].time) -
+            (double(candidate.tMin) + candidate.tMax) / 2.0;
+        result.requiredWindow = required;
+    }
+    return result;
+}
+
+struct S1WindowResponse {
+    long long timeCompatibleS1 = 0;
+};
+
+static std::array<S1WindowResponse, S234_S1_WINDOW_SCAN.size()> s1WindowResponses(
+    const Candidate& candidate, const std::vector<S1CachedHit>& cache)
+{
+    std::array<S1WindowResponse, S234_S1_WINDOW_SCAN.size()> result{};
+    for (std::size_t w = 0; w < result.size(); ++w) {
+        auto& response = result[w];
+        for (const auto& hit : cache) {
+            if (!withinTimeWindow(hit.time, candidate.tMin, S234_S1_WINDOW_SCAN[w]) ||
+                !withinTimeWindow(hit.time, candidate.tMax, S234_S1_WINDOW_SCAN[w])) continue;
+            ++response.timeCompatibleS1;
+        }
+    }
+    return result;
+}
+
 enum class S1Outcome : std::size_t {
     no_s1_coincidence,
     no_time_compatible_s1,
@@ -1531,6 +1597,14 @@ struct CandidateDiagnostic {
     bool trackQualityPass = false;
     // Only nominal failures retain hit-level data, and only when requested.
     std::unique_ptr<FailureDetails> failure;
+    int referenceCandidateIndex = -1;
+    double candidateTMin = std::numeric_limits<double>::quiet_NaN();
+    double candidateTMax = std::numeric_limits<double>::quiet_NaN();
+    std::array<int, 3> timingSectorIndices{{-1, -1, -1}};
+    NearestS1Timing nearestS1;
+    std::array<S1WindowResponse, S234_S1_WINDOW_SCAN.size()> windowResponses{};
+    // Shared only among timing-failing reference candidates in this event.
+    std::shared_ptr<const Hits> timingFailureHits;
 };
 
 struct SlotDiagnostics {
@@ -1961,9 +2035,12 @@ static std::size_t selectS234(
     std::vector<CandidateDiagnostic>& records)
 {
     std::size_t selected = 0;
+    std::shared_ptr<const Hits> timingFailureHits;
+    int referenceCandidateIndex = 0;
     for (const auto& candidate : built) {
         records.push_back({run, subrun, event, -1});
         auto& record = records.back();
+        record.referenceCandidateIndex = referenceCandidateIndex++;
         if (!isUnambiguousS234(candidate)) {
             record.quality = CandidateQuality::ambiguous;
             continue;
@@ -1986,6 +2063,16 @@ static std::size_t selectS234(
         }
         // One S1 scan per valid S234 candidate, reused for every selection.
         record.response = evaluateCandidate(candidate, cache);
+        record.candidateTMin = candidate.tMin;
+        record.candidateTMax = candidate.tMax;
+        record.timingSectorIndices = {candidate.s2Indices.front(), candidate.s3Indices.front(),
+                                      candidate.s4Indices.front()};
+        record.nearestS1 = nearestS1Timing(candidate, cache);
+        record.windowResponses = s1WindowResponses(candidate, cache);
+        if (record.response.timeCompatibleS1 == 0) {
+            if (!timingFailureHits) timingFailureHits = std::make_shared<const Hits>(hits);
+            record.timingFailureHits = timingFailureHits;
+        }
         record.residualMM = distance;
         record.lineFitQMM2 = s234LineFitQMM2(candidate, hits, distance);
         record.time = s234TimeConsistency(candidate, hits);
@@ -2006,6 +2093,7 @@ static void writeS234TimingComparison();
 static void writeS234TimingRegions();
 static void writeS234FailureComposition();
 static void writeS234TimingQualitySlices();
+static void writeS234TimeWindowDiagnostics();
 static void mergeResponseCounts(ResponseCounts& target, const ResponseCounts& source);
 
 static void aggregateTrackQualityModes()
@@ -2146,6 +2234,7 @@ static void aggregateDiagnostics()
         writeS234TimingRegions();
         writeS234FailureComposition();
         writeS234TimingQualitySlices();
+        writeS234TimeWindowDiagnostics();
     }
     slotDiagnostics.clear();
 }
@@ -5932,6 +6021,365 @@ static S234TimingQualityResults computeS234TimingQualityDiagnostics(
             throw std::runtime_error("S234 timing-quality S1 groups do not reconcile");
     }
     return result;
+}
+
+struct S234WindowPopulation {
+    long long reference = 0, failing = 0, invalidCandidate = 0, noS1 = 0;
+    long long noFiniteS1 = 0, valid = 0, beyondScan = 0;
+    long long requiredOverflow = 0, midpointUnderflow = 0, midpointOverflow = 0;
+    std::array<long long, S234_S1_WINDOW_SCAN.size()> recovered{};
+
+    void add(const CandidateDiagnostic& record)
+    {
+        ++reference;
+        if (record.response.timeCompatibleS1 != 0) return;
+        ++failing;
+        const auto& nearest = record.nearestS1;
+        invalidCandidate += !nearest.candidateTimeFinite;
+        noS1 += !nearest.hasS1;
+        noFiniteS1 += nearest.hasS1 && !nearest.hasFiniteS1;
+        valid += nearest.valid;
+        beyondScan += nearest.valid && nearest.requiredWindow > S234_S1_WINDOW_SCAN.back();
+        requiredOverflow += nearest.valid && nearest.requiredWindow >= 300;
+        midpointUnderflow += nearest.valid && nearest.midpointOffset < -300;
+        midpointOverflow += nearest.valid && nearest.midpointOffset >= 300;
+        for (std::size_t w = 0; w < recovered.size(); ++w)
+            recovered[w] += record.windowResponses[w].timeCompatibleS1 > 0;
+    }
+};
+
+static void writeS234TimeWindowDiagnostics()
+{
+    gROOT->SetBatch(kTRUE);
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    const std::string caveat =
+        "Diagnostics only: no selection or existing efficiency counts are changed. "
+        "Reference = all valid, unambiguous merged S234 geometry before distance/configured "
+        "quality cuts; nominal = reference with S3 residual <=100 mm. "
+        "Gain denominators are candidates with existing response.timeCompatibleS1==0, "
+        "including missing/nonfinite S1 and nonfinite candidate times. "
+        "combined_OR is candidate-level TIMING ONLY: recovery means at least one "
+        "timing-compatible S1, independent of PE or readout side. "
+        "Windows test BOTH endpoints inclusively using the legacy float arithmetic. "
+        "Nearest uses finite times and double arithmetic: requiredWindow=max(abs(t1-tMin),"
+        "abs(t1-tMax)); signed differences are S1 minus candidate. Nearest minimizes this "
+        "window, first input-cache entry wins ties. This is not proof of the same physical "
+        "track. Candidate counts are not independent events; cumulative windows overlap.\n";
+    std::ofstream nearestCSV(plotPath("S234_nearestS1Timing.csv"));
+    std::ofstream nearestTXT(plotPath("S234_nearestS1Timing.txt"));
+    std::ofstream gainCSV(plotPath("S234_timeWindowGain.csv"));
+    std::ofstream gainTXT(plotPath("S234_timeWindowGain.txt"));
+    std::ofstream failureCSV(plotPath("S234_timingFailures.csv"));
+    std::ofstream hitCSV(plotPath("S234_timingFailureCoincidences.csv"));
+    std::ofstream failureTXT(plotPath("S234_timingFailures.txt"));
+    if (!nearestCSV || !nearestTXT || !gainCSV || !gainTXT || !failureCSV ||
+        !hitCSV || !failureTXT) throw std::runtime_error("Cannot open S234 window diagnostics");
+    for (auto* stream : {&nearestCSV, &nearestTXT, &gainCSV, &gainTXT, &failureCSV,
+                         &hitCSV, &failureTXT}) *stream << std::setprecision(17);
+    nearestTXT << caveat
+        << "Histograms include only currently timing-failing candidates with valid nearest "
+           "metrics. requiredWindow range [0,300), midpointOffset [-300,300); flows retained. "
+           "Exactly W=300 can recover but is histogram overflow. Invalid flags are independent "
+           "(invalid candidate time may overlap missing/nonfinite S1). "
+           "CSV/ROOT contain ALL reference candidates, including currently compatible ones.\n";
+    gainTXT << caveat;
+    failureTXT << caveat
+        << "All currently timing-failing reference candidates, including outside nominal. "
+           "All Hits event coincidences are written once per event, joined by run/subrun/event; "
+           "candidate indices are zero-based built-component indices (not nominal indices). "
+           "No reconstructed S1 and no finite S1 are explicit flags. Raw hit fields are unsanitized.\n";
+    const std::string header =
+        "run,subrun,event,candidate_index,nominal_candidate_index,nominal,residual_mm,t_min,t_max,"
+        "s2_index,s3_index,s4_index,s1_coincidences,time_compatible_s1,currentlyCompatible,candidate_time_finite,"
+        "has_s1,has_finite_s1,nearest_valid,nearest_cache_index,nearest_time,dt_min,dt_max,"
+        "abs_dt_min,abs_dt_max,midpoint_offset,required_window";
+    nearestCSV << header << '\n';
+    failureTXT << "Candidate columns: " << header << '\n';
+    failureCSV << header;
+    for (double w : S234_S1_WINDOW_SCAN)
+        failureCSV << ",combined_OR_timing_gain_at_" << w;
+    failureCSV << '\n';
+    failureTXT << "Coincidence columns: ";
+    for (auto* stream : {&hitCSV, &failureTXT}) {
+        *stream << "run,subrun,event,index,sector,time_start,time_end,time,PE,x,y,z,n_hits,n_layers,angle";
+        for (int l = 0; l < N_LAYERS; ++l) *stream << ",PE_layer_" << l;
+        for (int j = 0; j < 2 * N_LAYERS; ++j) *stream << ",side_PE_" << j;
+        *stream << '\n';
+    }
+
+    TFile nearestFile(plotPath("S234_nearestS1Timing.root").c_str(), "RECREATE");
+    TFile failureFile(plotPath("S234_timingFailures.root").c_str(), "RECREATE");
+    if (nearestFile.IsZombie() || failureFile.IsZombie())
+        throw std::runtime_error("Cannot open S234 nearest/failure ROOT output");
+    TTree candidates("nearestS1Candidates", "All reference S234 nearest timing diagnostics");
+    TTree failures("timingFailures", "Currently timing-failing reference S234 candidates");
+    TTree coincidences("coincidences", "All reconstructed coincidences in timing-failing events");
+    candidates.SetDirectory(&nearestFile);
+    failures.SetDirectory(&failureFile);
+    coincidences.SetDirectory(&failureFile);
+    Int_t run = 0, subrun = 0, event = 0, candidateIndex = -1, nominalIndex = -1;
+    Int_t sectorIndices[3]{}, nearestIndex = -1;
+    Bool_t nominal = false, candidateFinite = false, hasS1 = false, finiteS1 = false;
+    Bool_t nearestValid = false, currentlyCompatible = false, combinedGain[7]{};
+    Long64_t s1Count = 0, compatible = 0;
+    Double_t residual = nan, tMin = nan, tMax = nan, nearestTime = nan;
+    Double_t dtMin = nan, dtMax = nan, absMin = nan, absMax = nan, midpoint = nan, required = nan;
+    for (auto* tree : {&candidates, &failures}) {
+        tree->Branch("run", &run, "run/I");
+        tree->Branch("subrun", &subrun, "subrun/I");
+        tree->Branch("event", &event, "event/I");
+        tree->Branch("candidateIndex", &candidateIndex, "candidateIndex/I");
+        tree->Branch("nominalCandidateIndex", &nominalIndex, "nominalCandidateIndex/I");
+        tree->Branch("nominal", &nominal, "nominal/O");
+        tree->Branch("residualMM", &residual, "residualMM/D");
+        tree->Branch("tMin", &tMin, "tMin/D");
+        tree->Branch("tMax", &tMax, "tMax/D");
+        tree->Branch("sectorIndices", sectorIndices, "sectorIndices[3]/I");
+        tree->Branch("s1Coincidences", &s1Count, "s1Coincidences/L");
+        tree->Branch("timeCompatibleS1", &compatible, "timeCompatibleS1/L");
+        tree->Branch("currentlyCompatible", &currentlyCompatible, "currentlyCompatible/O");
+        tree->Branch("candidateTimeFinite", &candidateFinite, "candidateTimeFinite/O");
+        tree->Branch("hasS1", &hasS1, "hasS1/O");
+        tree->Branch("hasFiniteS1", &finiteS1, "hasFiniteS1/O");
+        tree->Branch("nearestValid", &nearestValid, "nearestValid/O");
+        tree->Branch("nearestCacheIndex", &nearestIndex, "nearestCacheIndex/I");
+        tree->Branch("nearestTime", &nearestTime, "nearestTime/D");
+        tree->Branch("dtMin", &dtMin, "dtMin/D");
+        tree->Branch("dtMax", &dtMax, "dtMax/D");
+        tree->Branch("absDtMin", &absMin, "absDtMin/D");
+        tree->Branch("absDtMax", &absMax, "absDtMax/D");
+        tree->Branch("midpointOffset", &midpoint, "midpointOffset/D");
+        tree->Branch("requiredWindow", &required, "requiredWindow/D");
+        tree->Branch("combinedORTimingAtWindow", combinedGain, "combinedORTimingAtWindow[7]/O");
+    }
+    Int_t hitIndex = 0, sector = 0, nHits = 0, nLayers = 0;
+    Float_t start = 0, end = 0, time = 0, pe = 0, x = 0, y = 0, z = 0, angle = 0;
+    Float_t layerPE[N_LAYERS]{}, sidePE[2 * N_LAYERS]{};
+    coincidences.Branch("run", &run, "run/I");
+    coincidences.Branch("subrun", &subrun, "subrun/I");
+    coincidences.Branch("event", &event, "event/I");
+    coincidences.Branch("index", &hitIndex, "index/I");
+    coincidences.Branch("sector", &sector, "sector/I");
+    coincidences.Branch("timeStart", &start, "timeStart/F");
+    coincidences.Branch("timeEnd", &end, "timeEnd/F");
+    coincidences.Branch("time", &time, "time/F");
+    coincidences.Branch("PE", &pe, "PE/F");
+    coincidences.Branch("x", &x, "x/F");
+    coincidences.Branch("y", &y, "y/F");
+    coincidences.Branch("z", &z, "z/F");
+    coincidences.Branch("nHits", &nHits, "nHits/I");
+    coincidences.Branch("nLayers", &nLayers, "nLayers/I");
+    coincidences.Branch("angle", &angle, "angle/F");
+    coincidences.Branch("PEsPerLayer", layerPE, ("PEsPerLayer[" + std::to_string(N_LAYERS) + "]/F").c_str());
+    coincidences.Branch("sidePEsPerLayer", sidePE,
+                        ("sidePEsPerLayer[" + std::to_string(2 * N_LAYERS) + "]/F").c_str());
+    std::array<S234WindowPopulation, 2> populations{};
+    std::array<std::unique_ptr<TH1D>, 2> requiredHist, midpointHist;
+    const std::array<std::string, 2> names{"all_reference", "nominal_le100mm"};
+    for (std::size_t p = 0; p < names.size(); ++p) {
+        requiredHist[p] = std::make_unique<TH1D>(("requiredWindow_" + names[p]).c_str(),
+            "Diagnostics only - not proof of same physical track;Required window (ns);Timing-failing candidates",
+            100, 0, 300);
+        midpointHist[p] = std::make_unique<TH1D>(("midpointOffset_" + names[p]).c_str(),
+            "Diagnostics only - not proof of same physical track;Signed S1 minus midpoint (ns);Timing-failing candidates",
+            120, -300, 300);
+        requiredHist[p]->SetDirectory(nullptr);
+        midpointHist[p]->SetDirectory(nullptr);
+    }
+    std::set<std::tuple<int, int, int>> dumpedEvents;
+    for (const auto& slot : slotDiagnostics) for (const auto& record : slot.s234) {
+        if (record.quality != CandidateQuality::valid) continue;
+        run = record.run; subrun = record.subrun; event = record.event;
+        candidateIndex = record.referenceCandidateIndex;
+        nominalIndex = record.candidateIndex;
+        residual = record.residualMM;
+        nominal = residual <= NOMINAL_S234_DISTANCE_MM;
+        tMin = record.candidateTMin; tMax = record.candidateTMax;
+        std::copy(record.timingSectorIndices.begin(), record.timingSectorIndices.end(), sectorIndices);
+        s1Count = record.response.s1Coincidences;
+        compatible = record.response.timeCompatibleS1;
+        currentlyCompatible = compatible > 0;
+        const auto& nearest = record.nearestS1;
+        candidateFinite = nearest.candidateTimeFinite; hasS1 = nearest.hasS1;
+        finiteS1 = nearest.hasFiniteS1; nearestValid = nearest.valid;
+        nearestIndex = nearest.cacheIndex; nearestTime = nearest.time;
+        dtMin = nearest.dtMin; dtMax = nearest.dtMax;
+        absMin = nearest.absDtMin; absMax = nearest.absDtMax;
+        midpoint = nearest.midpointOffset; required = nearest.requiredWindow;
+        for (std::size_t w = 0; w < S234_S1_WINDOW_SCAN.size(); ++w) {
+            combinedGain[w] = record.windowResponses[w].timeCompatibleS1 > 0;
+        }
+        const auto row = [&](std::ostream& out) {
+            out << run << ',' << subrun << ',' << event << ',' << candidateIndex << ','
+                << nominalIndex << ',' << nominal << ',' << residual << ',' << tMin << ',' << tMax;
+            for (int index : sectorIndices) out << ',' << index;
+            out << ',' << s1Count << ',' << compatible << ',' << currentlyCompatible
+                << ',' << candidateFinite << ',' << hasS1
+                << ',' << finiteS1 << ',' << nearestValid << ',' << nearestIndex << ','
+                << nearestTime << ',' << dtMin << ',' << dtMax << ',' << absMin << ',' << absMax
+                << ',' << midpoint << ',' << required;
+        };
+        row(nearestCSV); nearestCSV << '\n';
+        if (candidates.Fill() < 0) throw std::runtime_error("Cannot fill nearest S1 tree");
+        for (std::size_t p = 0; p < names.size(); ++p) {
+            if (p == 1 && !nominal) continue;
+            populations[p].add(record);
+            if (compatible == 0 && nearestValid) {
+                requiredHist[p]->Fill(required);
+                midpointHist[p]->Fill(midpoint);
+            }
+        }
+        if (compatible != 0) continue;
+        row(failureCSV);
+        for (std::size_t w = 0; w < S234_S1_WINDOW_SCAN.size(); ++w)
+            failureCSV << ',' << combinedGain[w];
+        failureCSV << '\n';
+        if (failures.Fill() < 0) throw std::runtime_error("Cannot fill timing failure tree");
+        failureTXT << "Candidate "; row(failureTXT);
+        failureTXT << " no_S1=" << !hasS1 << " no_finite_S1=" << !finiteS1 << '\n';
+        for (std::size_t w = 0; w < S234_S1_WINDOW_SCAN.size(); ++w)
+            failureTXT << " W=" << S234_S1_WINDOW_SCAN[w]
+                       << " combined_OR_timing_gain=" << combinedGain[w];
+        failureTXT << '\n';
+        if (!dumpedEvents.emplace(run, subrun, event).second) continue;
+        if (!record.timingFailureHits) {
+            failureTXT << "Full event Hits unavailable (synthetic record).\n";
+            continue;
+        }
+        failureTXT << "Event " << run << '/' << subrun << '/' << event
+                   << " ALL reconstructed coincidences=" << record.timingFailureHits->size() << '\n';
+        hitIndex = 0;
+        for (const auto& hit : *record.timingFailureHits) {
+            sector = hit.sectorType; start = hit.timeStart; end = hit.timeEnd; time = hit.time;
+            pe = hit.PEs; x = hit.pos.x(); y = hit.pos.y(); z = hit.pos.z();
+            nHits = hit.nHits; nLayers = hit.nLayers; angle = hit.angle;
+            std::copy(hit.PEsPerLayer.begin(), hit.PEsPerLayer.end(), layerPE);
+            std::copy(hit.sidePEsPerLayer.begin(), hit.sidePEsPerLayer.end(), sidePE);
+            const auto hitRow = [&](std::ostream& out) {
+                out << run << ',' << subrun << ',' << event << ',' << hitIndex << ',' << sector
+                    << ',' << start << ',' << end << ',' << time << ',' << pe << ',' << x << ','
+                    << y << ',' << z << ',' << nHits << ',' << nLayers << ',' << angle;
+                for (float value : layerPE) out << ',' << value;
+                for (float value : sidePE) out << ',' << value;
+                out << '\n';
+            };
+            hitRow(hitCSV); failureTXT << "Coincidence "; hitRow(failureTXT);
+            if (coincidences.Fill() < 0) throw std::runtime_error("Cannot fill coincidence tree");
+            ++hitIndex;
+        }
+    }
+    nearestFile.cd();
+    candidates.Write();
+    for (std::size_t p = 0; p < names.size(); ++p) {
+        requiredHist[p]->Write(); midpointHist[p]->Write();
+    }
+    TCanvas nearestCanvas("s234NearestS1Canvas", "", 1000, 750);
+    const auto nearestPDF = plotPath("S234_nearestS1Timing.pdf");
+    nearestCanvas.Print((nearestPDF + "[").c_str());
+    for (std::size_t p = 0; p < names.size(); ++p) {
+        const auto& counts = populations[p];
+        for (auto* histogram : {requiredHist[p].get(), midpointHist[p].get()}) {
+            nearestCanvas.Clear();
+            histogram->SetStats(false);
+            histogram->Draw("HIST");
+            plotNotes({"Diagnostics only; selection and efficiency counts unchanged",
+                "Temporal proximity is NOT proof of the same physical track",
+                names[p] + ": timing-failing denominator=" + std::to_string(counts.failing) +
+                    ", valid nearest=" + std::to_string(counts.valid),
+                "Histogram underflow=" + std::to_string(static_cast<long long>(
+                    histogram->GetBinContent(0))) + ", overflow=" +
+                    std::to_string(static_cast<long long>(
+                        histogram->GetBinContent(histogram->GetNbinsX() + 1)))});
+            nearestCanvas.Print(nearestPDF.c_str());
+        }
+    }
+    nearestCanvas.Print((nearestPDF + "]").c_str());
+    failureFile.cd(); failures.Write(); coincidences.Write();
+    TFile gainFile(plotPath("S234_timeWindowGain.root").c_str(), "RECREATE");
+    if (gainFile.IsZombie()) throw std::runtime_error("Cannot open S234 gain ROOT output");
+    TTree gains("timeWindowGain", "Candidate-level combined_OR timing-only cumulative gains");
+    gains.SetDirectory(nullptr);
+    std::string population;
+    Double_t window = 0, fraction = nan;
+    Long64_t reference = 0, denominator = 0, valid = 0, invalidCandidate = 0;
+    Long64_t noS1 = 0, noFinite = 0, beyond = 0, gained = 0;
+    Long64_t requiredOverflow = 0, midpointUnderflow = 0, midpointOverflow = 0;
+    gains.Branch("population", &population);
+    gains.Branch("window", &window, "window/D");
+    gains.Branch("reference", &reference, "reference/L");
+    gains.Branch("denominator", &denominator, "denominator/L");
+    gains.Branch("validNearest", &valid, "validNearest/L");
+    gains.Branch("invalidCandidateTime", &invalidCandidate, "invalidCandidateTime/L");
+    gains.Branch("noS1", &noS1, "noS1/L");
+    gains.Branch("noFiniteS1", &noFinite, "noFiniteS1/L");
+    gains.Branch("beyondScan", &beyond, "beyondScan/L");
+    gains.Branch("requiredHistogramOverflow", &requiredOverflow, "requiredHistogramOverflow/L");
+    gains.Branch("midpointHistogramUnderflow", &midpointUnderflow, "midpointHistogramUnderflow/L");
+    gains.Branch("midpointHistogramOverflow", &midpointOverflow, "midpointHistogramOverflow/L");
+    gains.Branch("combinedORRecovered", &gained, "combinedORRecovered/L");
+    gains.Branch("combinedORFraction", &fraction, "combinedORFraction/D");
+    gainCSV << "population,window,reference,denominator,valid_nearest,"
+        "invalid_candidate_time,no_S1,no_finite_S1,beyond_scan,required_histogram_overflow,"
+        "midpoint_histogram_underflow,midpoint_histogram_overflow,"
+        "combined_OR_recovered,combined_OR_fraction\n";
+    TCanvas gainCanvas("s234WindowGainCanvas", "", 1000, 750);
+    const auto gainPDF = plotPath("S234_timeWindowGain.pdf");
+    gainCanvas.Print((gainPDF + "[").c_str());
+    for (std::size_t p = 0; p < names.size(); ++p) {
+        population = names[p];
+        const auto& counts = populations[p];
+        reference = counts.reference; denominator = counts.failing; valid = counts.valid;
+        invalidCandidate = counts.invalidCandidate; noS1 = counts.noS1;
+        noFinite = counts.noFiniteS1; beyond = counts.beyondScan;
+        requiredOverflow = counts.requiredOverflow; midpointUnderflow = counts.midpointUnderflow;
+        midpointOverflow = counts.midpointOverflow;
+        gainTXT << population << " reference=" << reference << " failing_denominator=" << denominator
+            << " valid_nearest=" << valid << " invalid_nearest=" << denominator - valid
+            << " invalid_candidate=" << invalidCandidate << " no_S1=" << noS1
+            << " no_finite_S1=" << noFinite << " beyond_300=" << beyond
+            << " required_histogram_overflow=" << requiredOverflow
+            << " midpoint_histogram_underflow=" << midpointUnderflow
+            << " midpoint_histogram_overflow=" << midpointOverflow << '\n';
+        nearestTXT << population << " reference=" << reference << " failing=" << denominator
+            << " valid_nearest=" << valid << " invalid_candidate=" << invalidCandidate
+            << " no_S1=" << noS1 << " no_finite_S1=" << noFinite << " beyond_300=" << beyond
+            << " required_overflow=" << requiredOverflow << " midpoint_underflow="
+            << midpointUnderflow << " midpoint_overflow=" << midpointOverflow << '\n';
+        TGraph gainGraph;
+        gainGraph.SetName(("combined_OR_" + population).c_str());
+        gainGraph.SetTitle("Diagnostics only - not proof of same physical track;Window (ns);Fraction of timing-failing candidates");
+        for (std::size_t w = 0; w < S234_S1_WINDOW_SCAN.size(); ++w) {
+            window = S234_S1_WINDOW_SCAN[w]; gained = counts.recovered[w];
+            fraction = denominator ? double(gained) / denominator : nan;
+            gainCSV << population << ',' << window << ',' << reference << ','
+                << denominator << ',' << valid << ',' << invalidCandidate << ',' << noS1 << ','
+                << noFinite << ',' << beyond << ',' << requiredOverflow << ',' << midpointUnderflow
+                << ',' << midpointOverflow << ',' << gained << ',' << fraction << '\n';
+            gainTXT << population << " W=" << window << " denominator=" << denominator
+                << " combined_OR_timing_recovered=" << gained << " fraction=" << fraction << '\n';
+            if (gains.Fill() < 0) throw std::runtime_error("Cannot fill gain tree");
+            if (denominator) gainGraph.SetPoint(w, window, fraction);
+        }
+        gainGraph.Write();
+        gainCanvas.Clear();
+        gainCanvas.DrawFrame(S234_S1_WINDOW_SCAN.front(), 0, S234_S1_WINDOW_SCAN.back(), 1.05,
+            ";Window (ns);Fraction of timing-failing candidates");
+        if (denominator) {
+            gainGraph.SetMarkerStyle(20);
+            gainGraph.Draw("LP SAME");
+        }
+        plotNotes({"Diagnostics only; selection and efficiency counts unchanged",
+            "Temporal proximity is NOT proof of the same physical track",
+            population + ": combined_OR TIMING ONLY; no PE or side requirement",
+            "Denominator=" + std::to_string(denominator) +
+                " (includes missing/nonfinite S1); cumulative points are correlated"});
+        gainCanvas.Print(gainPDF.c_str());
+    }
+    gainCanvas.Print((gainPDF + "]").c_str());
+    gains.Write();
+    for (auto* stream : {&nearestCSV, &nearestTXT, &gainCSV, &gainTXT, &failureCSV,
+                         &hitCSV, &failureTXT})
+        if (!*stream) throw std::runtime_error("Cannot write S234 window diagnostics");
 }
 
 static void writeS234TimingQualitySlices()

@@ -100,6 +100,81 @@ std::vector<std::string> columns(const std::string& row)
     return result;
 }
 
+void testEfficiencyIntervals()
+{
+    TGraphAsymmErrors graph;
+    addEfficiencyPoint(graph, -1, 0, 0);
+    CHECK(graph.GetN() == 0);
+    TH1D passed("testPass", "", 3, 0, 3), total("testTotal", "", 3, 0, 3);
+    for (int i = 0; i < 3; ++i) {
+        passed.SetBinContent(i + 1, i);
+        total.SetBinContent(i + 1, 2);
+        addEfficiencyPoint(graph, i, i, 2);
+    }
+    TEfficiency expected(passed, total);
+    expected.SetStatisticOption(TEfficiency::kFCP);
+    expected.SetConfidenceLevel(INEFFICIENCY_CL);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(graph.GetPointY(i) == expected.GetEfficiency(i + 1));
+        CHECK(std::fabs(graph.GetErrorYlow(i) - expected.GetEfficiencyErrorLow(i + 1)) < 1e-12);
+        CHECK(std::fabs(graph.GetErrorYhigh(i) - expected.GetEfficiencyErrorUp(i + 1)) < 1e-12);
+    }
+    CHECK(graph.GetErrorYhigh(0) > 0 && graph.GetErrorYlow(2) > 0);
+}
+
+void testRegionBoundaries()
+{
+    const auto base = std::filesystem::temp_directory_path() /
+        ("s234_regions_" + std::to_string(getpid()));
+    std::filesystem::create_directories(base);
+    const auto previous = selectionOptions.outputDir;
+    selectionOptions.outputDir = base.string();
+    slotDiagnostics.resize(1);
+    for (const auto& values : {std::array{6., 7., 100.}, std::array{6., 7.5, 100.},
+                              std::array{7.5, 8., 101.}, std::array{8., 9., 101.},
+                              std::array{6., 8.25, 101.}}) {
+        CandidateDiagnostic record{};
+        record.quality = CandidateQuality::valid;
+        record.time.valid = record.time.fixedSpeedValid = true;
+        record.time.rms = values[0];
+        record.time.fixedSpeedBestRMS = values[1];
+        record.time.deltaRMS = values[1] - values[0];
+        record.residualMM = values[2];
+        record.response.side0 = 8;
+        slotDiagnostics[0].s234.push_back(std::move(record));
+    }
+    // Invalid paired timing must not enter either reference.
+    CandidateDiagnostic invalid{};
+    invalid.quality = CandidateQuality::valid;
+    invalid.time.valid = true;
+    slotDiagnostics[0].s234.push_back(std::move(invalid));
+    writeS234TimingRegions();
+    std::ifstream csv(plotPath("S234_timingSidebands.csv"));
+    std::string row;
+    std::getline(csv, row);
+    const std::array<int, 8> expected{1, 1, 0, 1, 1, 0, 2, 1};
+    while (std::getline(csv, row)) {
+        const auto c = columns(row);
+        CHECK(c.size() == 16);
+        if (c.size() != 16 || c[2] != "all_valid_timing") continue;
+        CHECK(std::stoll(c[3]) == 5);
+        CHECK(std::stoll(c[4]) == expected[c[1][0] - 'A']);
+        if (c[1] == "G") CHECK(std::stod(c[12]) == 7.75);
+        if (std::stoll(c[4]) && c[6] == "side1") {
+            CHECK(std::stod(c[9]) == 0);
+            CHECK(std::stod(c[11]) > 0);
+        }
+    }
+    slotDiagnostics.clear();
+    writeS234TimingRegions();
+    TFile empty(plotPath("S234_timingSidebands.root").c_str());
+    auto* graph = empty.Get<TGraphAsymmErrors>("regionEfficiency_all_valid_timing_combined_OR");
+    CHECK(graph && graph->GetN() == 0);
+    empty.Close();
+    selectionOptions.outputDir = previous;
+    std::filesystem::remove_all(base);
+}
+
 void testOutputs()
 {
     namespace fs = std::filesystem;
@@ -133,7 +208,60 @@ void testOutputs()
     CHECK(s234Stability.trackQuality.passNominal == 5);
     CHECK(modeS234.totalCandidates == 5);
     CHECK(s234Stability.invalidTime == 1);
+    CHECK(slotDiagnostics.empty());
+    // The region writer must have seen the records before aggregateDiagnostics cleared them.
+    std::ifstream regions(plotPath("S234_timingSidebands.csv"));
+    std::string regionRow;
+    std::getline(regions, regionRow);
+    int regionRows = 0;
+    while (std::getline(regions, regionRow)) {
+        const auto c = columns(regionRow);
+        CHECK(c.size() == 16);
+        if (c.size() != 16) continue;
+        const bool all = c[2] == "all_valid_timing";
+        CHECK(std::stoll(c[3]) == (all ? 6 : 4));
+        if (c[1] == "A") {
+            CHECK(std::stoll(c[4]) == (all ? 6 : 4));
+            if (c[6] == "combined_OR")
+                CHECK(std::stoll(c[8]) == (all ? 4 : 3));
+        }
+        if (c[1] == "C") {
+            CHECK(std::stoll(c[4]) == 0);
+            CHECK(std::isnan(std::stod(c[9])));
+        } else if (std::stoll(c[4]) > 0) {
+            const double efficiency = std::stod(c[9]);
+            CHECK(efficiency == std::stoll(c[8]) / std::stod(c[4]));
+            CHECK(std::stod(c[10]) <= efficiency && std::stod(c[11]) >= efficiency);
+        }
+        ++regionRows;
+    }
+    CHECK(regionRows == 48);
+    TFile regionRoot(plotPath("S234_timingSidebands.root").c_str());
+    auto* regionGraph = regionRoot.Get<TGraphAsymmErrors>(
+        "regionEfficiency_all_valid_timing_combined_OR");
+    CHECK(regionGraph && regionGraph->GetN() > 0);
+    if (regionGraph && regionGraph->GetN() > 0) {
+        CHECK(regionGraph->GetPointY(0) == 4.0 / 6);
+        CHECK(regionGraph->GetErrorYlow(0) > 0 && regionGraph->GetErrorYhigh(0) > 0);
+    }
+    regionRoot.Close();
+    for (const char* reference : {"all_valid_timing", "nominal_valid_timing"})
+        for (const char* side : RESPONSE_SIDE_NAMES)
+            CHECK(fs::file_size(plotPath("S234_timingSidebands_" + std::string(reference) +
+                                        "_" + side + ".pdf")) > 0);
+    writeS234Stability();
+    writeS234LineFitQuality();
     writeS234TimeConsistency();
+    for (const auto& [file, graphName] : {
+             std::pair{"S234_lineFitQuality.root", "lineFitEfficiency_combined_OR"},
+             std::pair{"S234_timeConsistency.root", "timeConsistencyEfficiency_combined_OR"}}) {
+        TFile scan(plotPath(file).c_str());
+        auto* graph = scan.Get<TGraphAsymmErrors>(graphName);
+        CHECK(graph && graph->GetN() > 0);
+        if (graph)
+            for (int i = 0; i < graph->GetN(); ++i)
+                CHECK(graph->GetErrorYlow(i) > 0 || graph->GetErrorYhigh(i) > 0);
+    }
     TFile root(plotPath("S234_timingComparison.root").c_str());
     auto* tree = root.Get<TTree>("timingCandidates");
     CHECK(tree && tree->GetEntries() == 7);
@@ -201,8 +329,10 @@ int main()
     gROOT->SetBatch(true);
     TH1::AddDirectory(false);
     initializeThresholds();
+    testEfficiencyIntervals();
     testModels();
     testOutputs();
+    testRegionBoundaries();
     if (failures) return 1;
     std::cout << "All S234 timing checks passed\n";
 }
