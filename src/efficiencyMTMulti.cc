@@ -30,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <queue>
 #include <set>
@@ -1931,6 +1932,7 @@ static std::size_t selectS234(
 static void writeS234TimingComparison();
 static void writeS234TimingRegions();
 static void writeS234FailureComposition();
+static void writeS234TimingByS1Outcome();
 static void mergeResponseCounts(ResponseCounts& target, const ResponseCounts& source);
 
 static void aggregateTrackQualityModes()
@@ -2070,6 +2072,7 @@ static void aggregateDiagnostics()
         // These writers need the candidate records, before diagnostic cleanup.
         writeS234TimingRegions();
         writeS234FailureComposition();
+        writeS234TimingByS1Outcome();
     }
     slotDiagnostics.clear();
 }
@@ -4345,6 +4348,288 @@ static std::vector<CompositionSelection> failureCompositionSelections(
         "NOT APPLICABLE: two-point S2/S3 tracks have no three-point spatial quality; "
         "S23 is outside the scope of this diagnostic"});
     return selections;
+}
+
+constexpr std::array<const char*, 2> TIMING_OUTCOME_NAMES{
+    "no_time_compatible_s1", "s1_track_pass"};
+constexpr std::array<const char*, 3> TIMING_METRIC_NAMES{
+    "free_slope_rms", "best_fixed_speed_rms", "delta_rms"};
+constexpr std::array<const char*, 3> TIMING_METRIC_LABELS{
+    "Free-slope RMS (time units)", "Best fixed-speed RMS (time units)",
+    "Fixed-speed best RMS - free-slope RMS (time units)"};
+
+struct TimingMetricSummary {
+    std::vector<double> values;
+    double quartile(double probability) const
+    {
+        if (values.empty()) return std::numeric_limits<double>::quiet_NaN();
+        auto sorted = values;
+        std::sort(sorted.begin(), sorted.end());
+        const double position = probability * (sorted.size() - 1);
+        const auto lower = static_cast<std::size_t>(std::floor(position));
+        const auto upper = static_cast<std::size_t>(std::ceil(position));
+        const double fraction = position - lower;
+        return sorted[lower] * (1.0 - fraction) + sorted[upper] * fraction;
+    }
+};
+
+struct TimingOutcomeSlice {
+    CompositionSelection selection;
+    std::array<long long, 4> outcomes{}; // no S1, no time, insufficient, pass
+    std::array<std::array<TimingMetricSummary, 3>, 2> metrics{};
+};
+
+struct TimingOutcomeResult {
+    std::vector<TimingOutcomeSlice> slices;
+};
+
+static TimingOutcomeResult computeS234TimingByS1Outcome(
+    const std::vector<const CandidateDiagnostic*>& records)
+{
+    TimingOutcomeResult result;
+    std::vector<CompositionScanInfo> scans;
+    const auto selections = failureCompositionSelections(scans);
+    constexpr std::array<const char*, 6> includedScans{
+        "cutflow", "distance_free_rms", "spatial_free_rms",
+        "weighted_chi2ndof", "legacy_residual_mm", "legacy_unweighted_q_mm2"};
+    for (const auto& selection : selections) {
+        if (!selection.configured ||
+            std::find(includedScans.begin(), includedScans.end(),
+                      selection.scan) == includedScans.end()) continue;
+        TimingOutcomeSlice slice{selection};
+        for (const auto* record : records) {
+            if (record->quality != CandidateQuality::valid ||
+                !selection.keep(*record)) continue;
+            const auto outcome = classifyS1(record->response, FAILURE_COMPOSITION_PE);
+            ++slice.outcomes[static_cast<std::size_t>(outcome)];
+            int group = -1;
+            if (record->response.s1Coincidences > 0 &&
+                record->response.timeCompatibleS1 == 0) {
+                group = 0;
+            } else if (outcome == S1Outcome::pass) {
+                group = 1;
+            }
+            if (group < 0) continue;
+            const auto& time = record->time;
+            if (time.valid && std::isfinite(time.rms))
+                slice.metrics[group][0].values.push_back(time.rms);
+            if (time.fixedSpeedValid &&
+                std::isfinite(time.fixedSpeedBestRMS) &&
+                std::isfinite(time.deltaRMS)) {
+                slice.metrics[group][1].values.push_back(time.fixedSpeedBestRMS);
+                slice.metrics[group][2].values.push_back(time.deltaRMS);
+            }
+        }
+        result.slices.push_back(std::move(slice));
+    }
+    return result;
+}
+
+static void writeS234TimingByS1Outcome()
+{
+    std::vector<const CandidateDiagnostic*> records;
+    for (const auto& slot : slotDiagnostics)
+        for (const auto& record : slot.s234) records.push_back(&record);
+    const auto result = computeS234TimingByS1Outcome(records);
+    const std::string stem = plotPath("S234_timingByS1Outcome");
+    std::ofstream csv(stem + ".csv"), notes(stem + ".txt");
+    TFile output((stem + ".root").c_str(), "RECREATE");
+    if (!csv || !notes || output.IsZombie())
+        throw std::runtime_error("Cannot open S234 timing-by-S1-outcome outputs");
+
+    csv << std::setprecision(17)
+        << "scan,selection,definition,category,selected_candidates,no_s1_coincidence,"
+           "no_time_compatible_s1,insufficient_layers,s1_track_pass,metric,valid_timing,"
+           "q25,median,q75\n";
+    notes << "S234 timing metrics by S1 response and track-quality slice.\n"
+          << "Population: valid, unambiguous merged S2/S3/S4 components; one row per component.\n"
+          << "no_time_compatible_s1: at least one reconstructed S1 exists in the event, but "
+             "this candidate has none time-compatible with both window endpoints.\n"
+          << "s1_track_pass: a time-compatible S1 coincidence gives >= "
+          << MIN_LAYERS << " of " << N_LAYERS << " layers above "
+          << FAILURE_COMPOSITION_PE << " PE on one side; combined is side0 OR side1.\n"
+          << "Other candidates (no reconstructed S1, or compatible S1 but insufficient PE) "
+             "are counted in the cohort totals but are not in either plotted group.\n"
+          << "Slices reuse the configured failure-composition track-quality scans. "
+             "Distance, free-slope RMS, delta RMS, and weighted fit requirements are "
+             "inclusive and ANDed as specified by each scan; unavailable stages are omitted.\n"
+          << "Timing metrics use existing per-candidate fits. Invalid values are omitted "
+             "only from that metric's quartiles; all candidate counts remain reported.\n"
+          << "Points show median and interquartile range (25th-75th percentiles), "
+             "not confidence intervals or independent-event uncertainties.\n"
+          << "Command line: " << selectionOptions.commandLine << '\n';
+
+    TTree tree("timingByS1Outcome",
+               "S234 timing metric quartiles by exclusive S1 response group and quality slice");
+    tree.SetDirectory(nullptr);
+    std::string scanName, selectionName, definition, categoryName, metricName;
+    Double_t cutValue = std::numeric_limits<double>::quiet_NaN();
+    Long64_t selectedCandidates = 0, noS1 = 0, noTime = 0, insufficient = 0, pass = 0;
+    Long64_t validTiming = 0;
+    Double_t q25 = 0, median = 0, q75 = 0;
+    tree.Branch("scan", &scanName);
+    tree.Branch("selection", &selectionName);
+    tree.Branch("definition", &definition);
+    tree.Branch("cutValue", &cutValue, "cutValue/D");
+    tree.Branch("category", &categoryName);
+    tree.Branch("selectedCandidates", &selectedCandidates, "selectedCandidates/L");
+    tree.Branch("noS1Coincidence", &noS1, "noS1Coincidence/L");
+    tree.Branch("noTimeCompatibleS1", &noTime, "noTimeCompatibleS1/L");
+    tree.Branch("insufficientLayers", &insufficient, "insufficientLayers/L");
+    tree.Branch("s1TrackPass", &pass, "s1TrackPass/L");
+    tree.Branch("metric", &metricName);
+    tree.Branch("validTiming", &validTiming, "validTiming/L");
+    tree.Branch("q25", &q25, "q25/D");
+    tree.Branch("median", &median, "median/D");
+    tree.Branch("q75", &q75, "q75/D");
+
+    std::set<std::string> writtenScans;
+    const std::array<int, 2> colors{kBlue + 1, kRed + 1};
+    for (const auto& slice : result.slices) {
+        scanName = slice.selection.scan;
+        selectionName = slice.selection.name;
+        definition = slice.selection.definition;
+        cutValue = slice.selection.cut;
+        selectedCandidates = std::accumulate(slice.outcomes.begin(),
+                                              slice.outcomes.end(), 0LL);
+        noS1 = slice.outcomes[0];
+        noTime = slice.outcomes[1];
+        insufficient = slice.outcomes[2];
+        pass = slice.outcomes[3];
+        notes << scanName << '/' << selectionName << ": " << definition
+              << "; candidates=" << selectedCandidates << ", no S1=" << noS1
+              << ", no time-compatible S1=" << noTime
+              << ", insufficient PE=" << insufficient << ", S1 track pass=" << pass << '\n';
+        for (std::size_t group = 0; group < TIMING_OUTCOME_NAMES.size(); ++group) {
+            categoryName = TIMING_OUTCOME_NAMES[group];
+            for (std::size_t metric = 0; metric < TIMING_METRIC_NAMES.size(); ++metric) {
+                metricName = TIMING_METRIC_NAMES[metric];
+                const auto& values = slice.metrics[group][metric];
+                validTiming = static_cast<Long64_t>(values.values.size());
+                q25 = values.quartile(0.25);
+                median = values.quartile(0.5);
+                q75 = values.quartile(0.75);
+                csv << scanName << ',' << selectionName << ','
+                    << quotedCSVField(definition) << ',' << categoryName << ','
+                    << selectedCandidates << ',' << noS1 << ',' << noTime << ','
+                    << insufficient << ',' << pass << ',' << metricName << ','
+                    << validTiming << ',' << q25 << ',' << median << ',' << q75 << '\n';
+                if (tree.Fill() < 0)
+                    throw std::runtime_error("Cannot fill timingByS1Outcome");
+            }
+        }
+        writtenScans.insert(scanName);
+    }
+
+    for (const auto& scan : writtenScans) {
+        std::vector<const TimingOutcomeSlice*> slices;
+        for (const auto& slice : result.slices)
+            if (slice.selection.scan == scan) slices.push_back(&slice);
+        for (std::size_t metric = 0; metric < TIMING_METRIC_NAMES.size(); ++metric) {
+            TCanvas canvas(("cTimingByS1_" + scan + "_" +
+                            TIMING_METRIC_NAMES[metric]).c_str(), "", 1500, 850);
+            canvas.SetTopMargin(0.18);
+            canvas.SetBottomMargin(slices.size() > 8 ? 0.28 : 0.18);
+            canvas.SetLeftMargin(0.12);
+            canvas.SetRightMargin(0.05);
+            const double xMin = 0.5, xMax = slices.size() + 0.5;
+            double yMin = std::numeric_limits<double>::infinity();
+            double yMax = -std::numeric_limits<double>::infinity();
+            for (const auto* slice : slices) {
+                for (std::size_t group = 0; group < TIMING_OUTCOME_NAMES.size(); ++group) {
+                    const auto& summary = slice->metrics[group][metric];
+                    if (summary.values.empty()) continue;
+                    yMin = std::min(yMin, summary.quartile(0.25));
+                    yMax = std::max(yMax, summary.quartile(0.75));
+                }
+            }
+            if (!std::isfinite(yMin) || !std::isfinite(yMax)) {
+                yMin = 0.0;
+                yMax = 1.0;
+            } else {
+                const double padding = std::max(0.05, (yMax - yMin) * 0.15);
+                yMin = std::max(0.0, yMin - padding);
+                yMax += padding;
+            }
+            TH1D frame(("frameTimingByS1_" + scan + "_" +
+                        TIMING_METRIC_NAMES[metric]).c_str(), "", slices.size(),
+                       xMin, xMax);
+            frame.SetDirectory(nullptr);
+            frame.SetStats(false);
+            frame.SetMinimum(yMin);
+            frame.SetMaximum(yMax);
+            frame.SetTitle(("S234 timing by S1 outcome, " + scan + " quality slices;" +
+                            std::string(scan == "cutflow" ? "Track-quality stage" :
+                                        "Track-quality slice") + ";" +
+                            TIMING_METRIC_LABELS[metric]).c_str());
+            frame.GetXaxis()->SetLabelSize(slices.size() > 8 ? 0.024 : 0.03);
+            frame.GetXaxis()->SetLabelOption("v");
+            for (std::size_t i = 0; i < slices.size(); ++i)
+                frame.GetXaxis()->SetBinLabel(i + 1, slices[i]->selection.label.c_str());
+            frame.Draw("AXIS");
+            std::array<TGraphAsymmErrors, 2> graphs;
+            TLegend legend(0.12, 0.82, 0.88, 0.92);
+            legend.SetNColumns(2);
+            legend.SetBorderSize(0);
+            legend.SetFillStyle(0);
+            for (std::size_t group = 0; group < graphs.size(); ++group) {
+                auto& graph = graphs[group];
+                graph.SetName((scan + "_" + TIMING_METRIC_NAMES[metric] + "_" +
+                               TIMING_OUTCOME_NAMES[group]).c_str());
+                graph.SetMarkerStyle(group == 0 ? 20 : 21);
+                graph.SetMarkerColor(colors[group]);
+                graph.SetLineColor(colors[group]);
+                for (std::size_t i = 0; i < slices.size(); ++i) {
+                    const auto& summary = slices[i]->metrics[group][metric];
+                    if (summary.values.empty()) continue;
+                    const double center = static_cast<double>(i + 1) +
+                        (group == 0 ? -0.12 : 0.12);
+                    const double low = summary.quartile(0.25);
+                    const double mid = summary.quartile(0.5);
+                    const double high = summary.quartile(0.75);
+                    const int point = graph.GetN();
+                    graph.SetPoint(point, center, mid);
+                    graph.SetPointError(point, 0, 0, mid - low, high - mid);
+                }
+                graph.Draw("P SAME");
+                legend.AddEntry(&graph, TIMING_OUTCOME_NAMES[group], "lep");
+                output.cd();
+                if (graph.Write() <= 0)
+                    throw std::runtime_error("Cannot write timing outcome graph");
+            }
+            legend.Draw();
+            plotNotes({"Median and interquartile range; candidates, not independent events.",
+                       "no_time_compatible_s1 requires reconstructed S1 but zero compatible S1; "
+                       "s1_track_pass requires a compatible S1 and >=3/4 layers at 8 PE."});
+            const std::string filename = stem + "_" + scan + "_" +
+                                         TIMING_METRIC_NAMES[metric] + ".pdf";
+            std::vector<std::string> table;
+            for (const auto* slice : slices) {
+                for (std::size_t group = 0; group < TIMING_OUTCOME_NAMES.size(); ++group) {
+                    const auto& summary = slice->metrics[group][metric];
+                    table.push_back(slice->selection.label + " / " +
+                        TIMING_OUTCOME_NAMES[group] + ": candidates=" +
+                        std::to_string(group == 0 ? slice->outcomes[1] : slice->outcomes[3]) +
+                        ", valid timing=" + std::to_string(summary.values.size()) +
+                        ", q25/median/q75=" +
+                        (summary.values.empty() ? std::string("NA") :
+                         format5(summary.quartile(0.25)) + "/" +
+                         format5(summary.quartile(0.5)) + "/" +
+                         format5(summary.quartile(0.75))));
+                }
+            }
+            saveWithCountTable(canvas, filename, table);
+        }
+    }
+    output.cd();
+    if (tree.Write() <= 0) throw std::runtime_error("Cannot write timingByS1Outcome tree");
+    csv.close();
+    notes.close();
+    if (!csv || !notes) throw std::runtime_error("Cannot write S234 timing outcome summaries");
+    output.Close();
+    gROOT->cd();
+    std::cout << "S234 timing by S1 outcome written: " << stem
+              << ".{csv,txt,root} and per-scan metric PDFs\n";
 }
 
 static void validateComposition(const CompositionPoint& point,

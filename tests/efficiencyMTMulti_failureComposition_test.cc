@@ -184,6 +184,52 @@ void testCompositionCounts()
     }
 }
 
+void testTimingOutcomes()
+{
+    selectionOptions = SelectionOptions{};
+    auto records = population();
+    records[1].time.valid = records[1].time.fixedSpeedValid = true;
+    records[1].time.rms = 2;
+    records[1].time.fixedSpeedBestRMS = 3;
+    records[1].time.deltaRMS = 1;
+    records[2].time.valid = records[2].time.fixedSpeedValid = true;
+    records[2].time.rms = 1;
+    records[2].time.fixedSpeedBestRMS = 2;
+    records[2].time.deltaRMS = 1;
+    records[3].time.valid = records[3].time.fixedSpeedValid = true;
+    records[3].time.rms = 3;
+    records[3].time.fixedSpeedBestRMS = 4;
+    records[3].time.deltaRMS = 1;
+    std::vector<const CandidateDiagnostic*> pointers;
+    for (const auto& r : records) pointers.push_back(&r);
+    const auto result = computeS234TimingByS1Outcome(pointers);
+    const TimingOutcomeSlice* baseline = nullptr;
+    const TimingOutcomeSlice* distance100 = nullptr;
+    for (const auto& slice : result.slices) {
+        if (slice.selection.scan == "cutflow" && slice.selection.name == "none")
+            baseline = &slice;
+        if (slice.selection.scan == "legacy_residual_mm" &&
+            slice.selection.name == "residual_le_100_mm")
+            distance100 = &slice;
+    }
+    CHECK(baseline && distance100);
+    if (baseline) {
+        CHECK((baseline->outcomes == std::array<long long, 4>{1, 2, 1, 2}));
+        CHECK(baseline->metrics[0][0].values.size() == 1);
+        CHECK(baseline->metrics[0][0].quartile(0.5) == 2);
+        CHECK(baseline->metrics[0][1].values.size() == 1);
+        CHECK(baseline->metrics[1][0].values.size() == 2);
+        CHECK(baseline->metrics[1][0].quartile(0.5) == 2);
+        CHECK(baseline->metrics[1][1].quartile(0.25) == 2.5);
+        CHECK(baseline->metrics[1][1].quartile(0.75) == 3.5);
+    }
+    if (distance100) {
+        CHECK(distance100->outcomes[1] == 2);
+        CHECK(distance100->outcomes[3] == 1);
+        CHECK(distance100->metrics[1][0].values.size() == 1);
+    }
+}
+
 void testZeroFailures()
 {
     selectionOptions = SelectionOptions{};
@@ -385,6 +431,11 @@ void testOutputs()
                                          "_" + side + ".pdf")) > 0);
     CHECK(fs::file_size(plotPath("S234_failureComposition.txt")) > 0);
     CHECK(fs::file_size(plotPath("S234_failureComposition_availability.csv")) > 0);
+    CHECK(fs::file_size(plotPath("S234_timingByS1Outcome.csv")) > 0);
+    CHECK(fs::file_size(plotPath("S234_timingByS1Outcome.txt")) > 0);
+    CHECK(fs::file_size(plotPath("S234_timingByS1Outcome.root")) > 0);
+    CHECK(fs::file_size(plotPath("S234_timingByS1Outcome_cutflow_free_slope_rms.pdf")) > 0);
+    CHECK(fs::file_size(plotPath("S234_timingByS1Outcome_legacy_residual_mm_delta_rms.pdf")) > 0);
 
     std::ifstream csv(plotPath("S234_failureComposition.csv"));
     std::string row;
@@ -486,6 +537,7 @@ int main()
     initializeThresholds();
     testSideClassification();
     testCompositionCounts();
+    testTimingOutcomes();
     testZeroFailures();
     testConfiguredCutflowAndWeighted();
     testJointCutsAndArguments();

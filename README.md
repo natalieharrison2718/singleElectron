@@ -226,6 +226,18 @@ merged-component and tuple counting. `S234_<policy>_uniqueVsAllCombinations`
 comparison plots show the S1 response for merged S2/S3/S4 components versus
 raw S2/S3/S4 tuples; S1 is a response, not an added denominator requirement.
 
+`S234_timingByS1Outcome.{pdf,csv,root,txt}` provides timing-fit quartiles in the
+configured track-quality slices. It contrasts valid unambiguous merged
+S2/S3/S4 components where reconstructed S1 exists but none is time-compatible
+with the candidate window against components that pass the >=3-of-4-layer S1
+response at 8 PE with a time-compatible coincidence. Candidates with no
+reconstructed S1 or with a compatible but insufficient-PE response remain in
+the reported slice totals, but are not either plotted cohort. The PDFs plot
+median and interquartile ranges for free-slope RMS, best fixed-speed RMS, and
+their difference; CSV/ROOT outputs retain counts, quartiles, slice definitions,
+and full-precision values. This is candidate-level diagnostic output, not
+particle identification or independent-event uncertainty.
+
 All modes use the same modern response: S23 `|t2-t3|<=25`, S234
 `max(t)-min(t)<=25`, and S1 within **50 of both window endpoints**. A nominal
 pass requires >=3/4 layers on one side of **one** compatible S1 coincidence;
