@@ -268,6 +268,82 @@ void testConfiguredCutflowAndWeighted()
           std::isnan(selected[0].weightedChi2NDoF));
 }
 
+void testJointCutsAndArguments()
+{
+    const auto parse = [](std::vector<std::string> arguments) {
+        std::vector<char*> argv;
+        for (auto& argument : arguments) argv.push_back(argument.data());
+        return parseArguments(static_cast<int>(argv.size()), argv.data());
+    };
+    CHECK(parse({"efficiency", "--free-rms", "1.5", "--distance-mm", "300",
+                "--output-dir", "/tmp/joint-plots"}));
+    CHECK(selectionOptions.freeRMS == 1.5 && selectionOptions.distanceMM == 300);
+    CHECK(selectionOptions.outputDir == "/tmp/joint-plots");
+    for (const char* option : {"--free-rms", "--distance-mm"}) {
+        for (const char* value : {"-1", "nan", "inf", "1x", "1e999"}) {
+           bool threw = false;
+           try { parse({"efficiency", option, value}); }
+           catch (const std::invalid_argument&) { threw = true; }
+           CHECK(threw);
+        }
+    }
+    bool missingPath = false;
+    try { parse({"efficiency", "--output-dir"}); }
+    catch (const std::invalid_argument&) { missingPath = true; }
+    CHECK(missingPath);
+    CHECK(parse({"efficiency", "--free-rms", "1.5", "--distance-mm", "300"}));
+    auto records = population();
+    for (auto& r : records) {
+        r.time.valid = true;
+        r.time.rms = 1;
+    }
+    records[0].residualMM = 300;
+    records[0].time.rms = 1.5; // both inclusive boundaries
+    records[1].time.rms = std::nextafter(1.5, 2.0);
+    records[2].residualMM = std::nextafter(300.0, 301.0);
+    records[3].time.rms = std::numeric_limits<double>::quiet_NaN();
+    records[4].residualMM = records[4].time.rms = 0;
+    records[5].time.valid = false;
+    auto result = compute(records);
+    for (const auto& key : {std::pair{"cutflow", "spatial_plus_free_rms"},
+                          std::pair{"distance_free_rms", "residual_le_300_mm"},
+                          std::pair{"spatial_free_rms", "rms_le_1.5"}}) {
+        const auto* point = find(result, key.first, key.second);
+        CHECK(point);
+        if (point)
+           for (int level = 0; level < 2; ++level)
+               for (int side = 0; side < 3; ++side)
+                   expectCounts(point->counts[level][side], 2, 0, {1, 0, 1}, __LINE__);
+    }
+    records[3].time.rms = std::numeric_limits<double>::infinity();
+    CHECK(find(compute(records), "cutflow", "spatial_plus_free_rms")->counts[0][0].selected == 2);
+
+    CHECK(parse({"efficiency", "--free-rms", "1.625", "--distance-mm", "312.25"}));
+    result = compute(records);
+    CHECK(find(result, "distance_free_rms", "residual_le_312.25_mm"));
+    CHECK(find(result, "spatial_free_rms", "rms_le_1.625"));
+    // Off-grid requested values appear exactly once and scans remain nested.
+    for (const auto& scan : result.scans) {
+        long long previous = result.reference[0];
+        int requested = 0;
+        for (const auto& point : result.points) {
+           if (point.selection.scan != scan.scan || !point.selection.configured) continue;
+           CHECK(point.counts[0][0].selected <= previous);
+           previous = point.counts[0][0].selected;
+           if ((scan.scan == "distance_free_rms" && point.selection.cut == 312.25) ||
+               (scan.scan == "spatial_free_rms" && point.selection.cut == 1.625)) ++requested;
+        }
+        if (scan.scan == "distance_free_rms" || scan.scan == "spatial_free_rms")
+           CHECK(requested == 1);
+    }
+    CHECK(parse({"efficiency", "--free-rms", "0", "--distance-mm", "0"}));
+    result = compute(records);
+    const auto* zero = find(result, "cutflow", "spatial_plus_free_rms");
+    CHECK(zero);
+    if (zero) expectCounts(zero->counts[0][0], 1, 0, {0, 0, 1}, __LINE__);
+    selectionOptions = SelectionOptions{};
+}
+
 std::vector<std::string> columns(const std::string& row)
 {
     std::istringstream input(row);
@@ -285,11 +361,15 @@ void testOutputs()
     fs::create_directories(base);
     selectionOptions = SelectionOptions{};
     selectionOptions.outputDir = base.string();
+    selectionOptions.distanceMM = 300;
+    selectionOptions.freeRMS = 1.5;
     slotDiagnostics.clear();
     slotDiagnostics.resize(2);
     auto records = population();
     int nominalIndex = 0;
     for (std::size_t i = 0; i < records.size(); ++i) {
+        records[i].time.valid = true;
+        records[i].time.rms = i == 1 ? 2 : 1;
         // As selectS234 does: nominal (d <= 100 mm) valid candidates get an index.
         if (records[i].quality == CandidateQuality::valid &&
             records[i].residualMM <= NOMINAL_S234_DISTANCE_MM)
@@ -309,12 +389,12 @@ void testOutputs()
     std::ifstream csv(plotPath("S234_failureComposition.csv"));
     std::string row;
     std::getline(csv, row);
-    CHECK(columns(row).size() == 32);
+    CHECK(columns(row).size() == 41);
     int rows = 0, noneRows = 0;
     while (std::getline(csv, row)) {
         const auto c = columns(row);
-        CHECK(c.size() == 32);
-        if (c.size() != 32) continue;
+        CHECK(c.size() == 41);
+        if (c.size() != 41) continue;
         ++rows;
         if (c[6] == "0") {
             CHECK(c[11] == "NA" && c[17] == "NA");
@@ -323,6 +403,18 @@ void testOutputs()
         const long long failed = std::stoll(c[13]);
         CHECK(std::stoll(c[14]) + std::stoll(c[15]) + std::stoll(c[16]) == failed);
         CHECK(std::stoll(c[11]) == std::stoll(c[12]) + failed);
+        double sumRates = 0;
+        for (int k = 0; k < 3; ++k) {
+            if (std::stoll(c[11]) == 0) {
+                CHECK(c[32 + 3 * k] == "NA");
+                continue;
+            }
+            const double rate = std::stod(c[32 + 3 * k]);
+            CHECK(std::fabs(rate - std::stoll(c[14 + k]) / std::stod(c[11])) < 1e-15);
+            CHECK(std::stod(c[33 + 3 * k]) <= rate && std::stod(c[34 + 3 * k]) >= rate);
+            sumRates += rate;
+        }
+        if (std::stoll(c[11]) > 0) CHECK(std::fabs(sumRates - std::stod(c[26])) < 1e-15);
         if (failed == 0) CHECK(c[17] == "NA" && c[20] == "NA" && c[23] == "NA");
         if (c[0] == "cutflow" && c[2] == "none" && c[8] == "combined_OR") {
             ++noneRows;
@@ -337,17 +429,38 @@ void testOutputs()
     TFile root(plotPath("S234_failureComposition.root").c_str());
     auto* tree = root.Get<TTree>("failureComposition");
     CHECK(tree && tree->GetEntries() == rows);
+    CHECK(tree && tree->GetBranch("rate") && tree->GetBranch("rateLow") && tree->GetBranch("rateHigh"));
     auto* availability = root.Get<TTree>("scanAvailability");
-    CHECK(availability && availability->GetEntries() == 5);
+    CHECK(availability && availability->GetEntries() == 7);
     auto* reference = root.Get<TTree>("reference");
     CHECK(reference && reference->GetEntries() == 1);
     auto* graph = root.Get<TGraphAsymmErrors>(
         "frac_noTimeCompatibleS1_legacy_residual_mm_event_combined_OR");
     CHECK(graph && graph->GetN() == 11);
     if (graph && graph->GetN() > 0) CHECK(graph->GetPointY(0) == 0.0);
+    for (const char* scan : {"distance_free_rms", "spatial_free_rms"})
+        for (const char* level : COMPOSITION_LEVEL_NAMES)
+            for (const char* side : RESPONSE_SIDE_NAMES) {
+                const std::string tag = std::string(scan) + "_" + level + "_" + side;
+                for (const char* prefix : {"frac_noS1_", "rate_noS1_", "inefficiency_", "retention_"}) {
+                    auto* joint = root.Get<TGraphAsymmErrors>((prefix + tag).c_str());
+                    CHECK(joint && joint->GetN() > 0);
+                }
+            }
+    auto* rate = root.Get<TGraphAsymmErrors>("rate_noTimeCompatibleS1_cutflow_candidate_combined_OR");
+    CHECK(rate && rate->GetN() == 3);
+    if (rate && rate->GetN() == 3) {
+        CHECK(std::fabs(rate->GetPointY(0) - 2.0 / 6) < 1e-15);
+        CHECK(rate->GetPointY(2) == 1.0 / 4);
+        const auto cp = fractionCP(1, 4);
+        CHECK(std::fabs(rate->GetErrorYlow(2) - (cp.value - cp.low)) < 1e-15);
+        CHECK(std::fabs(rate->GetErrorYhigh(2) - (cp.high - cp.value)) < 1e-15);
+    }
     root.Close();
 
     // Zero-failure population: no fabricated composition points.
+    selectionOptions = SelectionOptions{};
+    selectionOptions.outputDir = base.string();
     slotDiagnostics.resize(1);
     slotDiagnostics[0].s234.push_back(record(5, 0, 1, 1, 1, 1, 50, 50));
     writeS234FailureComposition();
@@ -356,6 +469,8 @@ void testOutputs()
     auto* ineff = zero.Get<TGraphAsymmErrors>("inefficiency_cutflow_candidate_combined_OR");
     CHECK(noS1 && noS1->GetN() == 0);
     CHECK(ineff && ineff->GetN() == 1 && ineff->GetPointY(0) == 0.0);
+    auto* zeroRate = zero.Get<TGraphAsymmErrors>("rate_noS1_cutflow_candidate_combined_OR");
+    CHECK(zeroRate && zeroRate->GetN() == 1 && zeroRate->GetPointY(0) == 0.0);
     zero.Close();
     slotDiagnostics.clear();
     selectionOptions = SelectionOptions{};
@@ -373,6 +488,7 @@ int main()
     testCompositionCounts();
     testZeroFailures();
     testConfiguredCutflowAndWeighted();
+    testJointCutsAndArguments();
     testOutputs();
     if (failures) {
         std::cerr << failures << " failure-composition check(s) failed\n";

@@ -191,7 +191,7 @@ static void printUsage(const char* executable)
         << "The assumed coincidence-position resolutions are sigmaLong=137 mm and "
            "sigmaTrans=10 mm (not detector calibration).\n"
         << "The distance, timing, and spatial cuts are optional and combined with AND "
-           "only in the staged cutflow of the S234 failure-composition diagnostic;\n"
+           "in the staged cutflow and joint scans of the S234 failure-composition diagnostic;\n"
            "they do not change the nominal S234 selection or S1 association.\n";
 }
 
@@ -3989,6 +3989,45 @@ static std::vector<CompositionSelection> failureCompositionSelections(
                    std::isfinite(r.time.deltaRMS) && r.time.deltaRMS <= *deltaCut;
         }});
 
+    scans.push_back({"distance_free_rms", "Distance scan at configured free-slope RMS", bool(freeCut),
+        freeCut ? freeText + "; scan distance, including the configured distance; no other cuts"
+                : "UNAVAILABLE: --free-rms not configured"});
+    if (freeCut) {
+        selections.push_back({"distance_free_rms", "none", "no distance cut", freeText, "",
+            std::numeric_limits<double>::quiet_NaN(), true, freeOK});
+        std::vector<double> cuts(S234_DISTANCE_SCAN_MM.begin(), S234_DISTANCE_SCAN_MM.end());
+        if (distanceCut) cuts.push_back(*distanceCut);
+        std::sort(cuts.begin(), cuts.end(), std::greater<double>());
+        cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+        for (double cut : cuts)
+            selections.push_back({"distance_free_rms", "residual_le_" + cutText(cut) + "_mm",
+                "d#leq" + cutText(cut), freeText + " AND legacy S3 residual <= " +
+                cutText(cut) + " mm", "mm", cut, true,
+                [freeOK, cut](const CandidateDiagnostic& r) {
+                    return freeOK(r) && r.residualMM <= cut;
+                }});
+    }
+    scans.push_back({"spatial_free_rms", "Free-slope RMS scan at configured spatial cuts",
+        spatialConfigured, spatialConfigured
+            ? spatialText + "; scan free RMS, including the configured RMS; no delta RMS cut"
+            : "UNAVAILABLE: no spatial cut configured"});
+    if (spatialConfigured) {
+        selections.push_back({"spatial_free_rms", "none", "no RMS cut", spatialText, "",
+            std::numeric_limits<double>::quiet_NaN(), true, spatial});
+        std::vector<double> cuts(S234_TIME_RMS_SCAN.begin(), S234_TIME_RMS_SCAN.end());
+        if (freeCut) cuts.push_back(*freeCut);
+        std::sort(cuts.begin(), cuts.end(), std::greater<double>());
+        cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+        for (double cut : cuts)
+            selections.push_back({"spatial_free_rms", "rms_le_" + cutText(cut),
+                "RMS#leq" + cutText(cut), spatialText + " AND free-slope timing RMS <= " +
+                cutText(cut), "ns", cut, true,
+                [spatial, cut](const CandidateDiagnostic& r) {
+                    return spatial(r) && r.time.valid && std::isfinite(r.time.rms) &&
+                           r.time.rms <= cut;
+                }});
+    }
+
     // Independent cumulative spatial scans: none, then loosest to tightest.
     const bool weighted = weightedSpatialConfigured();
     scans.push_back({"weighted_chi2ndof", "Weighted spatial #chi^{2}/ndof scan", weighted,
@@ -4217,6 +4256,7 @@ static void writeFailureCompositionOutputs(const FailureCompositionResult& resul
         "Failure categories (exclusive): no S1 coincidence in event; S1 exists but none time-compatible;",
         "  time-compatible S1 but insufficient layers above threshold (for that side's own response).",
         "Composition = N_category / N_failed at THAT selection (sums to 1); inefficiency = N_failed/N_selected;",
+        "  category rate = N_category / N_selected (sums to inefficiency, not a rate per unit time);",
         "  retention = N_selected / N_reference. Empty denominators are NA and not plotted.",
         "Candidate level: each selected component counts once. Event level: an event is selected if >=1",
         "  candidate is selected; it FAILS a side only if none of its selected candidates passes that side.",
@@ -4248,7 +4288,11 @@ static void writeFailureCompositionOutputs(const FailureCompositionResult& resul
            "frac_no_time_compatible_s1_cp68_high,frac_insufficient_layers,"
            "frac_insufficient_layers_cp68_low,frac_insufficient_layers_cp68_high,"
            "inefficiency,inefficiency_cp68_low,inefficiency_cp68_high,"
-           "retention,retention_cp68_low,retention_cp68_high\n";
+           "retention,retention_cp68_low,retention_cp68_high,"
+           "rate_no_s1_coincidence,rate_no_s1_coincidence_cp68_low,rate_no_s1_coincidence_cp68_high,"
+           "rate_no_time_compatible_s1,rate_no_time_compatible_s1_cp68_low,"
+           "rate_no_time_compatible_s1_cp68_high,rate_insufficient_layers,"
+           "rate_insufficient_layers_cp68_low,rate_insufficient_layers_cp68_high\n";
 
     TFile output((stem + ".root").c_str(), "RECREATE");
     if (output.IsZombie()) throw std::runtime_error("Cannot open S234 failure-composition ROOT");
@@ -4263,6 +4307,7 @@ static void writeFailureCompositionOutputs(const FailureCompositionResult& resul
     Long64_t referenceCount = 0, selected = 0, passes = 0, failed = 0;
     Long64_t category[3]{};
     Double_t fraction[3]{}, fractionLow[3]{}, fractionHigh[3]{};
+    Double_t rate[3]{}, rateLow[3]{}, rateHigh[3]{};
     Double_t inefficiency = 0, inefficiencyLow = 0, inefficiencyHigh = 0;
     Double_t retention = 0, retentionLow = 0, retentionHigh = 0;
     tree.Branch("scan", &scanName);
@@ -4283,6 +4328,9 @@ static void writeFailureCompositionOutputs(const FailureCompositionResult& resul
     tree.Branch("fraction", fraction, "fraction[3]/D");
     tree.Branch("fractionLow", fractionLow, "fractionLow[3]/D");
     tree.Branch("fractionHigh", fractionHigh, "fractionHigh[3]/D");
+    tree.Branch("rate", rate, "rate[3]/D");
+    tree.Branch("rateLow", rateLow, "rateLow[3]/D");
+    tree.Branch("rateHigh", rateHigh, "rateHigh[3]/D");
     tree.Branch("inefficiency", &inefficiency, "inefficiency/D");
     tree.Branch("inefficiencyLow", &inefficiencyLow, "inefficiencyLow/D");
     tree.Branch("inefficiencyHigh", &inefficiencyHigh, "inefficiencyHigh/D");
@@ -4319,6 +4367,11 @@ static void writeFailureCompositionOutputs(const FailureCompositionResult& resul
                     fraction[k] = fractions[k].value;
                     fractionLow[k] = fractions[k].low;
                     fractionHigh[k] = fractions[k].high;
+                    const auto absolute = configured ? fractionCP(c.category[k], c.selected)
+                                                     : FractionCP{};
+                    rate[k] = absolute.value;
+                    rateLow[k] = absolute.low;
+                    rateHigh[k] = absolute.high;
                 }
                 FractionCP ineff, keep;
                 if (configured) {
@@ -4345,7 +4398,11 @@ static void writeFailureCompositionOutputs(const FailureCompositionResult& resul
                         << ',' << csvNumber(fractionHigh[k]);
                 csv << ',' << csvNumber(inefficiency) << ',' << csvNumber(inefficiencyLow)
                     << ',' << csvNumber(inefficiencyHigh) << ',' << csvNumber(retention)
-                    << ',' << csvNumber(retentionLow) << ',' << csvNumber(retentionHigh) << '\n';
+                    << ',' << csvNumber(retentionLow) << ',' << csvNumber(retentionHigh);
+                for (std::size_t k = 0; k < 3; ++k)
+                    csv << ',' << csvNumber(rate[k]) << ',' << csvNumber(rateLow[k])
+                        << ',' << csvNumber(rateHigh[k]);
+                csv << '\n';
                 if (tree.Fill() < 0) throw std::runtime_error("Cannot fill failure-composition tree");
                 text << sel.scan << " / " << sel.definition << ": ";
                 if (!configured) {
@@ -4360,6 +4417,8 @@ static void writeFailureCompositionOutputs(const FailureCompositionResult& resul
                      << c.category[1] << " (" << fiveOrNA(fraction[1])
                      << "), insufficient_layers=" << c.category[2] << " ("
                      << fiveOrNA(fraction[2]) << ")\n";
+                text << "  Category rates / selected: " << fiveOrNA(rate[0]) << ", "
+                     << fiveOrNA(rate[1]) << ", " << fiveOrNA(rate[2]) << '\n';
             }
         }
     }
@@ -4425,6 +4484,7 @@ static void writeFailureCompositionOutputs(const FailureCompositionResult& resul
                 if (!scan.available || plotted.empty()) continue;
                 const int n = static_cast<int>(plotted.size());
                 std::array<TGraphAsymmErrors, 3> fractionGraphs;
+                std::array<TGraphAsymmErrors, 3> rateGraphs;
                 TGraphAsymmErrors inefficiencyGraph, retentionGraph;
                 std::vector<std::string> table;
                 for (int i = 0; i < n; ++i) {
@@ -4439,6 +4499,7 @@ static void writeFailureCompositionOutputs(const FailureCompositionResult& resul
                     for (std::size_t k = 0; k < 3; ++k) {
                         f[k] = fractionCP(c.category[k], c.failures());
                         add(fractionGraphs[k], f[k]);
+                        add(rateGraphs[k], fractionCP(c.category[k], c.selected));
                     }
                     const auto ineff = fractionCP(c.failures(), c.selected);
                     const auto keep = fractionCP(c.selected, result.reference[l]);
@@ -4470,6 +4531,15 @@ static void writeFailureCompositionOutputs(const FailureCompositionResult& resul
                     if (k == 2) fractionGraphs[k].SetLineStyle(2);
                     if (fractionGraphs[k].Write() < 0)
                         throw std::runtime_error("Cannot write failure-composition graph");
+                    rateGraphs[k].SetName(("rate_" + std::string(categoryKeys[k]) + "_" +
+                                           scan.scan + "_" + tag).c_str());
+                    rateGraphs[k].SetTitle((std::string(COMPOSITION_CATEGORY_LABELS[k]) +
+                        " / selected " + levelName + "s;selection index;category rate").c_str());
+                    rateGraphs[k].SetMarkerStyle(categoryMarkers[k]);
+                    rateGraphs[k].SetMarkerColor(categoryColors[k]);
+                    rateGraphs[k].SetLineColor(categoryColors[k]);
+                    if (rateGraphs[k].Write() < 0)
+                        throw std::runtime_error("Cannot write failure-category rate graph");
                 }
                 inefficiencyGraph.SetName(("inefficiency_" + scan.scan + "_" + tag).c_str());
                 inefficiencyGraph.SetTitle("N_{failed}/N_{selected};selection index;inefficiency");
@@ -4483,8 +4553,8 @@ static void writeFailureCompositionOutputs(const FailureCompositionResult& resul
                     throw std::runtime_error("Cannot write failure-composition graph");
                 gROOT->cd();
 
-                TCanvas canvas(("cFailureComposition_" + scan.scan + "_" + tag).c_str(), "", 1300, 1300);
-                canvas.Divide(1, 2);
+                TCanvas canvas(("cFailureComposition_" + scan.scan + "_" + tag).c_str(), "", 1300, 1800);
+                canvas.Divide(1, 3);
                 const auto frame = [&](const std::string& name, const std::string& yTitle) {
                     auto histogram = std::make_unique<TH1D>(name.c_str(), (";;" + yTitle).c_str(),
                                                             n, -0.5, n - 0.5);
@@ -4512,6 +4582,19 @@ static void writeFailureCompositionOutputs(const FailureCompositionResult& resul
                                "(denominator N_{failed} at that selection; 3 categories sum to 1)",
                            "Points with N_{failed}=0 omitted (NA); pointwise 68.27% CP; counts on later pages"});
                 canvas.cd(2);
+                auto middle = frame("hCompositionFrameRates", "N_{category} / N_{selected}");
+                middle->Draw("AXIS");
+                TLegend ratesLegend(0.6, 0.45, 0.89, 0.72);
+                for (std::size_t k = 0; k < 3; ++k) {
+                    if (rateGraphs[k].GetN() > 0) rateGraphs[k].Draw("PL SAME");
+                    ratesLegend.AddEntry(&rateGraphs[k], COMPOSITION_CATEGORY_LABELS[k], "lp");
+                }
+                ratesLegend.Draw();
+                plotNotes({"Absolute category rates among SELECTED " + levelName + "s, " +
+                               RESPONSE_SIDE_LABELS[s],
+                           scan.title + ": " + scan.note,
+                           "Rates sum to inefficiency; N_{selected}=0 omitted (NA); pointwise 68.27% CP"});
+                canvas.cd(3);
                 auto bottom = frame("hCompositionFrameBottom", "fraction");
                 bottom->Draw("AXIS");
                 if (inefficiencyGraph.GetN() > 0) inefficiencyGraph.Draw("PL SAME");
