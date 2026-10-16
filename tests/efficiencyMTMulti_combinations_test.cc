@@ -235,6 +235,7 @@ void sameResponse(const ResponseCounts& a, const ResponseCounts& b)
 
 struct Snapshot {
     std::array<ResponseCounts, 6> responses;
+    std::array<ResponseCounts, 4> policyResponses;
     std::array<std::array<double, 22>, 6> histograms{};
 };
 
@@ -245,6 +246,12 @@ Snapshot runEvents(unsigned slots, bool reverse)
         mode->tracksPerEvent->Reset();
     }
     totalEvents = 0;
+    for (auto* mode : {&modeS234NoTrkQual, &modeS234AllNoTrkQual,
+                       &modeS234TrkQual, &modeS234AllTrkQual}) {
+        static_cast<ResponseCounts&>(*mode) = ResponseCounts{};
+        mode->selectedEvents = mode->totalInputEvents = mode->retentionBaseline = 0;
+        mode->ambiguousMergedComponents = 0;
+    }
     slotDiagnostics.clear();
     slotDiagnostics.resize(slots);
     combinationSlots.clear();
@@ -275,6 +282,17 @@ Snapshot runEvents(unsigned slots, bool reverse)
         }
     }
     CHECK(totalEvents == input.size());
+    aggregateTrackQualityModes();
+    bool foundAmbiguousComponent = false;
+    for (const auto& slot : slotDiagnostics) {
+        for (const auto& candidate : slot.s234) {
+            if (candidate.event == 20 && candidate.quality == CandidateQuality::ambiguous) {
+                foundAmbiguousComponent = true;
+                CHECK(!candidate.trackQualityPass);
+            }
+        }
+    }
+    CHECK(foundAmbiguousComponent);
     std::array<long long, 2> foundMismatch{}, foundRawMismatch{}, foundMatchedMismatch{};
     for (unsigned s = 0; s < slots; ++s) {
         for (int a = 0; a < 2; ++a) {
@@ -300,6 +318,7 @@ Snapshot runEvents(unsigned slots, bool reverse)
             if (r.candidateIndex >= 0) accumulateResponse(modeS234, r.response);
     }
     aggregateCombinations();
+    copyNoTrackQualityBaselines();
     Snapshot result;
     for (int m = 0; m < 6; ++m) {
         const auto& mode = *modes()[m];
@@ -323,7 +342,98 @@ Snapshot runEvents(unsigned slots, bool reverse)
     CHECK(modeS234AllNominal.tracksPerEvent->GetBinContent(21) == 1);
     CHECK(modeS234AllNominal.totalCandidates <= modeS234All.totalCandidates);
     CHECK(modeS234.totalCandidates <= modeS234Merged.totalCandidates);
+    result.policyResponses = {modeS234NoTrkQual, modeS234AllNoTrkQual,
+                              modeS234TrkQual, modeS234AllTrkQual};
+    sameResponse(modeS234NoTrkQual, modeS234Merged);
+    sameResponse(modeS234AllNoTrkQual, modeS234All);
+    sameResponse(modeS234TrkQual, modeS234);
+    sameResponse(modeS234AllTrkQual, modeS234AllNominal);
+    CHECK(modeS234NoTrkQual.totalCandidates != modeS234AllNoTrkQual.totalCandidates);
+    CHECK(modeS234NoTrkQual.selectedEvents <= modeS234NoTrkQual.totalInputEvents);
+    CHECK(modeS234TrkQual.selectedEvents <= modeS234TrkQual.totalInputEvents);
+    CHECK(modeS234TrkQual.ambiguousMergedComponents > 0);
+    CHECK(modeS234AllNoTrkQual.selectedEvents <= modeS234AllNoTrkQual.totalInputEvents);
+    CHECK(modeS234AllTrkQual.selectedEvents <= modeS234AllTrkQual.totalInputEvents);
+    CHECK(modeS234NoTrkQual.selectedEvents > modeS234TrkQual.selectedEvents);
+    CHECK(modeS234AllNoTrkQual.selectedEvents > modeS234AllTrkQual.selectedEvents);
+    CHECK(modeS234TrkQual.retentionBaseline == modeS234NoTrkQual.totalCandidates);
+    CHECK(modeS234AllTrkQual.retentionBaseline == modeS234AllNoTrkQual.totalCandidates);
     return result;
+}
+
+void testConfiguredTrackQuality()
+{
+    selectionOptions = SelectionOptions{};
+    CandidateDiagnostic record{};
+    record.residualMM = NOMINAL_S234_DISTANCE_MM;
+    CHECK(passesConfiguredTrackQuality(record));
+    record.residualMM = NOMINAL_S234_DISTANCE_MM + 0.01;
+    CHECK(!passesConfiguredTrackQuality(record));
+
+    selectionOptions.distanceMM = 300;
+    selectionOptions.freeRMS = 1.5;
+    auto hits = triplet(150);
+    const auto triplets = enumerateS234(hits);
+    CHECK(triplets.size() == 1);
+    const auto quality = configuredTrackQualityRecord(
+        tupleCandidate(triplets.front()), hits,
+        evaluateCandidate(tupleCandidate(triplets.front()), buildS1Cache(hits)));
+    CHECK(std::fabs(quality.residualMM - 150.0) < 1e-6);
+    CHECK(quality.trackQualityPass);
+    CHECK(trackQualityPolicyDescription().find("<= 300 mm") != std::string::npos);
+    CHECK(trackQualityPolicyDescription().find("free-slope RMS <= 1.5") != std::string::npos);
+
+    hits = triplet(300);
+    auto boundary = enumerateS234(hits).front();
+    auto boundaryRecord = configuredTrackQualityRecord(
+        tupleCandidate(boundary), hits,
+        evaluateCandidate(tupleCandidate(boundary), buildS1Cache(hits)));
+    CHECK(boundaryRecord.trackQualityPass);
+
+    hits = triplet(150);
+    hits[1].time = 20;
+    auto badRMS = enumerateS234(hits).front();
+    auto badRMSRecord = configuredTrackQualityRecord(
+        tupleCandidate(badRMS), hits,
+        evaluateCandidate(tupleCandidate(badRMS), buildS1Cache(hits)));
+    CHECK(!badRMSRecord.trackQualityPass);
+
+    hits = triplet(301);
+    auto badDistance = enumerateS234(hits).front();
+    auto badDistanceRecord = configuredTrackQualityRecord(
+        tupleCandidate(badDistance), hits,
+        evaluateCandidate(tupleCandidate(badDistance), buildS1Cache(hits)));
+    CHECK(!badDistanceRecord.trackQualityPass);
+
+    selectionOptions = SelectionOptions{};
+    selectionOptions.freeRMS = 1.5;
+    record = CandidateDiagnostic{};
+    record.residualMM = 150;
+    record.time.valid = true;
+    record.time.rms = 1.5;
+    CHECK(passesConfiguredTrackQuality(record));
+    record.time.rms = std::nextafter(1.5, 2.0);
+    CHECK(!passesConfiguredTrackQuality(record));
+
+    selectionOptions = SelectionOptions{};
+    selectionOptions.deltaRMS = 0.5;
+    record = CandidateDiagnostic{};
+    record.residualMM = 0;
+    record.time.fixedSpeedValid = true;
+    record.time.deltaRMS = 0.5;
+    CHECK(passesConfiguredTrackQuality(record));
+    record.time.fixedSpeedValid = false;
+    CHECK(!passesConfiguredTrackQuality(record));
+
+    selectionOptions = SelectionOptions{};
+    selectionOptions.spatialChi2NDoF = 2;
+    record = CandidateDiagnostic{};
+    record.residualMM = 0;
+    record.weightedStatus = SpatialFitStatus::valid;
+    record.weightedChi2NDoF = 2;
+    CHECK(passesConfiguredTrackQuality(record));
+    record.weightedStatus = SpatialFitStatus::noConvergence;
+    CHECK(!passesConfiguredTrackQuality(record));
 }
 
 std::vector<std::string> columns(const std::string& row)
@@ -493,6 +603,42 @@ void testResponseOutputs(const AnalysisMode& mode)
     while (auto* key = static_cast<TKey*>(next())) CHECK(objects.insert(key->GetName()).second);
 }
 
+void testPolicyOutputs()
+{
+    for (const auto* mode : {&modeS234NoTrkQual, &modeS234AllNoTrkQual,
+                             &modeS234TrkQual, &modeS234AllTrkQual}) {
+        writeInefficiency(*mode);
+        const std::string stem = mode->prefix + "_inefficiencyVsPE";
+        for (const char* suffix : {".csv", ".root", ".txt", "_atLeast3of4_logy.pdf",
+                                   "_singleLayer_vs_atLeast1orAtLeast3of4_combined_OR_logy.pdf"})
+            fileExists(stem + suffix);
+        fileExists(mode->prefix +
+                   "_inefficiencyVsPE_singleLayer_vs_atLeast1orAtLeast3of4_side0_logy.pdf");
+        std::ifstream csv(plotPath(stem + ".csv"));
+        std::string header;
+        std::getline(csv, header);
+        CHECK(header.find("provenance,command_line,retention_baseline,retention_fraction") !=
+              std::string::npos);
+        CHECK(header.find("total_input_events,events_with_candidates") != std::string::npos);
+        TFile root(plotPath(stem + ".root").c_str());
+        auto* tree = root.Get<TTree>("inefficiency");
+        CHECK(tree && tree->GetEntries() == 18 * N_KEYS);
+        if (tree) {
+            for (const char* branch : {"provenance", "commandLine", "retentionBaseline",
+                 "retentionFraction", "totalInputEvents", "eventsWithCandidates",
+                 "ambiguousMergedComponents"})
+                CHECK(tree->GetBranch(branch));
+            Long64_t totalEventsInFile = 0, selectedEvents = 0;
+            tree->SetBranchAddress("totalInputEvents", &totalEventsInFile);
+            tree->SetBranchAddress("eventsWithCandidates", &selectedEvents);
+            tree->GetEntry(0);
+            CHECK(totalEventsInFile == mode->totalInputEvents);
+            CHECK(selectedEvents == mode->selectedEvents);
+            tree->ResetBranchAddresses();
+        }
+    }
+}
+
 void testOverlay(const AnalysisMode& unique, const AnalysisMode& all, const std::string& tag)
 {
     writeCombinationOverlay(unique, all, tag, "synthetic matching policy");
@@ -604,6 +750,9 @@ int main()
     initializeThresholds();
     testEnumerationAndMerging();
     testResponseCounts();
+    testConfiguredTrackQuality();
+    selectionOptions = SelectionOptions{};
+    selectionOptions.outputDir = output.string();
     initializeS1Histograms();
     std::vector<std::unique_ptr<TH1D>> owned;
     for (auto* h : {hS1PEs, hS1SidePEs, hS1SidePEsZoom}) owned.emplace_back(h);
@@ -626,6 +775,8 @@ int main()
         sameResponse(first.responses[m], second.responses[m]);
         CHECK(first.histograms[m] == second.histograms[m]);
     }
+    for (int m = 0; m < 4; ++m)
+        sameResponse(first.policyResponses[m], second.policyResponses[m]);
     testDenominatorOutputs();
     for (auto* mode : combinationModes()) {
         finishMode(*mode);
@@ -635,6 +786,11 @@ int main()
     testOverlay(modeS23, modeS23All, "S23_timeOnly");
     testOverlay(modeS234Merged, modeS234All, "S234_timeOnly");
     testOverlay(modeS234, modeS234AllNominal, "S234_nominal");
+    testPolicyOutputs();
+    testOverlay(modeS234NoTrkQual, modeS234AllNoTrkQual,
+                "S234_noTrkQual_uniqueVsAllCombinations");
+    testOverlay(modeS234TrkQual, modeS234AllTrkQual,
+                "S234_trkQual_uniqueVsAllCombinations");
     testAnnotationEdges();
     CHECK(gROOT->GetListOfCanvases()->GetSize() == canvases);
     for (auto* mode : modes()) mode->tracksPerEvent = nullptr;
