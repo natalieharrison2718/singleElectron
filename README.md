@@ -274,10 +274,99 @@ g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
 /tmp/efficiency_combinations_test
 ```
 
-`main()` remains argument-free: the existing argument-parser and weighted-fit
-helpers are preserved but are **not** newly integrated by this change. No
-dataset denominator differences can be reported until the analysis is run
-on that dataset.
+`main()` now parses the existing options (`--help` lists them); with no
+arguments the behaviour and output directory are unchanged. These options feed
+**only** the diagnostic below and never change the nominal S234 selection or
+S1 association. No dataset denominator differences can be reported until the
+analysis is run on that dataset.
+
+### S234 failure composition versus track-quality selection
+
+At 8 PE (`FAILURE_COMPOSITION_PE`), `efficiencyMTMulti.cc` shows how the
+**composition of S1-veto failures** changes as spatial track quality tightens.
+It runs inside `aggregateDiagnostics()` before `slotDiagnostics` is cleared. It
+uses only the per-component `CandidateDiagnostic` records, which exist for
+every built S234 component regardless of `WRITE_DEBUG_FAILS`. It does **not**
+use `FailureDetails`, which has nominal failures only and no S1 hits.
+
+- **Reference (no additional cuts):** valid, unambiguous S234 merged
+  components. Each has exactly one S2/S3/S4 hit, finite positions, distinct
+  S2/S4 positions and a finite S3 residual. The reference is taken **before**
+  the nominal 100 mm cut and any timing cut. Ambiguous, invalid-coordinate,
+  degenerate (S2 = S4) and invalid-residual components are excluded and
+  counted in the notes. S23 is **out of scope**: two-point tracks have no
+  three-point spatial quality, so it is listed as *not applicable*.
+- **Independent cumulative spatial scans** each start at `none` and then go
+  from loosest to tightest. Each point is a subset of the previous point,
+  which is checked at run time.
+  - `weighted_chi2ndof`: coordinate-uncertainty-weighted line-fit chi2/ndof
+    (ndof = 2), with points `S234_WEIGHTED_CHI2NDOF_SCAN` = 1000, 100, 50, 20,
+    10, 5, 3, 2, 1 and 0.5. It is available **only** when
+    `--s2-long-axis --s3-long-axis --s4-long-axis` are all given. The fit
+    assumes the `BAR_SIGMA_TRANS_MM` = 10 mm and `BAR_SIGMA_LONG_MM` = 137 mm
+    resolutions. Without the axes the scan is reported as **UNAVAILABLE** and
+    nothing is substituted for it.
+  - `legacy_residual_mm`: the separately labelled legacy unweighted scan of
+    S3 distance from the S2/S4 line, using `S234_DISTANCE_SCAN_MM`.
+  - `legacy_unweighted_q_mm2`: the separately labelled legacy unweighted
+    line-fit Q, using `S234_LINE_FIT_Q_SCAN_MM2`. A component with an invalid
+    Q fails every cut.
+- **Staged combined cutflow** (`cutflow`), built only from configured options:
+  1. `none`;
+  2. `spatial` (`--spatial-chi2-ndof`, which requires a valid weighted fit,
+     AND/OR `--distance-mm`);
+  3. `spatial_plus_free_rms` (adds `--free-rms`);
+  4. `spatial_plus_timing_delta` (adds `--delta-rms`, which requires a valid
+     fixed-speed fit).
+
+  No timing cut is assumed. Stages that are not configured are NA and are not
+  plotted. The scan points are diagnostic choices, not validated working
+  points.
+- **Categories** (exclusive), using each side's own response:
+  - `no_s1_coincidence`;
+  - `no_time_compatible_s1`;
+  - `insufficient_layers_above_threshold`.
+
+  The side columns are `combined_OR`, `side0` and `side1`. For example, a
+  component can pass `side0` while failing `side1` as insufficient.
+- **Fractions:**
+  - **composition** = N_category / N_failed *at that selection*. The three
+    fractions sum to 1.
+  - **inefficiency** = N_failed / N_selected.
+  - **retention** = N_selected / N_reference.
+
+  Each fraction has a pointwise 68.27% Clopper-Pearson (kFCP) interval, and
+  the three category fractions are correlated. An empty denominator is NA and
+  is not plotted.
+- **Candidate versus event level:** the candidate level counts each selected
+  component once. The event level groups by `(run, subrun, event)`:
+  - An event is selected if at least one of its components is selected.
+  - It **fails** a side only if none of its selected components passes that
+    side. An event with one passing and one failing component is a pass and
+    is excluded from the event-failure denominator.
+  - The event category is "no S1" if the event has no S1 coincidence. If it
+    has one but no selected component has a time-compatible S1, the category
+    is "no time-compatible S1". Otherwise it is "insufficient layers".
+  - Candidate and event counts are stored in separate rows.
+
+Artifacts (in `--output-dir`, default `PLOT_DIR`):
+
+| File | What it contains |
+|---|---|
+| `S234_failureComposition.csv` | Integer counts and full-precision fractions, one row per scan/point/level/side. |
+| `S234_failureComposition.txt` | Notes and a table rounded to five significant figures. |
+| `S234_failureComposition_availability.csv` | Which scans are available or not applicable, and why. |
+| `S234_failureComposition.root` | Trees `failureComposition`, `scanAvailability` and `reference`, plus `TGraphAsymmErrors` named `frac_*`, `inefficiency_*` and `retention_*`. |
+| `S234_failureComposition_{candidate,event}_{combined_OR,side0,side1}.pdf` | A notes page, then for each scan a page with the failure composition on top and inefficiency and retention below, followed by integer-count tables. |
+
+Synthetic test (no data needed):
+
+```bash
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_failureComposition_test.cc $(root-config --libs) \
+    -lROOTDataFrame -o /tmp/efficiency_failure_composition_test
+/tmp/efficiency_failure_composition_test
+```
 
 ## Running the main program: truthPDGEventWide_all
 

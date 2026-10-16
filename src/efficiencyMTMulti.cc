@@ -27,6 +27,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -110,6 +111,22 @@ constexpr double INEFFICIENCY_CL = 0.682689492137;
 constexpr double BAR_SIGMA_TRANS_MM = 10.0;
 constexpr double BAR_SIGMA_LONG_MM = 137.0;
 
+// Failure-composition diagnostic: S1 response threshold and the independent
+// weighted spatial chi2/ndof scan points (ndof = 2 for S234). The scan points
+// are diagnostic only, not validated working points; the weighted fit uses the
+// assumed BAR_SIGMA_* resolutions and requires all three explicit long axes.
+constexpr int FAILURE_COMPOSITION_PE = 8;
+constexpr std::array<double, 10> S234_WEIGHTED_CHI2NDOF_SCAN{
+    0.5, 1, 2, 3, 5, 10, 20, 50, 100, 1000};
+static_assert([] {
+    double previous = 0.0;
+    for (double edge : S234_WEIGHTED_CHI2NDOF_SCAN) {
+        if (!(edge > previous)) return false;
+        previous = edge;
+    }
+    return true;
+}(), "Weighted chi2/ndof scan edges must be positive and strictly increasing");
+
 // Disable for timing runs if you do not need failure dumps.
 constexpr bool WRITE_DEBUG_FAILS = true;
 
@@ -174,7 +191,8 @@ static void printUsage(const char* executable)
         << "The assumed coincidence-position resolutions are sigmaLong=137 mm and "
            "sigmaTrans=10 mm (not detector calibration).\n"
         << "The distance, timing, and spatial cuts are optional and combined with AND "
-           "in S234_selected only.\n";
+           "only in the staged cutflow of the S234 failure-composition diagnostic;\n"
+           "they do not change the nominal S234 selection or S1 association.\n";
 }
 
 static bool parseArguments(int argc, char** argv)
@@ -1274,6 +1292,19 @@ static S1Outcome classifyS1(const CandidateResponse& response, int threshold)
         ? S1Outcome::pass : S1Outcome::insufficient_layers_above_threshold;
 }
 
+// Side index as RESPONSE_SIDE_NAMES: 0 = combined (side0 OR side1), 1 = side0,
+// 2 = side1. S1 existence/time compatibility are side independent; the pass
+// decision uses only the requested side's own response. Side 0 equals classifyS1.
+static S1Outcome classifyS1Side(const CandidateResponse& response, int side, int threshold)
+{
+    if (response.s1Coincidences == 0) return S1Outcome::no_s1_coincidence;
+    if (response.timeCompatibleS1 == 0) return S1Outcome::no_time_compatible_s1;
+    const bool pass0 = response.side0 >= threshold;
+    const bool pass1 = response.side1 >= threshold;
+    const bool pass = side == 0 ? (pass0 || pass1) : side == 1 ? pass0 : pass1;
+    return pass ? S1Outcome::pass : S1Outcome::insufficient_layers_above_threshold;
+}
+
 // Scans cached S1 hits once per candidate, independent of N_KEYS.
 static CandidateResponse evaluateCandidate(
     const Candidate& candidate,
@@ -1415,6 +1446,9 @@ struct CandidateDiagnostic {
     double lineFitQMM2 = std::numeric_limits<double>::quiet_NaN();
     TimeConsistency time;
     CandidateResponse response;
+    // Weighted spatial fit, captured for every valid candidate (diagnostic only).
+    SpatialFitStatus weightedStatus = SpatialFitStatus::notConfigured;
+    double weightedChi2NDoF = std::numeric_limits<double>::quiet_NaN();
     // Only nominal failures retain hit-level data, and only when requested.
     std::unique_ptr<FailureDetails> failure;
 };
@@ -1762,6 +1796,10 @@ static std::size_t selectS234(
         record.residualMM = distance;
         record.lineFitQMM2 = s234LineFitQMM2(candidate, hits, distance);
         record.time = s234TimeConsistency(candidate, hits);
+        // Returns notConfigured immediately unless all three long axes are set.
+        const auto weighted = fitS234WeightedLine(candidate, hits);
+        record.weightedStatus = weighted.status;
+        record.weightedChi2NDoF = weighted.chi2NDoF;
         if (distance <= NOMINAL_S234_DISTANCE_MM) {
             record.candidateIndex = static_cast<int>(selected++);
             captureFailure(record, candidate, hits);
@@ -1772,6 +1810,7 @@ static std::size_t selectS234(
 
 static void writeS234TimingComparison();
 static void writeS234TimingRegions();
+static void writeS234FailureComposition();
 
 static void aggregateDiagnostics()
 {
@@ -1877,8 +1916,9 @@ static void aggregateDiagnostics()
     }
     if (DO_S234) {
         writeS234TimingComparison();
-        // Both writers need the candidate records, before diagnostic cleanup.
+        // These writers need the candidate records, before diagnostic cleanup.
         writeS234TimingRegions();
+        writeS234FailureComposition();
     }
     slotDiagnostics.clear();
 }
@@ -3832,6 +3872,679 @@ static void writeS234TimingRegions()
     std::cout << "Timing regions written: " << stem << ".{csv,txt,root}\n";
 }
 
+// ==========================
+// S234 FAILURE COMPOSITION VS TRACK QUALITY (post-loop, diagnostic only)
+// ==========================
+// Reference: valid unambiguous S234 components (exactly one S2/S3/S4 hit, finite
+// positions, distinct S2/S4, finite residual) before any spatial or timing cut.
+// Each selection only filters this reference; selection and S1 association of
+// the analysis are unchanged. Failure categories at FAILURE_COMPOSITION_PE are
+// exclusive: no_s1_coincidence, no_time_compatible_s1,
+// insufficient_layers_above_threshold (index = S1Outcome value).
+constexpr std::array<const char*, 2> COMPOSITION_LEVEL_NAMES{"candidate", "event"};
+constexpr std::array<const char*, 3> COMPOSITION_CATEGORY_LABELS{
+    "no reconstructed S1 coincidence", "no time-compatible S1",
+    "insufficient layers above threshold"};
+
+struct CompositionCounts {
+    long long selected = 0, passes = 0;
+    std::array<long long, 3> category{};
+    long long failures() const { return selected - passes; }
+};
+
+struct CompositionSelection {
+    std::string scan, name, label, definition, unit;
+    double cut = std::numeric_limits<double>::quiet_NaN();
+    bool configured = true;
+    std::function<bool(const CandidateDiagnostic&)> keep;
+};
+
+struct CompositionPoint {
+    CompositionSelection selection;
+    // [level: candidate, event][side: combined_OR, side0, side1]
+    std::array<std::array<CompositionCounts, 3>, 2> counts{};
+};
+
+struct CompositionScanInfo {
+    std::string scan, title;
+    bool available = false;
+    std::string note;
+};
+
+struct FailureCompositionResult {
+    std::vector<CompositionScanInfo> scans;
+    std::vector<CompositionPoint> points;
+    long long built = 0, ambiguous = 0, invalidCoordinates = 0;
+    long long degenerateEndpoints = 0, invalidMetric = 0;
+    std::array<long long, 2> reference{}; // candidates, distinct events
+};
+
+static std::string cutText(double value)
+{
+    std::ostringstream text;
+    text << std::setprecision(12) << value;
+    return text.str();
+}
+
+static bool weightedSpatialConfigured()
+{
+    return selectionOptions.s2LongAxis && selectionOptions.s3LongAxis &&
+           selectionOptions.s4LongAxis;
+}
+
+static std::vector<CompositionSelection> failureCompositionSelections(
+    std::vector<CompositionScanInfo>& scans)
+{
+    std::vector<CompositionSelection> selections;
+    const auto none = [](const std::string& scan) {
+        return CompositionSelection{scan, "none", "none",
+            "no additional cuts (reference)", "", std::numeric_limits<double>::quiet_NaN(),
+            true, [](const CandidateDiagnostic&) { return true; }};
+    };
+    const auto& options = selectionOptions;
+
+    // Staged cutflow from the configured options; nothing is defaulted.
+    const auto chi2Cut = options.spatialChi2NDoF;
+    const auto distanceCut = options.distanceMM;
+    const auto freeCut = options.freeRMS;
+    const auto deltaCut = options.deltaRMS;
+    const bool spatialConfigured = chi2Cut || distanceCut;
+    const auto spatial = [chi2Cut, distanceCut](const CandidateDiagnostic& r) {
+        if (chi2Cut && !(r.weightedStatus == SpatialFitStatus::valid &&
+                         std::isfinite(r.weightedChi2NDoF) &&
+                         r.weightedChi2NDoF <= *chi2Cut)) return false;
+        if (distanceCut && !(r.residualMM <= *distanceCut)) return false;
+        return true;
+    };
+    const auto freeOK = [freeCut](const CandidateDiagnostic& r) {
+        return !freeCut || (r.time.valid && std::isfinite(r.time.rms) && r.time.rms <= *freeCut);
+    };
+    std::string spatialText;
+    if (chi2Cut) spatialText = "weighted spatial chi2/ndof <= " + cutText(*chi2Cut);
+    if (distanceCut) {
+        if (!spatialText.empty()) spatialText += " AND ";
+        spatialText += "legacy S3 residual <= " + cutText(*distanceCut) + " mm";
+    }
+    if (spatialText.empty()) spatialText = "no spatial cut configured";
+    std::string freeText = freeCut
+        ? "free-slope timing RMS <= " + cutText(*freeCut) : "";
+    scans.push_back({"cutflow", "Staged combined cutflow (configured cuts)", true,
+        "Stages: none -> configured spatial -> + configured free RMS -> + configured "
+        "delta RMS; unconfigured stages are NA and not plotted"});
+    selections.push_back(none("cutflow"));
+    selections.push_back({"cutflow", "spatial", "spatial", spatialText, "",
+        std::numeric_limits<double>::quiet_NaN(), spatialConfigured, spatial});
+    selections.push_back({"cutflow", "spatial_plus_free_rms", "+free RMS",
+        freeCut ? spatialText + " AND " + freeText : "free-slope RMS cut not configured", "",
+        freeCut ? *freeCut : std::numeric_limits<double>::quiet_NaN(), bool(freeCut),
+        [spatial, freeOK](const CandidateDiagnostic& r) { return spatial(r) && freeOK(r); }});
+    std::string deltaText = spatialText;
+    if (freeCut) deltaText += " AND " + freeText;
+    if (deltaCut) deltaText += " AND fixed-speed best RMS - free RMS <= " + cutText(*deltaCut);
+    selections.push_back({"cutflow", "spatial_plus_timing_delta", "+#DeltaRMS",
+        deltaCut ? deltaText : "delta RMS cut not configured", "",
+        deltaCut ? *deltaCut : std::numeric_limits<double>::quiet_NaN(), bool(deltaCut),
+        [spatial, freeOK, deltaCut](const CandidateDiagnostic& r) {
+            return spatial(r) && freeOK(r) && r.time.fixedSpeedValid &&
+                   std::isfinite(r.time.deltaRMS) && r.time.deltaRMS <= *deltaCut;
+        }});
+
+    // Independent cumulative spatial scans: none, then loosest to tightest.
+    const bool weighted = weightedSpatialConfigured();
+    scans.push_back({"weighted_chi2ndof", "Weighted spatial #chi^{2}/ndof scan", weighted,
+        weighted ? "Coordinate-uncertainty-weighted three-point line fit, ndof = 2; "
+                   "invalid/non-converged fits fail every finite cut"
+                 : "UNAVAILABLE: --s2-long-axis/--s3-long-axis/--s4-long-axis not all "
+                   "configured; no substitute is used"});
+    if (weighted) {
+        selections.push_back(none("weighted_chi2ndof"));
+        for (auto it = S234_WEIGHTED_CHI2NDOF_SCAN.rbegin();
+             it != S234_WEIGHTED_CHI2NDOF_SCAN.rend(); ++it) {
+            const double cut = *it;
+            selections.push_back({"weighted_chi2ndof", "chi2ndof_le_" + cutText(cut),
+                "#chi^{2}/ndof#leq" + cutText(cut),
+                "weighted spatial chi2/ndof <= " + cutText(cut), "chi2/ndof", cut, true,
+                [cut](const CandidateDiagnostic& r) {
+                    return r.weightedStatus == SpatialFitStatus::valid &&
+                           std::isfinite(r.weightedChi2NDoF) && r.weightedChi2NDoF <= cut;
+                }});
+        }
+    }
+    scans.push_back({"legacy_residual_mm", "LEGACY S3 residual scan (unweighted, not #chi^{2})",
+        true, "Legacy S3 perpendicular distance from the infinite S2/S4 line, mm; "
+              "not a weighted chi2 substitute"});
+    selections.push_back(none("legacy_residual_mm"));
+    for (auto it = S234_DISTANCE_SCAN_MM.rbegin(); it != S234_DISTANCE_SCAN_MM.rend(); ++it) {
+        const double cut = *it;
+        selections.push_back({"legacy_residual_mm", "residual_le_" + cutText(cut) + "_mm",
+            "d#leq" + cutText(cut), "legacy S3 residual <= " + cutText(cut) + " mm", "mm", cut,
+            true, [cut](const CandidateDiagnostic& r) { return r.residualMM <= cut; }});
+    }
+    scans.push_back({"legacy_unweighted_q_mm2", "LEGACY unweighted line-fit Q scan (not #chi^{2})",
+        true, "Unweighted orthogonal three-point line-fit sum of squares Q, mm^2; "
+              "invalid Q fails every finite cut; not a weighted chi2 substitute"});
+    selections.push_back(none("legacy_unweighted_q_mm2"));
+    for (auto it = S234_LINE_FIT_Q_SCAN_MM2.rbegin(); it != S234_LINE_FIT_Q_SCAN_MM2.rend(); ++it) {
+        const double cut = *it;
+        selections.push_back({"legacy_unweighted_q_mm2", "q_le_" + cutText(cut) + "_mm2",
+            "Q#leq" + cutText(cut), "legacy unweighted Q <= " + cutText(cut) + " mm2", "mm2", cut,
+            true, [cut](const CandidateDiagnostic& r) {
+                return std::isfinite(r.lineFitQMM2) && r.lineFitQMM2 >= 0.0 &&
+                       r.lineFitQMM2 <= cut;
+            }});
+    }
+    scans.push_back({"S23", "S23 spatial quality", false,
+        "NOT APPLICABLE: two-point S2/S3 tracks have no three-point spatial quality; "
+        "S23 is outside the scope of this diagnostic"});
+    return selections;
+}
+
+static void validateComposition(const CompositionPoint& point,
+                                const std::array<long long, 2>& reference)
+{
+    for (std::size_t level = 0; level < 2; ++level) {
+        const auto& sides = point.counts[level];
+        for (std::size_t side = 0; side < sides.size(); ++side) {
+            const auto& c = sides[side];
+            long long sum = 0;
+            for (const auto value : c.category) {
+                if (value < 0) throw std::runtime_error("Negative failure-category count");
+                sum += value;
+            }
+            if (c.passes < 0 || c.passes > c.selected || sum != c.failures() ||
+                c.selected > reference[level] || c.selected != sides[0].selected ||
+                c.passes > sides[0].passes)
+                throw std::runtime_error("Inconsistent S234 failure composition at " +
+                                         point.selection.scan + "/" + point.selection.name);
+        }
+    }
+}
+
+static FailureCompositionResult computeS234FailureComposition(
+    const std::vector<const CandidateDiagnostic*>& records)
+{
+    FailureCompositionResult result;
+    std::vector<const CandidateDiagnostic*> reference;
+    for (const auto* record : records) {
+        ++result.built;
+        switch (record->quality) {
+        case CandidateQuality::ambiguous: ++result.ambiguous; continue;
+        case CandidateQuality::invalidCoordinates: ++result.invalidCoordinates; continue;
+        case CandidateQuality::degenerateEndpoints: ++result.degenerateEndpoints; continue;
+        case CandidateQuality::invalidMetric: ++result.invalidMetric; continue;
+        case CandidateQuality::valid: break;
+        }
+        reference.push_back(record);
+    }
+    std::map<std::tuple<int, int, int>, std::vector<std::size_t>> events;
+    for (std::size_t i = 0; i < reference.size(); ++i)
+        events[{reference[i]->run, reference[i]->subrun, reference[i]->event}].push_back(i);
+    result.reference = {static_cast<long long>(reference.size()),
+                        static_cast<long long>(events.size())};
+
+    const auto selections = failureCompositionSelections(result.scans);
+    // Each scan/cutflow point must be a subset of the previous configured point.
+    std::map<std::string, std::size_t> lastConfigured;
+    for (std::size_t i = 0; i < selections.size(); ++i) {
+        if (!selections[i].configured) continue;
+        const auto found = lastConfigured.find(selections[i].scan);
+        if (found != lastConfigured.end()) {
+            const auto& previous = selections[found->second];
+            for (const auto* record : reference) {
+                if (selections[i].keep(*record) && !previous.keep(*record))
+                    throw std::runtime_error("Non-nested failure-composition selection: " +
+                                             selections[i].scan + "/" + selections[i].name);
+            }
+        }
+        lastConfigured[selections[i].scan] = i;
+    }
+
+    for (const auto& selection : selections) {
+        CompositionPoint point{selection, {}};
+        if (selection.configured) {
+            std::vector<char> keep(reference.size());
+            for (std::size_t i = 0; i < reference.size(); ++i)
+                keep[i] = selection.keep(*reference[i]);
+            for (std::size_t i = 0; i < reference.size(); ++i) {
+                if (!keep[i]) continue;
+                for (int side = 0; side < 3; ++side) {
+                    auto& counts = point.counts[0][side];
+                    ++counts.selected;
+                    const auto outcome = classifyS1Side(
+                        reference[i]->response, side, FAILURE_COMPOSITION_PE);
+                    if (outcome == S1Outcome::pass) ++counts.passes;
+                    else ++counts.category[static_cast<std::size_t>(outcome)];
+                }
+            }
+            // Event: fails a side if >=1 selected candidate and none passes it.
+            for (const auto& entry : events) {
+                bool any = false, s1Exists = false, timeCompatible = false;
+                std::array<bool, 3> passes{};
+                for (const auto index : entry.second) {
+                    if (!keep[index]) continue;
+                    const auto& response = reference[index]->response;
+                    any = true;
+                    s1Exists = s1Exists || response.s1Coincidences > 0;
+                    timeCompatible = timeCompatible || response.timeCompatibleS1 > 0;
+                    for (int side = 0; side < 3; ++side) {
+                        passes[side] = passes[side] || classifyS1Side(
+                            response, side, FAILURE_COMPOSITION_PE) == S1Outcome::pass;
+                    }
+                }
+                if (!any) continue;
+                for (int side = 0; side < 3; ++side) {
+                    auto& counts = point.counts[1][side];
+                    ++counts.selected;
+                    if (passes[side]) ++counts.passes;
+                    else ++counts.category[!s1Exists ? 0 : !timeCompatible ? 1 : 2];
+                }
+            }
+            validateComposition(point, result.reference);
+        }
+        result.points.push_back(std::move(point));
+    }
+    return result;
+}
+
+struct FractionCP {
+    double value = std::numeric_limits<double>::quiet_NaN();
+    double low = std::numeric_limits<double>::quiet_NaN();
+    double high = std::numeric_limits<double>::quiet_NaN();
+};
+
+// Same interval as TEfficiency::kFCP at INEFFICIENCY_CL; NaN for empty denominators.
+static FractionCP fractionCP(long long numerator, long long denominator)
+{
+    FractionCP point;
+    if (denominator <= 0) return point;
+    point.value = static_cast<double>(numerator) / static_cast<double>(denominator);
+    point.low = TEfficiency::ClopperPearson(denominator, numerator, INEFFICIENCY_CL, false);
+    point.high = TEfficiency::ClopperPearson(denominator, numerator, INEFFICIENCY_CL, true);
+    return point;
+}
+
+static std::string csvNumber(double value)
+{
+    if (std::isnan(value)) return "NA";
+    std::ostringstream text;
+    text << std::setprecision(17) << value;
+    return text.str();
+}
+
+static std::string fiveOrNA(double value)
+{
+    return std::isnan(value) ? "NA" : format5(value);
+}
+
+static void printTextPages(const std::string& file, const std::string& header,
+                           const std::vector<std::string>& lines)
+{
+    constexpr std::size_t perPage = 30;
+    for (std::size_t begin = 0; begin < std::max<std::size_t>(lines.size(), 1); begin += perPage) {
+        TCanvas page("cFailureCompositionText", "", 1400, 1000);
+        TLatex text;
+        text.SetNDC();
+        text.SetTextFont(42);
+        text.SetTextSize(0.021);
+        text.DrawLatex(0.03, 0.965, header.c_str());
+        for (std::size_t i = begin; i < std::min(begin + perPage, lines.size()); ++i)
+            text.DrawLatex(0.03, 0.925 - 0.03 * (i - begin), lines[i].c_str());
+        page.Print(file.c_str());
+    }
+}
+
+static void writeFailureCompositionOutputs(const FailureCompositionResult& result)
+{
+    const std::string stem = plotPath("S234_failureComposition");
+    const std::string pe = std::to_string(FAILURE_COMPOSITION_PE);
+    std::ofstream csv(stem + ".csv"), text(stem + ".txt"), scansCSV(stem + "_availability.csv");
+    if (!csv || !text || !scansCSV)
+        throw std::runtime_error("Cannot open S234 failure-composition outputs");
+
+    std::vector<std::string> notes{
+        "Reference (no additional cuts): valid unambiguous S234 components = exactly one S2/S3/S4,",
+        "  finite positions, distinct S2/S4, finite S3 residual; BEFORE the nominal 100 mm cut and timing cuts.",
+        "Excluded from reference: built=" + std::to_string(result.built) +
+            ", ambiguous=" + std::to_string(result.ambiguous) +
+            ", invalid coordinates=" + std::to_string(result.invalidCoordinates) +
+            ", degenerate S2=S4=" + std::to_string(result.degenerateEndpoints) +
+            ", invalid residual=" + std::to_string(result.invalidMetric),
+        "Reference: " + std::to_string(result.reference[0]) + " candidates in " +
+            std::to_string(result.reference[1]) + " distinct (run,subrun,event).",
+        "S1 response at " + pe + " PE, >=" + std::to_string(MIN_LAYERS) +
+            " of 4 layers in one time-compatible S1 (both window ends within " +
+            cutText(MAX_TIME_DIFF_S1) + "); combined = side0 OR side1.",
+        "Failure categories (exclusive): no S1 coincidence in event; S1 exists but none time-compatible;",
+        "  time-compatible S1 but insufficient layers above threshold (for that side's own response).",
+        "Composition = N_category / N_failed at THAT selection (sums to 1); inefficiency = N_failed/N_selected;",
+        "  retention = N_selected / N_reference. Empty denominators are NA and not plotted.",
+        "Candidate level: each selected component counts once. Event level: an event is selected if >=1",
+        "  candidate is selected; it FAILS a side only if none of its selected candidates passes that side.",
+        "  Event category: no S1 if none exists; else no time-compatible S1 if no selected candidate has one;",
+        "  else insufficient layers. Candidate and event counts are stored separately (never mixed).",
+        "Intervals: pointwise central 68.27% Clopper-Pearson (TEfficiency kFCP); categories are correlated.",
+        "Command line: " + selectionOptions.commandLine};
+    std::vector<std::string> scanNotes;
+    scansCSV << "scan,title,available,note\n";
+    for (const auto& scan : result.scans) {
+        scansCSV << scan.scan << ',' << quotedCSVField(scan.title) << ',' << scan.available
+                 << ',' << quotedCSVField(scan.note) << '\n';
+        scanNotes.push_back(scan.title + ": " + scan.note);
+    }
+    for (const auto& point : result.points) {
+        if (point.selection.scan == "cutflow")
+            scanNotes.push_back("Cutflow stage " + point.selection.name + ": " +
+                point.selection.definition + (point.selection.configured ? "" : " (NA)"));
+    }
+    text << "S234 failure composition versus track-quality selection (diagnostic only)\n";
+    for (const auto& line : notes) text << line << '\n';
+    for (const auto& line : scanNotes) text << line << '\n';
+
+    csv << "scan,point_index,selection,definition,cut_value,cut_unit,configured,level,side,"
+           "pe_threshold,reference_count,selected,passes,failures,n_no_s1_coincidence,"
+           "n_no_time_compatible_s1,n_insufficient_layers_above_threshold,"
+           "frac_no_s1_coincidence,frac_no_s1_coincidence_cp68_low,frac_no_s1_coincidence_cp68_high,"
+           "frac_no_time_compatible_s1,frac_no_time_compatible_s1_cp68_low,"
+           "frac_no_time_compatible_s1_cp68_high,frac_insufficient_layers,"
+           "frac_insufficient_layers_cp68_low,frac_insufficient_layers_cp68_high,"
+           "inefficiency,inefficiency_cp68_low,inefficiency_cp68_high,"
+           "retention,retention_cp68_low,retention_cp68_high\n";
+
+    TFile output((stem + ".root").c_str(), "RECREATE");
+    if (output.IsZombie()) throw std::runtime_error("Cannot open S234 failure-composition ROOT");
+    output.cd();
+    TTree tree("failureComposition",
+               "S234 failure composition; integer counts, -1 when not configured");
+    tree.SetDirectory(nullptr);
+    std::string scanName, selectionName, definition, unit, level, side;
+    Int_t pointIndex = 0, peThreshold = FAILURE_COMPOSITION_PE;
+    Bool_t configured = false;
+    Double_t cutValue = 0;
+    Long64_t referenceCount = 0, selected = 0, passes = 0, failed = 0;
+    Long64_t category[3]{};
+    Double_t fraction[3]{}, fractionLow[3]{}, fractionHigh[3]{};
+    Double_t inefficiency = 0, inefficiencyLow = 0, inefficiencyHigh = 0;
+    Double_t retention = 0, retentionLow = 0, retentionHigh = 0;
+    tree.Branch("scan", &scanName);
+    tree.Branch("pointIndex", &pointIndex, "pointIndex/I");
+    tree.Branch("selection", &selectionName);
+    tree.Branch("definition", &definition);
+    tree.Branch("cutValue", &cutValue, "cutValue/D");
+    tree.Branch("cutUnit", &unit);
+    tree.Branch("configured", &configured, "configured/O");
+    tree.Branch("level", &level);
+    tree.Branch("side", &side);
+    tree.Branch("peThreshold", &peThreshold, "peThreshold/I");
+    tree.Branch("referenceCount", &referenceCount, "referenceCount/L");
+    tree.Branch("selected", &selected, "selected/L");
+    tree.Branch("passes", &passes, "passes/L");
+    tree.Branch("failures", &failed, "failures/L");
+    tree.Branch("category", category, "category[3]/L");
+    tree.Branch("fraction", fraction, "fraction[3]/D");
+    tree.Branch("fractionLow", fractionLow, "fractionLow[3]/D");
+    tree.Branch("fractionHigh", fractionHigh, "fractionHigh[3]/D");
+    tree.Branch("inefficiency", &inefficiency, "inefficiency/D");
+    tree.Branch("inefficiencyLow", &inefficiencyLow, "inefficiencyLow/D");
+    tree.Branch("inefficiencyHigh", &inefficiencyHigh, "inefficiencyHigh/D");
+    tree.Branch("retention", &retention, "retention/D");
+    tree.Branch("retentionLow", &retentionLow, "retentionLow/D");
+    tree.Branch("retentionHigh", &retentionHigh, "retentionHigh/D");
+
+    std::map<std::string, int> positions;
+    for (std::size_t l = 0; l < 2; ++l) {
+        for (std::size_t s = 0; s < RESPONSE_SIDE_NAMES.size(); ++s) {
+            positions.clear();
+            text << "\n=== " << COMPOSITION_LEVEL_NAMES[l] << " level, "
+                 << RESPONSE_SIDE_LABELS[s] << " ===\n";
+            for (const auto& point : result.points) {
+                const auto& sel = point.selection;
+                const auto& c = point.counts[l][s];
+                pointIndex = positions[sel.scan]++;
+                scanName = sel.scan;
+                selectionName = sel.name;
+                definition = sel.definition;
+                unit = sel.unit;
+                cutValue = sel.cut;
+                configured = sel.configured;
+                level = COMPOSITION_LEVEL_NAMES[l];
+                side = RESPONSE_SIDE_NAMES[s];
+                referenceCount = result.reference[l];
+                selected = configured ? c.selected : -1;
+                passes = configured ? c.passes : -1;
+                failed = configured ? c.failures() : -1;
+                std::array<FractionCP, 3> fractions{};
+                for (std::size_t k = 0; k < 3; ++k) {
+                    category[k] = configured ? c.category[k] : -1;
+                    if (configured) fractions[k] = fractionCP(c.category[k], c.failures());
+                    fraction[k] = fractions[k].value;
+                    fractionLow[k] = fractions[k].low;
+                    fractionHigh[k] = fractions[k].high;
+                }
+                FractionCP ineff, keep;
+                if (configured) {
+                    ineff = fractionCP(c.failures(), c.selected);
+                    keep = fractionCP(c.selected, result.reference[l]);
+                }
+                inefficiency = ineff.value;
+                inefficiencyLow = ineff.low;
+                inefficiencyHigh = ineff.high;
+                retention = keep.value;
+                retentionLow = keep.low;
+                retentionHigh = keep.high;
+                const auto count = [&](long long value) {
+                    return configured ? std::to_string(value) : std::string("NA");
+                };
+                csv << scanName << ',' << pointIndex << ',' << selectionName << ','
+                    << quotedCSVField(definition) << ',' << csvNumber(cutValue) << ','
+                    << unit << ',' << configured << ',' << level << ',' << side << ','
+                    << peThreshold << ',' << referenceCount << ',' << count(c.selected) << ','
+                    << count(c.passes) << ',' << count(c.failures());
+                for (std::size_t k = 0; k < 3; ++k) csv << ',' << count(c.category[k]);
+                for (std::size_t k = 0; k < 3; ++k)
+                    csv << ',' << csvNumber(fraction[k]) << ',' << csvNumber(fractionLow[k])
+                        << ',' << csvNumber(fractionHigh[k]);
+                csv << ',' << csvNumber(inefficiency) << ',' << csvNumber(inefficiencyLow)
+                    << ',' << csvNumber(inefficiencyHigh) << ',' << csvNumber(retention)
+                    << ',' << csvNumber(retentionLow) << ',' << csvNumber(retentionHigh) << '\n';
+                if (tree.Fill() < 0) throw std::runtime_error("Cannot fill failure-composition tree");
+                text << sel.scan << " / " << sel.definition << ": ";
+                if (!configured) {
+                    text << "NA (not configured)\n";
+                    continue;
+                }
+                text << "selected=" << c.selected << "/" << result.reference[l]
+                     << " (retention " << fiveOrNA(retention) << "), passes=" << c.passes
+                     << ", failed=" << c.failures() << " (inefficiency "
+                     << fiveOrNA(inefficiency) << "); of failed: no_s1=" << c.category[0]
+                     << " (" << fiveOrNA(fraction[0]) << "), no_time_compatible_s1="
+                     << c.category[1] << " (" << fiveOrNA(fraction[1])
+                     << "), insufficient_layers=" << c.category[2] << " ("
+                     << fiveOrNA(fraction[2]) << ")\n";
+            }
+        }
+    }
+    csv.close();
+    text.close();
+    scansCSV.close();
+    if (!csv || !text || !scansCSV)
+        throw std::runtime_error("Cannot write S234 failure-composition summaries");
+    if (tree.Write() <= 0) throw std::runtime_error("Cannot write failure-composition tree");
+
+    TTree availability("scanAvailability", "Scan availability; unavailable scans are not substituted");
+    availability.SetDirectory(nullptr);
+    std::string title, note;
+    Bool_t available = false;
+    availability.Branch("scan", &scanName);
+    availability.Branch("title", &title);
+    availability.Branch("available", &available, "available/O");
+    availability.Branch("note", &note);
+    for (const auto& scan : result.scans) {
+        scanName = scan.scan;
+        title = scan.title;
+        available = scan.available;
+        note = scan.note;
+        if (availability.Fill() < 0) throw std::runtime_error("Cannot fill availability tree");
+    }
+    if (availability.Write() <= 0) throw std::runtime_error("Cannot write availability tree");
+    TTree reference("reference", "Reference counts and exclusions (integers)");
+    reference.SetDirectory(nullptr);
+    Long64_t built = result.built, ambiguous = result.ambiguous;
+    Long64_t invalidCoordinates = result.invalidCoordinates;
+    Long64_t degenerate = result.degenerateEndpoints, invalidMetric = result.invalidMetric;
+    Long64_t referenceCandidates = result.reference[0], referenceEvents = result.reference[1];
+    reference.Branch("built", &built, "built/L");
+    reference.Branch("ambiguous", &ambiguous, "ambiguous/L");
+    reference.Branch("invalidCoordinates", &invalidCoordinates, "invalidCoordinates/L");
+    reference.Branch("degenerateEndpoints", &degenerate, "degenerateEndpoints/L");
+    reference.Branch("invalidMetric", &invalidMetric, "invalidMetric/L");
+    reference.Branch("referenceCandidates", &referenceCandidates, "referenceCandidates/L");
+    reference.Branch("referenceEvents", &referenceEvents, "referenceEvents/L");
+    if (reference.Fill() < 0 || reference.Write() <= 0)
+        throw std::runtime_error("Cannot write failure-composition reference tree");
+
+    // Graph x = position of the plotted (configured) point within its scan.
+    const std::array<int, 3> categoryColors{kRed + 1, kBlue + 1, kGray + 2};
+    const std::array<int, 3> categoryMarkers{20, 21, 24};
+    const std::array<const char*, 3> categoryKeys{"noS1", "noTimeCompatibleS1", "insufficientLayers"};
+    for (std::size_t l = 0; l < 2; ++l) {
+        for (std::size_t s = 0; s < RESPONSE_SIDE_NAMES.size(); ++s) {
+            const std::string levelName = COMPOSITION_LEVEL_NAMES[l];
+            const std::string tag = levelName + "_" + RESPONSE_SIDE_NAMES[s];
+            const std::string pdf = stem + "_" + tag + ".pdf";
+            TCanvas notesCanvas("cFailureCompositionNotes", "", 1400, 1000);
+            notesCanvas.Print((pdf + "[").c_str());
+            std::vector<std::string> intro = notes;
+            intro.insert(intro.end(), scanNotes.begin(), scanNotes.end());
+            printTextPages(pdf, "S234 failure composition: " + levelName + " level, " +
+                           RESPONSE_SIDE_LABELS[s] + " (notes)", intro);
+            for (const auto& scan : result.scans) {
+                std::vector<const CompositionPoint*> plotted;
+                for (const auto& point : result.points)
+                    if (point.selection.scan == scan.scan && point.selection.configured)
+                        plotted.push_back(&point);
+                if (!scan.available || plotted.empty()) continue;
+                const int n = static_cast<int>(plotted.size());
+                std::array<TGraphAsymmErrors, 3> fractionGraphs;
+                TGraphAsymmErrors inefficiencyGraph, retentionGraph;
+                std::vector<std::string> table;
+                for (int i = 0; i < n; ++i) {
+                    const auto& c = plotted[i]->counts[l][s];
+                    const auto add = [i](TGraphAsymmErrors& graph, const FractionCP& p) {
+                        if (std::isnan(p.value)) return;
+                        const int k = graph.GetN();
+                        graph.SetPoint(k, i, p.value);
+                        graph.SetPointError(k, 0, 0, p.value - p.low, p.high - p.value);
+                    };
+                    std::array<FractionCP, 3> f{};
+                    for (std::size_t k = 0; k < 3; ++k) {
+                        f[k] = fractionCP(c.category[k], c.failures());
+                        add(fractionGraphs[k], f[k]);
+                    }
+                    const auto ineff = fractionCP(c.failures(), c.selected);
+                    const auto keep = fractionCP(c.selected, result.reference[l]);
+                    add(inefficiencyGraph, ineff);
+                    add(retentionGraph, keep);
+                    table.push_back("[" + std::to_string(i) + "] " + plotted[i]->selection.definition +
+                        ": N_{sel}=" + std::to_string(c.selected) + "/" +
+                        std::to_string(result.reference[l]) + " (retention " + fiveOrNA(keep.value) +
+                        "), N_{pass}(" + pe + " PE)=" + std::to_string(c.passes) + ", N_{fail}=" +
+                        std::to_string(c.failures()) + " (ineff " + fiveOrNA(ineff.value) + ")");
+                    table.push_back("      of failed: no S1 " + std::to_string(c.category[0]) + "/" +
+                        std::to_string(c.failures()) + " = " + fiveOrNA(f[0].value) +
+                        ", no time-compatible S1 " + std::to_string(c.category[1]) + "/" +
+                        std::to_string(c.failures()) + " = " + fiveOrNA(f[1].value) +
+                        ", insufficient layers " + std::to_string(c.category[2]) + "/" +
+                        std::to_string(c.failures()) + " = " + fiveOrNA(f[2].value));
+                }
+                output.cd();
+                for (std::size_t k = 0; k < 3; ++k) {
+                    fractionGraphs[k].SetName(("frac_" + std::string(categoryKeys[k]) + "_" +
+                                               scan.scan + "_" + tag).c_str());
+                    fractionGraphs[k].SetTitle((std::string(COMPOSITION_CATEGORY_LABELS[k]) +
+                        " / failed " + levelName + "s;selection index;fraction of failures").c_str());
+                    fractionGraphs[k].SetMarkerStyle(categoryMarkers[k]);
+                    fractionGraphs[k].SetMarkerColor(categoryColors[k]);
+                    fractionGraphs[k].SetLineColor(categoryColors[k]);
+                    fractionGraphs[k].SetMarkerSize(k < 2 ? 1.5 : 1.0);
+                    fractionGraphs[k].SetLineWidth(k < 2 ? 2 : 1);
+                    if (k == 2) fractionGraphs[k].SetLineStyle(2);
+                    if (fractionGraphs[k].Write() < 0)
+                        throw std::runtime_error("Cannot write failure-composition graph");
+                }
+                inefficiencyGraph.SetName(("inefficiency_" + scan.scan + "_" + tag).c_str());
+                inefficiencyGraph.SetTitle("N_{failed}/N_{selected};selection index;inefficiency");
+                retentionGraph.SetName(("retention_" + scan.scan + "_" + tag).c_str());
+                retentionGraph.SetTitle("N_{selected}/N_{reference};selection index;retention");
+                inefficiencyGraph.SetMarkerStyle(22);
+                retentionGraph.SetMarkerStyle(23);
+                retentionGraph.SetMarkerColor(kGreen + 2);
+                retentionGraph.SetLineColor(kGreen + 2);
+                if (inefficiencyGraph.Write() < 0 || retentionGraph.Write() < 0)
+                    throw std::runtime_error("Cannot write failure-composition graph");
+                gROOT->cd();
+
+                TCanvas canvas(("cFailureComposition_" + scan.scan + "_" + tag).c_str(), "", 1300, 1300);
+                canvas.Divide(1, 2);
+                const auto frame = [&](const std::string& name, const std::string& yTitle) {
+                    auto histogram = std::make_unique<TH1D>(name.c_str(), (";;" + yTitle).c_str(),
+                                                            n, -0.5, n - 0.5);
+                    histogram->SetDirectory(nullptr);
+                    histogram->SetStats(false);
+                    histogram->SetMinimum(0.0);
+                    histogram->SetMaximum(1.15);
+                    for (int i = 0; i < n; ++i)
+                        histogram->GetXaxis()->SetBinLabel(i + 1, plotted[i]->selection.label.c_str());
+                    histogram->GetXaxis()->SetLabelSize(0.045);
+                    return histogram;
+                };
+                canvas.cd(1);
+                auto top = frame("hCompositionFrameTop", "N_{category} / N_{failed}");
+                top->Draw("AXIS");
+                TLegend legend(0.6, 0.45, 0.89, 0.72);
+                for (std::size_t k = 0; k < 3; ++k) {
+                    if (fractionGraphs[k].GetN() > 0) fractionGraphs[k].Draw("PL SAME");
+                    legend.AddEntry(&fractionGraphs[k], COMPOSITION_CATEGORY_LABELS[k], "lp");
+                }
+                legend.Draw();
+                plotNotes({"S234 " + scan.title + ": failed " + levelName + "s, " +
+                               RESPONSE_SIDE_LABELS[s] + ", S1 at " + pe + " PE",
+                           "Fraction of FAILED " + levelName + "s at each selection "
+                               "(denominator N_{failed} at that selection; 3 categories sum to 1)",
+                           "Points with N_{failed}=0 omitted (NA); pointwise 68.27% CP; counts on later pages"});
+                canvas.cd(2);
+                auto bottom = frame("hCompositionFrameBottom", "fraction");
+                bottom->Draw("AXIS");
+                if (inefficiencyGraph.GetN() > 0) inefficiencyGraph.Draw("PL SAME");
+                if (retentionGraph.GetN() > 0) retentionGraph.Draw("PL SAME");
+                TLegend lower(0.6, 0.45, 0.89, 0.65);
+                lower.AddEntry(&inefficiencyGraph, "inefficiency N_{failed}/N_{selected}", "lp");
+                lower.AddEntry(&retentionGraph, "retention N_{selected}/N_{reference}", "lp");
+                lower.Draw();
+                plotNotes({"Inefficiency (N_{failed}/N_{selected}) is NOT the composition denominator",
+                           "Retention: N_{reference} = " + std::to_string(result.reference[l]) + " " +
+                               levelName + "s (valid unambiguous S234, no additional cuts)",
+                           "Scan points are nested (each a subset of the previous point)"});
+                canvas.Print(pdf.c_str());
+                printTextPages(pdf, "Integer " + levelName + " counts: " + scan.title + ", " +
+                               RESPONSE_SIDE_LABELS[s], table);
+            }
+            notesCanvas.Print((pdf + "]").c_str());
+        }
+    }
+    output.Close();
+    gROOT->cd();
+    std::cout << "S234 failure composition written: " << stem << ".{csv,txt,root} and "
+              << stem << "_{candidate,event}_{combined_OR,side0,side1}.pdf\n";
+}
+
+static void writeS234FailureComposition()
+{
+    std::vector<const CandidateDiagnostic*> records;
+    for (const auto& slot : slotDiagnostics)
+        for (const auto& record : slot.s234) records.push_back(&record);
+    writeFailureCompositionOutputs(computeS234FailureComposition(records));
+}
+
 // Time-consistency diagnostic for the S234 reference; all output is post-loop.
 // Independent of, and never applied to, the nominal residual selection.
 static void writeS234TimingComparison()
@@ -4832,9 +5545,11 @@ static void writeCombinationOverlay(const AnalysisMode& unique, const AnalysisMo
 
 // Define EFFICIENCY_V5_NO_MAIN to include this file in synthetic tests.
 #ifndef EFFICIENCY_V5_NO_MAIN
-int main()
+int main(int argc, char** argv)
 {
     try {
+        if (!parseArguments(argc, argv)) return 0;
+
         gROOT->SetBatch(true);
 
         // Histograms must not belong to a debug output file.
@@ -4842,7 +5557,7 @@ int main()
 
         initializeThresholds();
 
-        std::filesystem::create_directories(PLOT_DIR);
+        std::filesystem::create_directories(selectionOptions.outputDir);
 
         ROOT::EnableImplicitMT(N_THREADS);
 
