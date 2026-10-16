@@ -147,10 +147,14 @@ void testOutputs(std::vector<CandidateDiagnostic>& records)
     if (counts) {
         Long64_t candidates = 0, entries = 0, underflow = 0, overflow = 0;
         std::string family, selectionName, group, metric;
-        counts->SetBranchAddress("family", &family);
-        counts->SetBranchAddress("selection", &selectionName);
-        counts->SetBranchAddress("s1Group", &group);
-        counts->SetBranchAddress("metric", &metric);
+        auto* familyPtr = &family;
+        auto* selectionPtr = &selectionName;
+        auto* groupPtr = &group;
+        auto* metricPtr = &metric;
+        counts->SetBranchAddress("family", &familyPtr);
+        counts->SetBranchAddress("selection", &selectionPtr);
+        counts->SetBranchAddress("s1Group", &groupPtr);
+        counts->SetBranchAddress("metric", &metricPtr);
         counts->SetBranchAddress("candidates", &candidates);
         counts->SetBranchAddress("entries", &entries);
         counts->SetBranchAddress("underflow", &underflow);
@@ -165,6 +169,7 @@ void testOutputs(std::vector<CandidateDiagnostic>& records)
             }
         }
         CHECK(foundFlows);
+        counts->ResetBranchAddresses();
     }
     root.Close();
 
