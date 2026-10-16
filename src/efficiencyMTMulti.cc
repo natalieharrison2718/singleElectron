@@ -10,6 +10,7 @@
 #include <TLatex.h>
 #include <TLegend.h>
 #include <TLine.h>
+#include <TNamed.h>
 #include <TPad.h>
 #include <TROOT.h>
 #include <TString.h>
@@ -258,7 +259,13 @@ struct AnalysisMode {
 };
 
 AnalysisMode modeS23("S23", "S2/S3");
-AnalysisMode modeS234("S234", "S2/S3/S4 (unambiguous, valid, nominal distance cut)");
+// Keep the inclusive nominal population for legacy consistency checks.
+AnalysisMode modeS234(
+    "S234_distanceLE100mm", "S2/S3/S4 (unambiguous, valid, residual <= 100 mm)");
+AnalysisMode modeS234NoCut(
+    "S234", "S2/S3/S4 (unambiguous, valid, no distance cut)");
+AnalysisMode modeS234DistanceLT100(
+    "S234_distanceLT100mm", "S2/S3/S4 (unambiguous, valid, residual < 100 mm)");
 
 // ==========================
 // CANDIDATE BUILDING
@@ -1000,7 +1007,7 @@ static void initializeMode(AnalysisMode& mode)
     mode.debugTree->Branch("time", &tTime, "time/D");
     mode.debugTree->Branch("pe", &tPE, "pe/D");
     mode.debugTree->Branch("sidePE", tSidePE, "sidePE[8]/D");
-    if (&mode == &modeS234) {
+    if (&mode != &modeS23) {
         mode.debugTree->Branch("candidateIndex", &tCandidateIndex, "candidateIndex/I");
         mode.debugTree->Branch("hitIndex", &tHitIndex, "hitIndex/I");
         mode.debugTree->Branch("s2Index", &tS2Index, "s2Index/I");
@@ -1069,7 +1076,7 @@ static void dumpFailures(
         << "\tTIME WINDOW: ["
         << details.tMin << ", " << details.tMax << "]\n";
 
-    if (&mode == &modeS234) {
+    if (&mode != &modeS23) {
         tCandidateIndex = record.candidateIndex;
         tResidualMM = record.residualMM;
         tS2Index = details.sectorIndices[0];
@@ -1213,8 +1220,8 @@ static std::size_t selectS234(
         record.time = s234TimeConsistency(candidate, hits);
         if (distance <= NOMINAL_S234_DISTANCE_MM) {
             record.candidateIndex = static_cast<int>(selected++);
-            captureFailure(record, candidate, hits);
         }
+        captureFailure(record, candidate, hits);
     }
     return selected;
 }
@@ -1300,6 +1307,10 @@ static void aggregateDiagnostics()
                 ++s234Stability.invalidTime;
             }
             if (record.candidateIndex >= 0) processCandidates(modeS234, record);
+            processCandidates(modeS234NoCut, record);
+            if (record.residualMM < NOMINAL_S234_DISTANCE_MM) {
+                processCandidates(modeS234DistanceLT100, record);
+            }
         }
         slot.s23.clear();
     }
@@ -1368,6 +1379,7 @@ static void efficiency(
 
     // Exactly one cache, shared by both analyses for this event.
     const auto cache = buildS1Cache(recoHits);
+    const auto firstS234 = records.s234.size();
     if (DO_S234) {
         selectedS234 = selectS234(builtS234, recoHits, cache, run, subrun, event,
                                  records.s234);
@@ -1381,6 +1393,15 @@ static void efficiency(
         }
         if (DO_S234) {
             modeS234.tracksPerEvent->Fill(selectedS234);
+            std::size_t noCut = 0, strict = 0;
+            for (std::size_t i = firstS234; i < records.s234.size(); ++i) {
+                const auto& record = records.s234[i];
+                if (record.quality != CandidateQuality::valid) continue;
+                ++noCut;
+                strict += record.residualMM < NOMINAL_S234_DISTANCE_MM;
+            }
+            modeS234NoCut.tracksPerEvent->Fill(noCut);
+            modeS234DistanceLT100.tracksPerEvent->Fill(strict);
         }
     }
 
@@ -1431,6 +1452,17 @@ static void printSummary(const AnalysisMode& mode)
               << " candidates: " << mode.totalCandidates << '\n';
 }
 
+static std::string efficiencyAt8PELabel(const AnalysisMode& mode, const Counts& passes)
+{
+    const auto threshold = std::find(keyList.begin(), keyList.end(), 8);
+    if (&mode == &modeS23 || threshold == keyList.end()) return "";
+    if (mode.totalCandidates == 0) return " (#epsilon_{8 PE} = NA)";
+    std::ostringstream label;
+    label << " (#epsilon_{8 PE} = " << std::fixed << std::setprecision(2)
+          << 100.0 * passes[threshold - keyList.begin()] / mode.totalCandidates << "%)";
+    return label.str();
+}
+
 static void makeEfficiencyPlot(const AnalysisMode& mode)
 {
     const std::string& prefix = mode.prefix;
@@ -1468,7 +1500,8 @@ static void makeEfficiencyPlot(const AnalysisMode& mode)
     side1.SetStatisticOption(TEfficiency::kFCP);
 
     combined.SetTitle(
-        (prefix + ";Threshold (PE);Efficiency").c_str());
+        ((&mode == &modeS23 ? prefix : mode.description) +
+         ";Threshold (PE);Efficiency").c_str());
 
     const auto style =
         [](TEfficiency& efficiency, int color, int marker) {
@@ -1489,10 +1522,13 @@ static void makeEfficiencyPlot(const AnalysisMode& mode)
     side0.Draw("P SAME");
     side1.Draw("P SAME");
 
-    TLegend legend(0.65, 0.15, 0.9, 0.35);
-    legend.AddEntry(&combined, "Combined", "lep");
-    legend.AddEntry(&side0, "Side 0", "lep");
-    legend.AddEntry(&side1, "Side 1", "lep");
+    TLegend legend(&mode == &modeS23 ? 0.65 : 0.40, 0.15, 0.9, 0.35);
+    legend.AddEntry(&combined,
+                    ("Combined" + efficiencyAt8PELabel(mode, mode.passCombined)).c_str(), "lep");
+    legend.AddEntry(&side0,
+                    ("Side 0" + efficiencyAt8PELabel(mode, mode.passSide0)).c_str(), "lep");
+    legend.AddEntry(&side1,
+                    ("Side 1" + efficiencyAt8PELabel(mode, mode.passSide1)).c_str(), "lep");
     legend.Draw();
 
     canvas.SaveAs(plotPath(prefix + "_thresholdEff.pdf").c_str());
@@ -1856,7 +1892,8 @@ static void drawInefficiencyPad(
         limits->SetMarkerColor(style.color);
         if (measured->GetN() > 0) measured->Draw("P SAME");
         if (limits->GetN() > 0) limits->Draw("P SAME");
-        legend->AddEntry(measured.get(), entry->label.c_str(), "lep");
+        legend->AddEntry(measured.get(),
+                         (entry->label + efficiencyAt8PELabel(mode, *entry->pass)).c_str(), "lep");
         keep.push_back(std::move(measured));
         keep.push_back(std::move(limits));
     }
@@ -1878,7 +1915,7 @@ static void writeInefficiencyPlots(const AnalysisMode& mode,
     const std::string nominalTag = "atLeast" + std::to_string(MIN_LAYERS) + "of" +
                                    std::to_string(N_LAYERS);
     const std::string yAxis = ";S1 PE threshold (PE);Inefficiency = N_{fail} / N_{cand}";
-    const std::string head = mode.prefix + ", N_{cand} = " +
+    const std::string head = (&mode == &modeS23 ? mode.prefix : mode.description) + ", N_{cand} = " +
                              std::to_string(mode.totalCandidates) + ", 68.27% CP: ";
     const std::array<int, 3> sideColors{kBlack, kBlue, kRed};
     const std::array<int, N_LAYERS> layerColors{kBlue, kRed, kGreen + 2, kMagenta + 1};
@@ -2050,12 +2087,15 @@ static void writeInefficiency(const AnalysisMode& mode)
 
 
     if (tree.Write() <= 0) throw std::runtime_error("Cannot write inefficiency tree");
+    TNamed population("candidatePopulation", mode.description.c_str());
+    if (population.Write() <= 0) throw std::runtime_error("Cannot write population metadata");
     output.Close();
     gROOT->cd();
 
     notes << mode.prefix << " normalized S1 inefficiency vs PE threshold (data only)\n"
           << "Denominator for every series: the " << total << " " << mode.description
           << " candidates used by the existing efficiency (no S1 requirement).\n"
+          << "Line-fit Q cut: none. Time-fit cut: none.\n"
           << "Time compatibility: both candidate-window endpoints within " << MAX_TIME_DIFF_S1
           << " time units of the S1 coincidence time, as in the existing selection.\n"
           << "nominal_at_least_" << MIN_LAYERS << "_of_" << N_LAYERS << ": >= " << MIN_LAYERS
@@ -2107,6 +2147,7 @@ static void finishMode(AnalysisMode& mode)
 
         mode.debugFile->Close();
         mode.debugTree = nullptr;
+        mode.debugFile.reset();
         mode.debugText.close();
         gROOT->cd();
     }
@@ -3478,7 +3519,11 @@ int main()
         initializeS1Histograms();
 
         if (DO_S23) initializeMode(modeS23);
-        if (DO_S234) initializeMode(modeS234);
+        if (DO_S234) {
+            initializeMode(modeS234);
+            initializeMode(modeS234NoCut);
+            initializeMode(modeS234DistanceLT100);
+        }
 
         ROOT::RDataFrame dataFrame(chain);
         slotDiagnostics.resize(dataFrame.GetNSlots());
@@ -3502,7 +3547,11 @@ int main()
         std::cout << "\nPRINTING THRESHOLD SUMMARIES:\n";
 
         if (DO_S23) finishMode(modeS23);
-        if (DO_S234) finishMode(modeS234);
+        if (DO_S234) {
+            finishMode(modeS234);
+            finishMode(modeS234NoCut);
+            finishMode(modeS234DistanceLT100);
+        }
         if (DO_S234) {
             writeS234Stability();
             writeS234TrackQuality();
