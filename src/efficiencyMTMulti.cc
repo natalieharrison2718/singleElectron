@@ -29,6 +29,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <sstream>
 #include <stdexcept>
@@ -105,6 +106,8 @@ constexpr double SPEED_OF_LIGHT_MM_PER_NS = 299.792458;
 // Diagnostic comparison tolerance in existing time units, not a timing resolution.
 constexpr double S234_DELTA_RMS_NEAR_ZERO = 0.5;
 constexpr double INEFFICIENCY_CL = 0.682689492137;
+constexpr double BAR_SIGMA_TRANS_MM = 10.0;
+constexpr double BAR_SIGMA_LONG_MM = 137.0;
 
 // Disable for timing runs if you do not need failure dumps.
 constexpr bool WRITE_DEBUG_FAILS = true;
@@ -114,6 +117,133 @@ constexpr unsigned int N_THREADS = 0;
 
 constexpr const char* INPUT_FILE_LIST = "ntuples125026.txt";
 constexpr const char* PLOT_DIR = "../../plots/efficiency";
+
+using Axis = std::array<double, 3>;
+
+struct SelectionOptions {
+    std::optional<double> distanceMM;
+    std::optional<double> freeRMS;
+    std::optional<double> deltaRMS;
+    std::optional<double> spatialChi2NDoF;
+    std::optional<Axis> s2LongAxis, s3LongAxis, s4LongAxis;
+    std::string outputDir = PLOT_DIR;
+    std::string commandLine;
+};
+
+SelectionOptions selectionOptions;
+
+static double parseCutValue(const std::string& text, const std::string& option)
+{
+    std::size_t consumed = 0;
+    double value = 0.0;
+    try {
+        value = std::stod(text, &consumed);
+    } catch (const std::exception&) {
+        throw std::invalid_argument(option + ": expected a numeric value");
+    }
+    if (consumed != text.size() || !std::isfinite(value) || value < 0.0) {
+        throw std::invalid_argument(option + ": value must be finite and nonnegative");
+    }
+    return value;
+}
+
+static Axis parseAxis(const std::string& text, const std::string& option)
+{
+    if (text == "x") return {1.0, 0.0, 0.0};
+    if (text == "y") return {0.0, 1.0, 0.0};
+    if (text == "z") return {0.0, 0.0, 1.0};
+    throw std::invalid_argument(option + ": expected x, y, or z in global coordinates");
+}
+
+static void printUsage(const char* executable)
+{
+    std::cout
+        << "Usage: " << executable << " [options]\n"
+        << "  --distance-mm VALUE       Require legacy S3 residual <= VALUE mm\n"
+        << "  --free-rms VALUE          Require legacy free-slope timing RMS <= VALUE\n"
+        << "  --delta-rms VALUE         Require fixed-best RMS - free RMS <= VALUE\n"
+        << "  --spatial-chi2-ndof VALUE Require weighted spatial chi2/ndof <= VALUE\n"
+        << "  --s2-long-axis x|y|z      Set S2 global bar-length axis\n"
+        << "  --s3-long-axis x|y|z      Set S3 global bar-length axis\n"
+        << "  --s4-long-axis x|y|z      Set S4 global bar-length axis\n"
+        << "  --output-dir PATH         Write outputs under PATH\n"
+        << "  --help                    Print this help and exit\n"
+        << "Weighted fitting requires all three explicit axes; axes are not inferred "
+           "from detector images.\n"
+        << "The assumed coincidence-position resolutions are sigmaLong=137 mm and "
+           "sigmaTrans=10 mm (not detector calibration).\n"
+        << "The distance, timing, and spatial cuts are optional and combined with AND "
+           "in S234_selected only.\n";
+}
+
+static bool parseArguments(int argc, char** argv)
+{
+    selectionOptions = SelectionOptions{};
+    for (int i = 0; i < argc; ++i) {
+        if (i) selectionOptions.commandLine += ' ';
+        selectionOptions.commandLine += argv[i];
+    }
+    std::array<bool, 8> seen{};
+    const std::array<std::string, 8> names{
+        "--distance-mm", "--free-rms", "--delta-rms", "--spatial-chi2-ndof",
+        "--s2-long-axis", "--s3-long-axis", "--s4-long-axis", "--output-dir"};
+    for (int i = 1; i < argc; ++i) {
+        const std::string option = argv[i];
+        if (option == "--help" || option == "-h") {
+            printUsage(argv[0]);
+            return false;
+        }
+        const auto found = std::find(names.begin(), names.end(), option);
+        if (found == names.end()) throw std::invalid_argument("Unknown argument: " + option);
+        const auto index = static_cast<std::size_t>(found - names.begin());
+        if (seen[index]) throw std::invalid_argument("Repeated argument: " + option);
+        seen[index] = true;
+        if (i + 1 >= argc) throw std::invalid_argument("Missing value for " + option);
+        const std::string value = argv[++i];
+        if (index == 7) {
+            if (value.empty() || value.rfind("--", 0) == 0)
+                throw std::invalid_argument("--output-dir requires a nonempty path");
+            selectionOptions.outputDir = value;
+        } else if (index < 4) {
+            const double cut = parseCutValue(value, option);
+            if (index == 0) selectionOptions.distanceMM = cut;
+            else if (index == 1) selectionOptions.freeRMS = cut;
+            else if (index == 2) selectionOptions.deltaRMS = cut;
+            else selectionOptions.spatialChi2NDoF = cut;
+        } else {
+            const Axis axis = parseAxis(value, option);
+            if (index == 4) selectionOptions.s2LongAxis = axis;
+            else if (index == 5) selectionOptions.s3LongAxis = axis;
+            else selectionOptions.s4LongAxis = axis;
+        }
+    }
+    const bool anyAxis = selectionOptions.s2LongAxis ||
+                         selectionOptions.s3LongAxis ||
+                         selectionOptions.s4LongAxis;
+    const bool allAxes = selectionOptions.s2LongAxis &&
+                         selectionOptions.s3LongAxis &&
+                         selectionOptions.s4LongAxis;
+    if (anyAxis && !allAxes)
+        throw std::invalid_argument("Specify all of --s2-long-axis, --s3-long-axis, and --s4-long-axis");
+    if (selectionOptions.spatialChi2NDoF && !allAxes)
+        throw std::invalid_argument("--spatial-chi2-ndof requires all three explicit long axes");
+    return true;
+}
+
+static std::string selectedSampleDescription()
+{
+    std::ostringstream text;
+    text << std::setprecision(12) << "S2/S3/S4 (valid unambiguous";
+    if (selectionOptions.distanceMM) text << ", legacy distance <= " << *selectionOptions.distanceMM << " mm";
+    if (selectionOptions.freeRMS) text << ", legacy free RMS <= " << *selectionOptions.freeRMS;
+    if (selectionOptions.deltaRMS) text << ", legacy delta RMS <= " << *selectionOptions.deltaRMS;
+    if (selectionOptions.spatialChi2NDoF)
+        text << ", weighted spatial chi2/ndof <= " << *selectionOptions.spatialChi2NDoF;
+    if (!selectionOptions.distanceMM && !selectionOptions.freeRMS &&
+        !selectionOptions.deltaRMS && !selectionOptions.spatialChi2NDoF)
+        text << ", no additional cuts";
+    return text.str() + ")";
+}
 
 static_assert(STEP_PE > 0);
 static_assert(MAX_PE_THRESHOLD >= MIN_PE_THRESHOLD);
@@ -141,7 +271,7 @@ std::mutex hMutex;
 
 static std::string plotPath(const std::string& filename)
 {
-    return (std::filesystem::path(PLOT_DIR) / filename).string();
+    return (std::filesystem::path(selectionOptions.outputDir) / filename).string();
 }
 
 // ==========================
@@ -525,6 +655,346 @@ static double s234LineFitQMM2(const Candidate& candidate, const Hits& hits,
         (trace + std::sqrt(std::max(0.0, trace*trace - 4.0*product)));
     return largest > 0.0 ? product / largest
                         : std::numeric_limits<double>::quiet_NaN();
+}
+
+using Matrix3 = std::array<std::array<double, 3>, 3>;
+
+enum class SpatialFitStatus {
+    notConfigured, valid, invalidCoordinates, invalidAxes,
+    invalidCovariance, degenerate, noConvergence
+};
+
+struct WeightedSpatialFit {
+    SpatialFitStatus status = SpatialFitStatus::notConfigured;
+    bool valid = false;
+    bool converged = false;
+    double chi2 = std::numeric_limits<double>::quiet_NaN();
+    double ndof = std::numeric_limits<double>::quiet_NaN();
+    double chi2NDoF = std::numeric_limits<double>::quiet_NaN();
+    Axis anchor{
+        std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::quiet_NaN()};
+    Axis direction = anchor;
+    std::array<double, 3> projections{
+        std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::quiet_NaN()};
+};
+
+static const char* spatialFitStatusName(SpatialFitStatus status)
+{
+    switch (status) {
+    case SpatialFitStatus::notConfigured: return "not_configured";
+    case SpatialFitStatus::valid: return "valid";
+    case SpatialFitStatus::invalidCoordinates: return "invalid_coordinates";
+    case SpatialFitStatus::invalidAxes: return "invalid_axes";
+    case SpatialFitStatus::invalidCovariance: return "invalid_covariance";
+    case SpatialFitStatus::degenerate: return "degenerate";
+    case SpatialFitStatus::noConvergence: return "no_convergence";
+    }
+    return "unknown";
+}
+
+static double dot3(const Axis& a, const Axis& b)
+{
+    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+}
+
+static Axis add3(const Axis& a, const Axis& b)
+{
+    return {a[0]+b[0], a[1]+b[1], a[2]+b[2]};
+}
+
+static Axis subtract3(const Axis& a, const Axis& b)
+{
+    return {a[0]-b[0], a[1]-b[1], a[2]-b[2]};
+}
+
+static Axis scale3(const Axis& a, double scale)
+{
+    return {a[0]*scale, a[1]*scale, a[2]*scale};
+}
+
+static double norm3(const Axis& a)
+{
+    return std::hypot(a[0], a[1], a[2]);
+}
+
+static Axis multiply3(const Matrix3& matrix, const Axis& vector)
+{
+    Axis result{};
+    for (std::size_t i = 0; i < 3; ++i)
+        for (std::size_t j = 0; j < 3; ++j)
+            result[i] += matrix[i][j] * vector[j];
+    return result;
+}
+
+static bool buildInverseCovariance(const Axis& longAxis, Matrix3& inverse)
+{
+    const double length = norm3(longAxis);
+    if (!(length > 0.0) || !std::isfinite(length) ||
+        !(BAR_SIGMA_TRANS_MM > 0.0) || !(BAR_SIGMA_LONG_MM > 0.0) ||
+        !std::isfinite(BAR_SIGMA_TRANS_MM) || !std::isfinite(BAR_SIGMA_LONG_MM))
+        return false;
+    const Axis unit = scale3(longAxis, 1.0 / length);
+    const double transPrecision = 1.0 / (BAR_SIGMA_TRANS_MM * BAR_SIGMA_TRANS_MM);
+    const double longitudinalCorrection =
+        1.0 / (BAR_SIGMA_LONG_MM * BAR_SIGMA_LONG_MM) - transPrecision;
+    for (std::size_t i = 0; i < 3; ++i) {
+        for (std::size_t j = 0; j < 3; ++j) {
+            inverse[i][j] = (i == j ? transPrecision : 0.0) +
+                            longitudinalCorrection * unit[i] * unit[j];
+            if (!std::isfinite(inverse[i][j])) return false;
+        }
+    }
+    return true;
+}
+
+struct ProfiledDirection {
+    bool valid = false;
+    double objective = std::numeric_limits<double>::infinity();
+    Axis anchor{};
+    std::array<double, 3> projections{};
+};
+
+static ProfiledDirection profileDirection(
+    const Axis& direction, const std::array<Axis, 3>& points,
+    const std::array<Matrix3, 3>& precision)
+{
+    ProfiledDirection result;
+    const double directionNorm = norm3(direction);
+    if (!(directionNorm > 0.0) || !std::isfinite(directionNorm)) return result;
+    const Axis u = scale3(direction, 1.0 / directionNorm);
+    Axis center{};
+    for (const auto& point : points) center = add3(center, scale3(point, 1.0 / 3.0));
+
+    const Axis reference = std::fabs(u[0]) < std::fabs(u[1])
+        ? (std::fabs(u[0]) < std::fabs(u[2]) ? Axis{1, 0, 0} : Axis{0, 0, 1})
+        : (std::fabs(u[1]) < std::fabs(u[2]) ? Axis{0, 1, 0} : Axis{0, 0, 1});
+    Axis e1{
+        u[1]*reference[2] - u[2]*reference[1],
+        u[2]*reference[0] - u[0]*reference[2],
+        u[0]*reference[1] - u[1]*reference[0]};
+    const double e1Norm = norm3(e1);
+    if (!(e1Norm > 0.0) || !std::isfinite(e1Norm)) return result;
+    e1 = scale3(e1, 1.0 / e1Norm);
+    const Axis e2{
+        u[1]*e1[2] - u[2]*e1[1],
+        u[2]*e1[0] - u[0]*e1[2],
+        u[0]*e1[1] - u[1]*e1[0]};
+
+    std::array<Matrix3, 3> projected{};
+    Matrix3 summed{};
+    Axis summedOffset{};
+    for (std::size_t i = 0; i < 3; ++i) {
+        const Axis wu = multiply3(precision[i], u);
+        const double denominator = dot3(u, wu);
+        if (!(denominator > 0.0) || !std::isfinite(denominator)) return result;
+        for (std::size_t r = 0; r < 3; ++r) {
+            for (std::size_t c = 0; c < 3; ++c) {
+                projected[i][r][c] = precision[i][r][c] - wu[r] * wu[c] / denominator;
+                summed[r][c] += projected[i][r][c];
+            }
+        }
+        const Axis offset = subtract3(points[i], center);
+        summedOffset = add3(summedOffset, multiply3(projected[i], offset));
+    }
+
+    const Axis summedE1 = multiply3(summed, e1);
+    const Axis summedE2 = multiply3(summed, e2);
+    const double m00 = dot3(e1, summedE1), m01 = dot3(e1, summedE2);
+    const double m11 = dot3(e2, summedE2);
+    const double r0 = dot3(e1, summedOffset), r1 = dot3(e2, summedOffset);
+    const double determinant = m00*m11 - m01*m01;
+    if (!(determinant > 0.0) || !std::isfinite(determinant)) return result;
+    const double alpha = (r0*m11 - r1*m01) / determinant;
+    const double beta = (r1*m00 - r0*m01) / determinant;
+    const Axis anchor = add3(center, add3(scale3(e1, alpha), scale3(e2, beta)));
+
+    double objective = 0.0;
+    for (std::size_t i = 0; i < 3; ++i) {
+        const Axis offset = subtract3(points[i], anchor);
+        const Axis wOffset = multiply3(precision[i], offset);
+        const Axis wDirection = multiply3(precision[i], u);
+        const double denominator = dot3(u, wDirection);
+        const double projection = dot3(u, wOffset) / denominator;
+        const Axis residual = subtract3(offset, scale3(u, projection));
+        objective += dot3(residual, multiply3(precision[i], residual));
+        result.projections[i] = projection;
+    }
+    if (!std::isfinite(objective) || objective < -1e-10) return result;
+    result.valid = true;
+    result.objective = std::max(0.0, objective);
+    result.anchor = anchor;
+    return result;
+}
+
+struct DirectionMinimum {
+    bool converged = false;
+    double value = std::numeric_limits<double>::infinity();
+    double x = 0.0, y = 0.0;
+};
+
+static DirectionMinimum minimizeDirectionChart(
+    const Axis& seed, const std::array<Axis, 3>& points,
+    const std::array<Matrix3, 3>& precision)
+{
+    const Axis reference = std::fabs(seed[0]) < std::fabs(seed[1])
+        ? (std::fabs(seed[0]) < std::fabs(seed[2]) ? Axis{1, 0, 0} : Axis{0, 0, 1})
+        : (std::fabs(seed[1]) < std::fabs(seed[2]) ? Axis{0, 1, 0} : Axis{0, 0, 1});
+    Axis e1{
+        seed[1]*reference[2] - seed[2]*reference[1],
+        seed[2]*reference[0] - seed[0]*reference[2],
+        seed[0]*reference[1] - seed[1]*reference[0]};
+    e1 = scale3(e1, 1.0 / norm3(e1));
+    const Axis e2{
+        seed[1]*e1[2] - seed[2]*e1[1],
+        seed[2]*e1[0] - seed[0]*e1[2],
+        seed[0]*e1[1] - seed[1]*e1[0]};
+    const auto evaluate = [&](double x, double y) {
+        const Axis trial = add3(seed, add3(scale3(e1, x), scale3(e2, y)));
+        const auto profiled = profileDirection(trial, points, precision);
+        return profiled.valid ? profiled.objective : std::numeric_limits<double>::infinity();
+    };
+
+    struct Vertex { double x, y, value; };
+    std::array<Vertex, 3> simplex{{{0, 0, evaluate(0, 0)},
+                                    {0.2, 0, evaluate(0.2, 0)},
+                                    {0, 0.2, evaluate(0, 0.2)}}};
+    for (int iteration = 0; iteration < 800; ++iteration) {
+        std::sort(simplex.begin(), simplex.end(),
+                  [](const Vertex& a, const Vertex& b) { return a.value < b.value; });
+        const double diameter = std::max({
+            std::hypot(simplex[0].x-simplex[1].x, simplex[0].y-simplex[1].y),
+            std::hypot(simplex[0].x-simplex[2].x, simplex[0].y-simplex[2].y)});
+        const double spread = simplex[2].value - simplex[0].value;
+        if (std::isfinite(simplex[0].value) && diameter < 1e-8 &&
+            spread < 1e-10 * (1.0 + std::fabs(simplex[0].value))) {
+            return {true, simplex[0].value, simplex[0].x, simplex[0].y};
+        }
+        const double cx = 0.5 * (simplex[0].x + simplex[1].x);
+        const double cy = 0.5 * (simplex[0].y + simplex[1].y);
+        const Vertex reflected{2*cx-simplex[2].x, 2*cy-simplex[2].y,
+                               evaluate(2*cx-simplex[2].x, 2*cy-simplex[2].y)};
+        if (reflected.value < simplex[0].value) {
+            const Vertex expanded{cx+2*(reflected.x-cx), cy+2*(reflected.y-cy),
+                evaluate(cx+2*(reflected.x-cx), cy+2*(reflected.y-cy))};
+            simplex[2] = expanded.value < reflected.value ? expanded : reflected;
+        } else if (reflected.value < simplex[1].value) {
+            simplex[2] = reflected;
+        } else {
+            const bool outside = reflected.value < simplex[2].value;
+            const double cx2 = outside ? cx + 0.5*(reflected.x-cx)
+                                       : cx + 0.5*(simplex[2].x-cx);
+            const double cy2 = outside ? cy + 0.5*(reflected.y-cy)
+                                       : cy + 0.5*(simplex[2].y-cy);
+            const Vertex contracted{cx2, cy2, evaluate(cx2, cy2)};
+            if (contracted.value < (outside ? reflected.value : simplex[2].value)) {
+                simplex[2] = contracted;
+            } else {
+                for (std::size_t i = 1; i < simplex.size(); ++i) {
+                    simplex[i].x = simplex[0].x + 0.5*(simplex[i].x-simplex[0].x);
+                    simplex[i].y = simplex[0].y + 0.5*(simplex[i].y-simplex[0].y);
+                    simplex[i].value = evaluate(simplex[i].x, simplex[i].y);
+                }
+            }
+        }
+    }
+    return {};
+}
+
+static WeightedSpatialFit fitS234WeightedLine(
+    const Candidate& candidate, const Hits& hits)
+{
+    WeightedSpatialFit result;
+    if (!selectionOptions.s2LongAxis || !selectionOptions.s3LongAxis ||
+        !selectionOptions.s4LongAxis) return result;
+    const std::array<int, 3> indices{
+        candidate.s2Indices.front(), candidate.s3Indices.front(), candidate.s4Indices.front()};
+    const std::array<Axis, 3> axes{
+        *selectionOptions.s2LongAxis, *selectionOptions.s3LongAxis, *selectionOptions.s4LongAxis};
+    std::array<Axis, 3> points{};
+    std::array<Matrix3, 3> precision{};
+    for (std::size_t i = 0; i < 3; ++i) {
+        const auto& hit = hits.at(indices[i]);
+        if (hit.sectorType != static_cast<int>(i + 2)) {
+            result.status = SpatialFitStatus::invalidAxes;
+            return result;
+        }
+        points[i] = {hit.pos.x(), hit.pos.y(), hit.pos.z()};
+        for (const double coordinate : points[i]) {
+            if (!std::isfinite(coordinate)) {
+                result.status = SpatialFitStatus::invalidCoordinates;
+                return result;
+            }
+        }
+        if (!buildInverseCovariance(axes[i], precision[i])) {
+            result.status = SpatialFitStatus::invalidCovariance;
+            return result;
+        }
+    }
+    const Axis baseline = subtract3(points[2], points[0]);
+    if (!(norm3(baseline) > 1e-9) || !std::isfinite(norm3(baseline))) {
+        result.status = SpatialFitStatus::degenerate;
+        return result;
+    }
+    const Axis p31 = subtract3(points[1], points[0]);
+    const Axis p43 = subtract3(points[2], points[1]);
+    const std::array<Axis, 6> seeds{
+        baseline, p31, p43, Axis{1,0,0}, Axis{0,1,0}, Axis{0,0,1}};
+    const auto seedFit = profileDirection(baseline, points, precision);
+    if (!seedFit.valid) {
+        result.status = SpatialFitStatus::invalidCovariance;
+        return result;
+    }
+    double best = std::numeric_limits<double>::infinity();
+    ProfiledDirection bestFit;
+    bool converged = false;
+    for (const auto& rawSeed : seeds) {
+        const double length = norm3(rawSeed);
+        if (!(length > 1e-12) || !std::isfinite(length)) continue;
+        const Axis seed = scale3(rawSeed, 1.0 / length);
+        const auto minimum = minimizeDirectionChart(seed, points, precision);
+        if (!minimum.converged) continue;
+        const Axis localE1 = [&] {
+            const Axis reference = std::fabs(seed[0]) < std::fabs(seed[1])
+                ? (std::fabs(seed[0]) < std::fabs(seed[2]) ? Axis{1,0,0} : Axis{0,0,1})
+                : (std::fabs(seed[1]) < std::fabs(seed[2]) ? Axis{0,1,0} : Axis{0,0,1});
+            Axis e{seed[1]*reference[2]-seed[2]*reference[1],
+                   seed[2]*reference[0]-seed[0]*reference[2],
+                   seed[0]*reference[1]-seed[1]*reference[0]};
+            return scale3(e, 1.0 / norm3(e));
+        }();
+        const Axis localE2{
+            seed[1]*localE1[2]-seed[2]*localE1[1],
+            seed[2]*localE1[0]-seed[0]*localE1[2],
+            seed[0]*localE1[1]-seed[1]*localE1[0]};
+        Axis direction = add3(seed, add3(scale3(localE1, minimum.x),
+                                         scale3(localE2, minimum.y)));
+        direction = scale3(direction, 1.0 / norm3(direction));
+        if (dot3(direction, baseline) < 0.0) direction = scale3(direction, -1.0);
+        auto fitted = profileDirection(direction, points, precision);
+        if (fitted.valid && fitted.objective < best) {
+            best = fitted.objective;
+            bestFit = fitted;
+            result.direction = direction;
+            converged = true;
+        }
+    }
+    const double tolerance = 1e-9 * (1.0 + seedFit.objective);
+    if (!converged || best > seedFit.objective + tolerance) {
+        result.status = SpatialFitStatus::noConvergence;
+        return result;
+    }
+    result.status = SpatialFitStatus::valid;
+    result.valid = result.converged = true;
+    result.anchor = bestFit.anchor;
+    result.projections = bestFit.projections;
+    result.chi2 = best;
+    result.ndof = 2.0;
+    result.chi2NDoF = best / result.ndof;
+    return result;
 }
 
 // Time-consistency / track-quality diagnostic only; never used for selection.
