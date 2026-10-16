@@ -1660,7 +1660,7 @@ static std::vector<ResponseSeries> responseSeries(const AnalysisMode& mode)
     for (int layer = 0; layer < N_LAYERS; ++layer) {
         for (int s = 0; s < 3; ++s) {
             series.push_back({"single_layer", 1, layer, s, &mode.passLayer[layer][s],
-                              "layer " + std::to_string(layer)});
+                              "layer " + std::to_string(layer+1)});
         }
     }
     return series;
@@ -1853,7 +1853,7 @@ static void writeInefficiencyPlots(const AnalysisMode& mode,
     }
 
     // (b) Individual layers, grouped by side0, side1, combined, with reference.
-    // (c) At least 1 of 4 vs nominal multiplicity, per combined/side0/side1.
+// (c) Per-layer single-layer response vs nominal multiplicity, per side.
     const std::array<int, 3> panelOrder{1, 2, 0};
     {
         std::vector<std::unique_ptr<TObject>> keep;
@@ -1881,14 +1881,18 @@ static void writeInefficiencyPlots(const AnalysisMode& mode,
         for (int s = 0; s < 3; ++s) {
             canvas.cd(s + 1);
             const std::vector<std::pair<const ResponseSeries*, SeriesStyle>> entries{
-                {&findSeries(series, oneType, -1, s), {kOrange + 7, 24, 1}},
+                {&findSeries(series, "single_layer", 0, s), {kBlue, 20, 1}},
+                {&findSeries(series, "single_layer", 1, s), {kRed, 21, 1}},
+                {&findSeries(series, "single_layer", 2, s), {kGreen + 2, 22, 1}},
+                {&findSeries(series, "single_layer", 3, s), {kMagenta + 1, 33, 1}},
                 {&findSeries(series, nominalType, -1, s), {kBlack, 21, 1}}};
-            drawInefficiencyPad(mode, head + "#geq1 vs " + atLeastLabel(MIN_LAYERS) +
-                                          ", " + RESPONSE_SIDE_LABELS[s] + yAxis,
+            drawInefficiencyPad(mode, head + "single-layer comparison vs " +
+                                          atLeastLabel(MIN_LAYERS) +
+				", " + RESPONSE_SIDE_LABELS[s] + yAxis,
                                 entries, range, keep);
         }
         canvas.SaveAs(plotPath(mode.prefix + "_inefficiencyVsPE_atLeast1of" +
-                               std::to_string(N_LAYERS) + "_vs_" + nominalTag +
+			       std::to_string(N_LAYERS) + "_singleLayer_vs_" + nominalTag +
                                "_logy.pdf").c_str());
     }
     gStyle->SetTitleFontSize(titleSize);
