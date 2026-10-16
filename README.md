@@ -72,6 +72,20 @@ It is written to `S234_trackQualityEfficiency.{csv,root,pdf}` in the efficiency
 plot directory. It is a geometric, observational quantity, not particle
 identification.
 
+The existing CSV `efficiency`, `passed`, `failed`, and interval columns retain
+their **geometric acceptance** meaning. Appended `veto_total_retained`,
+`veto_passed`, and `veto_failed` count the candidates retained by each residual
+cut and their S1 combined-OR response at `MIN_PE_THRESHOLD` (8 PE).
+`veto_efficiency = veto_passed / veto_total_retained` and
+`veto_inefficiency = veto_failed / veto_total_retained`. The denominator has
+**no S1 requirement**, so absent or out-of-time S1 remains a failure.
+Both fractions have explicit CP68 bounds; inefficiency bounds are
+`[1 - efficiency_upper, 1 - efficiency_lower]`, and their binomial error is
+shared. Empty denominators give NaN. The `trackQualityCounts` ROOT tree has
+matching appended fields. These residual-scan outputs remain independent of
+the configured CLI quality cuts; the separately labeled `trkQual` families use
+those configured cuts.
+
 An independent three-point line-fit scan uses
 `Q = sum(d_perpendicular^2)` for the unweighted best-fit infinite 3D line
 through the S2/S3/S4 centroid. Q is in mm², not a calibrated chi-square or
@@ -537,3 +551,55 @@ What gets produced:
 - If CMake cannot locate dependencies, set `CMAKE_PREFIX_PATH` to the prefixes of your installed packages or `spack load` the packages before running the compile script.
 - If you want to enable histogram writing, edit `truthPDGEventWide_all.cc` and change `ifHist` to `true` (or expose it as a runtime option).
 - The `EventWide` constructor prints the cut values it reads on startup — confirm these prints to ensure your selection JSON was loaded correctly.
+
+## S1234 coincidence multiplicity diagnostics
+
+`efficiencyMTMulti` also writes separate `S1234_noTrkQual_multiplicity` and
+`S1234_trkQual_multiplicity` families:
+
+- **All combinations:** distinct `(S1,S2,S3,S4)` hit-index tuples. Start with the
+  existing time-compatible S234 tuples, then associate every finite S1 time
+  within `MAX_TIME_DIFF_S1` (50) of **both** tuple time endpoints, inclusive.
+  There is **no S1 PE threshold**; different S1 indices remain distinct.
+- **Unique:** connected components of those quadruples, using shared indices
+  in the same sector **OR** corresponding-sector times within the existing
+  S234 merge window (25), transitively across all four sectors. Components
+  partition the raw tuples exactly; they are **not independent physical-track
+  truth**, and S1234 counts are **not S1 veto-efficiency denominators**.
+- `noTrkQual` has no geometry/fit/quality requirement. `trkQual` filters the
+  underlying **S234 tuples before S1 association and merging**, using the existing
+  configured predicate: finite nondegenerate geometry and all active cuts ANDed.
+  With no explicit quality cuts, the default distance is <=100 mm. Explicit
+  cuts replace that default: e.g. `--distance-mm 300 --free-rms 1.5` does not
+  secretly retain the nominal 100 mm cut. A weighted spatial cut requires all
+  three explicit long axes; axes are never inferred.
+
+Each family writes an all-versus-unique overlay PDF, notes `.txt`, integer
+bin-count `.csv`, per-event `_events.csv`, and `.root` with histograms
+`allCombinations`/`uniqueComponents` and integer trees `binCounts`/`eventCounts`.
+Every input event contributes, including multiplicity zero. Visible histogram
+bins are 0..19; ROOT overflow and CSV rows marked `overflow=1` (multiplicity 20)
+contain **all multiplicities >=20**. Event rows retain exact uncapped counts,
+`run/subrun/event`, and `allMinusUnique`. Existing S23/S234 counters and veto
+denominators are unchanged.
+
+Example invocation (using the existing input file-list configuration):
+
+```bash
+./run_dir/efficiencyMTMulti --distance-mm 300 --free-rms 1.5 \
+    --output-dir plots/efficiency
+```
+
+Focused synthetic tests (ROOT/CLHEP development environment, no input data required):
+
+```bash
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_s1234_test.cc $(root-config --libs) \
+    -lROOTDataFrame -o run_dir/efficiency_s1234_test
+./run_dir/efficiency_s1234_test
+
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_veto_test.cc $(root-config --libs) \
+    -lROOTDataFrame -o run_dir/efficiency_veto_test
+./run_dir/efficiency_veto_test
+```
