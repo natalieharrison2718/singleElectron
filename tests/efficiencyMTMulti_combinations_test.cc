@@ -5,6 +5,7 @@
 
 #include <TError.h>
 #include <TKey.h>
+#include <TLeaf.h>
 #include <set>
 #include <unistd.h>
 
@@ -419,12 +420,17 @@ void testDenominatorOutputs()
 
 void testResponseOutputs(const AnalysisMode& mode)
 {
-    fileExists(mode.prefix + "_thresholdEff.pdf");
+    for (const char* side : RESPONSE_SIDE_NAMES) {
+        fileExists(mode.prefix + "_thresholdEff_" + side + ".pdf");
+        fileExists(mode.prefix + "_inefficiencyVsPE_singleLayer_" + side + "_logy.pdf");
+        fileExists(mode.prefix + "_inefficiencyVsPE_atLeast1of4_singleLayer_vs_atLeast3of4_" +
+                   side + "_logy.pdf");
+    }
+    CHECK(!std::filesystem::exists(plotPath(mode.prefix + "_thresholdEff.pdf")));
     fileExists(mode.prefix + "_thresholdFailedEvents.pdf");
     fileExists("uniqueTracksPerEvent_" + mode.prefix + ".pdf");
     const std::string stem = mode.prefix + "_inefficiencyVsPE";
-    for (const char* suffix : {".csv", ".txt", ".root", "_atLeast3of4_logy.pdf",
-         "_singleLayer_logy.pdf", "_atLeast1of4_singleLayer_vs_atLeast3of4_logy.pdf"})
+    for (const char* suffix : {".csv", ".txt", ".root", "_atLeast3of4_logy.pdf"})
         fileExists(stem + suffix);
     TFile root(plotPath(stem + ".root").c_str());
     CHECK(!root.IsZombie());
@@ -491,7 +497,10 @@ void testOverlay(const AnalysisMode& unique, const AnalysisMode& all, const std:
 {
     writeCombinationOverlay(unique, all, tag, "synthetic matching policy");
     const auto stem = tag + "_combinationComparison";
-    for (const char* suffix : {".root", ".csv", ".pdf"}) fileExists(stem + suffix);
+    for (const char* suffix : {".root", ".csv"}) fileExists(stem + suffix);
+    for (const char* side : RESPONSE_SIDE_NAMES)
+        fileExists(stem + "_" + side + ".pdf");
+    CHECK(!std::filesystem::exists(plotPath(stem + ".pdf")));
     TFile root(plotPath(stem + ".root").c_str());
     auto* tree = root.Get<TTree>("comparisonResponse");
     CHECK(tree && tree->GetEntries() == 6 * N_KEYS);
@@ -538,7 +547,13 @@ void rootMessages(int level, Bool_t abort, const char* location, const char* mes
 
 void testAnnotationEdges()
 {
-    CHECK(count8Label("empty", 0, 0).find("(NA)") != std::string::npos);
+    CHECK(format5(1.0 / 3) == "0.33333");
+    CHECK(format5(0.000012345678) == "1.2346e-05");
+    CHECK(format5(1234567) == "1.2346e+06");
+    CHECK(count8Label("empty", 0, 0).find("#epsilon = NA") != std::string::npos);
+    const auto label = count8Label("third", 1, 3);
+    CHECK(label.find("1/3; #epsilon = 0.33333^{+") != std::string::npos);
+    CHECK(label.find("}_{-") != std::string::npos);
     CHECK(count8Label("missing", 0, 3, false).find("NA/3") != std::string::npos);
     const int firstThreshold = keyList.front();
     keyList.front() = 9;
@@ -546,7 +561,8 @@ void testAnnotationEdges()
     CHECK(count8Label("missing", modeS23All.passCombined,
                       modeS23All.totalCandidates).find("NA/") != std::string::npos);
     writeCombinationOverlay(modeS23, modeS23All, "missing8", "No 8 PE threshold");
-    fileExists("missing8_combinationComparison.pdf");
+    for (const char* side : RESPONSE_SIDE_NAMES)
+        fileExists("missing8_combinationComparison_" + std::string(side) + ".pdf");
     keyList.front() = firstThreshold;
 
     AnalysisMode empty("synthetic_emptyD", "No synthetic candidates", true);
@@ -556,7 +572,8 @@ void testAnnotationEdges()
     finishMode(empty);
     writeCombinationOverlay(empty, modeS23All, "emptyD", "Empty unique denominator");
     fileExists("synthetic_emptyD_inefficiencyVsPE_atLeast3of4_logy.pdf");
-    fileExists("emptyD_combinationComparison.pdf");
+    for (const char* side : RESPONSE_SIDE_NAMES)
+        fileExists("emptyD_combinationComparison_" + std::string(side) + ".pdf");
     TFile root(plotPath("emptyD_combinationComparison.root").c_str());
     auto* graph = root.Get<TGraphAsymmErrors>("synthetic_emptyD_combined_OR");
     CHECK(graph && graph->GetN() == 0);

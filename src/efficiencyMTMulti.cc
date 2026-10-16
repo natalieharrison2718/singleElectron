@@ -1771,6 +1771,7 @@ static std::size_t selectS234(
 }
 
 static void writeS234TimingComparison();
+static void writeS234TimingRegions();
 
 static void aggregateDiagnostics()
 {
@@ -1874,7 +1875,11 @@ static void aggregateDiagnostics()
         timeCumulative.merge(s234Stability.timeBands[i]);
         s234Stability.timeScan[i] = timeCumulative;
     }
-    if (DO_S234) writeS234TimingComparison();
+    if (DO_S234) {
+        writeS234TimingComparison();
+        // Both writers need the candidate records, before diagnostic cleanup.
+        writeS234TimingRegions();
+    }
     slotDiagnostics.clear();
 }
 
@@ -2001,13 +2006,39 @@ static std::string quotedCSVField(const std::string& value)
     return escaped + '"';
 }
 
+static std::string format5(double value)
+{
+    std::ostringstream text;
+    text << std::defaultfloat << std::setprecision(5) << value;
+    return text.str();
+}
+
+static void addEfficiencyPoint(TGraphAsymmErrors& graph, double x,
+                               long long passes, long long total)
+{
+    if (total <= 0) return;
+    const double efficiency = static_cast<double>(passes) / total;
+    const double lower = TEfficiency::ClopperPearson(total, passes, INEFFICIENCY_CL, false);
+    const double upper = TEfficiency::ClopperPearson(total, passes, INEFFICIENCY_CL, true);
+    const int point = graph.GetN();
+    graph.SetPoint(point, x, efficiency);
+    graph.SetPointError(point, 0, 0, efficiency - lower, upper - efficiency);
+}
+
 static std::string count8Label(const std::string& label, long long passes,
                               long long denominator, bool available = true)
 {
-    return label + ": N_{pass}(8 PE)/D = " +
+    const std::string counts = label + ": N_{pass}(8 PE)/D = " +
         (available ? std::to_string(passes) : "NA") + "/" +
-        std::to_string(denominator) +
-        (!available || denominator <= 0 ? " (NA)" : "");
+        std::to_string(denominator);
+    if (!available || denominator <= 0) return counts + "; #epsilon = NA";
+    const double efficiency = static_cast<double>(passes) / denominator;
+    const double lower = TEfficiency::ClopperPearson(
+        denominator, passes, INEFFICIENCY_CL, false);
+    const double upper = TEfficiency::ClopperPearson(
+        denominator, passes, INEFFICIENCY_CL, true);
+    return counts + "; #epsilon = " + format5(efficiency) + "^{+" +
+        format5(upper - efficiency) + "}_{-" + format5(efficiency - lower) + "}";
 }
 
 static std::string count8Label(const std::string& label, const Counts& passes,
@@ -2150,7 +2181,7 @@ static void printSummary(const AnalysisMode& mode)
                     << '\t' << label << '\n'
                     << '\t' << GREEN << "PASSES: " << passes << RESET
                     << ", " << RED << "EFFICIENCY: "
-                    << efficiency << RESET << '\n';
+                    << format5(efficiency) << RESET << '\n';
             };
 
         std::cout << "---- KEY " << keyList[i] << " PE ----\n";
@@ -2201,9 +2232,9 @@ static void makeEfficiencyPlot(const AnalysisMode& mode)
     combined.SetStatisticOption(TEfficiency::kFCP);
     side0.SetStatisticOption(TEfficiency::kFCP);
     side1.SetStatisticOption(TEfficiency::kFCP);
-
-    combined.SetTitle(
-        (prefix + ";Threshold (PE);Efficiency").c_str());
+    combined.SetConfidenceLevel(INEFFICIENCY_CL);
+    side0.SetConfidenceLevel(INEFFICIENCY_CL);
+    side1.SetConfidenceLevel(INEFFICIENCY_CL);
 
     const auto style =
         [](TEfficiency& efficiency, int color, int marker) {
@@ -2217,25 +2248,26 @@ static void makeEfficiencyPlot(const AnalysisMode& mode)
     style(side0, kBlue, 21);
     style(side1, kRed, 22);
 
-    TCanvas canvas(("c_" + prefix).c_str(), "", 800, 600);
-
-    combined.Draw("AP");
-    canvas.Update();
-    side0.Draw("P SAME");
-    side1.Draw("P SAME");
-
-    TLegend legend(0.65, 0.15, 0.9, 0.35);
-    legend.AddEntry(&combined, "Combined", "lep");
-    legend.AddEntry(&side0, "Side 0", "lep");
-    legend.AddEntry(&side1, "Side 1", "lep");
-    legend.Draw();
-
-    plotNotes({count8Label("Combined", mode.passCombined, mode.totalCandidates),
-               count8Label("Side 0", mode.passSide0, mode.totalCandidates),
-               count8Label("Side 1", mode.passSide1, mode.totalCandidates),
-               "S1 response: #geq" + std::to_string(MIN_LAYERS) + " of " +
-               std::to_string(N_LAYERS) + " layers in one coincidence"});
-    canvas.SaveAs(plotPath(prefix + "_thresholdEff.pdf").c_str());
+    const std::array<const char*, 3> names{"combined_OR", "side0", "side1"};
+    const std::array<TEfficiency*, 3> efficiencies{&combined, &side0, &side1};
+    const std::array<const Counts*, 3> passes{
+        &mode.passCombined, &mode.passSide0, &mode.passSide1};
+    // Separate sides keep intervals and count annotations readable.
+    for (int side = 0; side < 3; ++side) {
+        auto& efficiency = *efficiencies[side];
+        efficiency.SetTitle((prefix + " / " + names[side] +
+                             ";Threshold (PE);Efficiency").c_str());
+        TLegend legend(0.65, 0.15, 0.9, 0.25);
+        TCanvas canvas(("c_" + prefix + "_" + names[side]).c_str(), "", 1000, 700);
+        efficiency.Draw("AP");
+        canvas.Update();
+        legend.AddEntry(&efficiency, names[side], "lep");
+        legend.Draw();
+        plotNotes({count8Label(names[side], *passes[side], mode.totalCandidates),
+                   "S1 response: #geq" + std::to_string(MIN_LAYERS) + " of " +
+                   std::to_string(N_LAYERS) + " layers in one coincidence; 68.27% CP"});
+        canvas.SaveAs(plotPath(prefix + "_thresholdEff_" + names[side] + ".pdf").c_str());
+    }
 }
 
 static void makeFailurePlot(const AnalysisMode& mode)
@@ -2715,48 +2747,40 @@ static void writeInefficiencyPlots(const AnalysisMode& mode,
                                "_logy.pdf").c_str());
     }
 
-    // (b) Individual layers, grouped by side0, side1, combined, with reference.
-// (c) Per-layer single-layer response vs nominal multiplicity, per side.
-    const std::array<int, 3> panelOrder{1, 2, 0};
-    {
+    // (b,c) Side-specific PDFs keep layer comparisons and intervals readable.
+    for (int s = 0; s < 3; ++s) {
         std::vector<std::unique_ptr<TObject>> keep;
-        TCanvas canvas(("cIneffLayers_" + mode.prefix).c_str(), "", 2100, 700);
-        canvas.Divide(3, 1);
-        for (int p = 0; p < 3; ++p) {
-            const int s = panelOrder[p];
-            canvas.cd(p + 1);
-            std::vector<std::pair<const ResponseSeries*, SeriesStyle>> entries;
-            for (int layer = 0; layer < N_LAYERS; ++layer) {
-                entries.push_back({&findSeries(series, "single_layer", layer, s),
-                                   {layerColors[layer], layerMarkers[layer], 1}});
-            }
-            entries.push_back({&findSeries(series, nominalType, -1, s), {kBlack, 25, 2}});
-            drawInefficiencyPad(mode, head + "single layers, " +
-                                          RESPONSE_SIDE_LABELS[s] + yAxis,
-                                entries, range, keep);
+        TCanvas canvas(("cIneffLayers_" + mode.prefix + "_" +
+                        RESPONSE_SIDE_NAMES[s]).c_str(), "", 1200, 800);
+        std::vector<std::pair<const ResponseSeries*, SeriesStyle>> entries;
+        for (int layer = 0; layer < N_LAYERS; ++layer) {
+            entries.push_back({&findSeries(series, "single_layer", layer, s),
+                               {layerColors[layer], layerMarkers[layer], 1}});
         }
-        canvas.SaveAs(plotPath(mode.prefix + "_inefficiencyVsPE_singleLayer_logy.pdf").c_str());
+        entries.push_back({&findSeries(series, nominalType, -1, s), {kBlack, 25, 2}});
+        drawInefficiencyPad(mode, head + "single layers, " +
+                                      RESPONSE_SIDE_LABELS[s] + yAxis,
+                            entries, range, keep);
+        canvas.SaveAs(plotPath(mode.prefix + "_inefficiencyVsPE_singleLayer_" +
+                               RESPONSE_SIDE_NAMES[s] + "_logy.pdf").c_str());
     }
-    {
+    for (int s = 0; s < 3; ++s) {
         std::vector<std::unique_ptr<TObject>> keep;
-        TCanvas canvas(("cIneffMultiplicity_" + mode.prefix).c_str(), "", 2100, 700);
-        canvas.Divide(3, 1);
-        for (int s = 0; s < 3; ++s) {
-            canvas.cd(s + 1);
-            const std::vector<std::pair<const ResponseSeries*, SeriesStyle>> entries{
-                {&findSeries(series, "single_layer", 0, s), {kBlue, 20, 1}},
-                {&findSeries(series, "single_layer", 1, s), {kRed, 21, 1}},
-                {&findSeries(series, "single_layer", 2, s), {kGreen + 2, 22, 1}},
-                {&findSeries(series, "single_layer", 3, s), {kMagenta + 1, 33, 1}},
-                {&findSeries(series, nominalType, -1, s), {kBlack, 21, 1}}};
-            drawInefficiencyPad(mode, head + "single-layer comparison vs " +
-                                          atLeastLabel(MIN_LAYERS) +
-				", " + RESPONSE_SIDE_LABELS[s] + yAxis,
-                                entries, range, keep);
-        }
+        TCanvas canvas(("cIneffMultiplicity_" + mode.prefix + "_" +
+                        RESPONSE_SIDE_NAMES[s]).c_str(), "", 1200, 800);
+        const std::vector<std::pair<const ResponseSeries*, SeriesStyle>> entries{
+            {&findSeries(series, "single_layer", 0, s), {kBlue, 20, 1}},
+            {&findSeries(series, "single_layer", 1, s), {kRed, 21, 1}},
+            {&findSeries(series, "single_layer", 2, s), {kGreen + 2, 22, 1}},
+            {&findSeries(series, "single_layer", 3, s), {kMagenta + 1, 33, 1}},
+            {&findSeries(series, nominalType, -1, s), {kBlack, 21, 1}}};
+        drawInefficiencyPad(mode, head + "single-layer comparison vs " +
+                                      atLeastLabel(MIN_LAYERS) +
+                                      ", " + RESPONSE_SIDE_LABELS[s] + yAxis,
+                            entries, range, keep);
         canvas.SaveAs(plotPath(mode.prefix + "_inefficiencyVsPE_atLeast1of" +
 			       std::to_string(N_LAYERS) + "_singleLayer_vs_" + nominalTag +
-                               "_logy.pdf").c_str());
+                               "_" + RESPONSE_SIDE_NAMES[s] + "_logy.pdf").c_str());
     }
     gStyle->SetTitleFontSize(titleSize);
 }
@@ -2905,11 +2929,11 @@ static void writeInefficiency(const AnalysisMode& mode)
     const auto one = inefficiencyPoint(total, mode.passAtLeastOne[0].front());
     std::cout << mode.prefix << " inefficiency at " << keyList.front() << " PE (combined): "
               << "at least " << MIN_LAYERS << " of " << N_LAYERS << " = "
-              << nominal.inefficiency
-              << ", at least 1 of " << N_LAYERS << " = " << one.inefficiency;
+              << format5(nominal.inefficiency)
+              << ", at least 1 of " << N_LAYERS << " = " << format5(one.inefficiency);
     for (int layer = 0; layer < N_LAYERS; ++layer) {
         std::cout << ", layer " << layer << " = "
-                  << inefficiencyPoint(total, mode.passLayer[layer][0].front()).inefficiency;
+                  << format5(inefficiencyPoint(total, mode.passLayer[layer][0].front()).inefficiency);
     }
     std::cout << "\nInefficiency outputs: " << stem << ".{csv,root,txt} and *_logy.pdf\n";
 }
@@ -3220,9 +3244,9 @@ static void writeS234Stability()
             if (kind != 2 && sideIndex == 0) {
                 std::cout << selection << ": retained=" << retained
                           << ", passes=" << passes << ", fails=" << fails
-                          << ", efficiency=" << efficiencyValue
-                          << ", retained_fraction=" << fraction
-                          << ", efficiency_shift=" << shift << '\n';
+                          << ", efficiency=" << format5(efficiencyValue)
+                          << ", retained_fraction=" << format5(fraction)
+                          << ", efficiency_shift=" << format5(shift) << '\n';
             }
         }
     };
@@ -3261,7 +3285,7 @@ static void writeS234Stability()
     output.Close();
     gROOT->cd();
 
-    std::array<TGraph, 3> efficiencyGraphs;
+    std::array<TGraphAsymmErrors, 3> efficiencyGraphs;
     TGraph fractionGraph, referenceGraph;
     const std::array<int, 3> colors{kBlack, kBlue, kRed};
     for (std::size_t s = 0; s < efficiencyGraphs.size(); ++s) {
@@ -3271,10 +3295,8 @@ static void writeS234Stability()
         graph.SetMarkerStyle(20 + static_cast<int>(s));
         for (std::size_t i = 0; i < results.scan.size(); ++i) {
             const auto& counts = results.scan[i];
-            if (counts.retained > 0) {
-                graph.SetPoint(graph.GetN(), S234_DISTANCE_SCAN_MM[i],
-                               ratioOrNaN(counts.pass[s], counts.retained));
-            }
+            addEfficiencyPoint(graph, S234_DISTANCE_SCAN_MM[i],
+                               counts.pass[s], counts.retained);
         }
     }
     for (std::size_t i = 0; i < results.scan.size(); ++i) {
@@ -3304,14 +3326,14 @@ static void writeS234Stability()
     }
     if (referenceGraph.GetN() > 0) referenceGraph.Draw("L SAME");
     TLegend legend(0.48, 0.15, 0.89, 0.4);
-    legend.AddEntry(&efficiencyGraphs[0], "Combined (side0 OR side1)", "lp");
-    legend.AddEntry(&efficiencyGraphs[1], "Side 0", "lp");
-    legend.AddEntry(&efficiencyGraphs[2], "Side 1", "lp");
+    legend.AddEntry(&efficiencyGraphs[0], "Combined (side0 OR side1)", "lep");
+    legend.AddEntry(&efficiencyGraphs[1], "Side 0", "lep");
+    legend.AddEntry(&efficiencyGraphs[2], "Side 1", "lep");
     if (referenceGraph.GetN() > 0) {
         legend.AddEntry(&referenceGraph, "No distance cut: combined reference", "l");
     }
     legend.Draw();
-    plotNotes({"8 PE: per-cut, per-side N_{pass}/D on following count pages",
+    plotNotes({"68.27% CP errors; 8 PE N_{pass}/D on following count pages",
                "D = candidates retained by that distance cut; reference labeled separately"});
     canvas.cd(2);
     gPad->DrawFrame(0.0, 0.0, S234_DISTANCE_SCAN_MM.back() * 1.05, 1.05,
@@ -3356,7 +3378,7 @@ static void writeS234TrackQuality()
     }
 
     // Central 68.27% Clopper-Pearson interval, matching TEfficiency::kFCP.
-    constexpr double CONFIDENCE = 0.682689492137;
+    constexpr double CONFIDENCE = INEFFICIENCY_CL;
     struct Point {
         double cutMM, efficiency, binomialError, lower, upper;
         long long passed;
@@ -3399,9 +3421,9 @@ static void writeS234TrackQuality()
             << point.binomialError << ',' << point.lower << ',' << point.upper << '\n';
         std::cout << (isNominal ? "NOMINAL " : "") << "residual <= " << point.cutMM
                   << " mm: passed=" << point.passed << '/' << quality.total
-                  << ", efficiency=" << point.efficiency
-                  << " +/- " << point.binomialError
-                  << " (CP68 [" << point.lower << ", " << point.upper << "])\n";
+                  << ", efficiency=" << format5(point.efficiency)
+                  << " +/- " << format5(point.binomialError)
+                  << " (CP68 [" << format5(point.lower) << ", " << format5(point.upper) << "])\n";
     };
     for (std::size_t i = 0; i < scanPoints.size(); ++i) {
         writeRow("distance_le_" + std::to_string(static_cast<int>(S234_DISTANCE_SCAN_MM[i])) +
@@ -3575,7 +3597,7 @@ static void writeS234LineFitQuality()
     tree.Branch("efficiencyShift", &shift, "efficiencyShift/D");
     tree.Branch("invalidFitCount", &invalid, "invalidFitCount/L");
 
-    std::array<TGraph, 3> efficiencyGraphs;
+    std::array<TGraphAsymmErrors, 3> efficiencyGraphs;
     TGraph fractionGraph;
     const std::array<const char*, 3> sides{"combined_OR", "side0", "side1"};
     const std::array<int, 3> colors{kBlack, kBlue, kRed};
@@ -3594,12 +3616,12 @@ static void writeS234LineFitQuality()
             if (tree.Fill() < 0) throw std::runtime_error("Cannot fill S234 line-fit tree");
             if (!noCut && retained > 0) {
                 auto& graph = efficiencyGraphs[s];
-                graph.SetPoint(graph.GetN(), cut, efficiencyValue);
+                addEfficiencyPoint(graph, cut, passes, retained);
             }
             if (s == 0) {
                 summary << selection << ": retained=" << retained << ", S1 passes=" << passes
-                        << ", efficiency=" << efficiencyValue << ", retained_fraction="
-                        << fraction << ", efficiency_shift=" << shift << '\n';
+                        << ", efficiency=" << format5(efficiencyValue) << ", retained_fraction="
+                        << format5(fraction) << ", efficiency_shift=" << format5(shift) << '\n';
             }
         }
         if (!noCut && reference > 0) {
@@ -3652,11 +3674,11 @@ static void writeS234LineFitQuality()
     if (reference > 0) referenceLine.Draw();
     TLegend legend(0.48, 0.15, 0.89, 0.4);
     for (std::size_t s = 0; s < sides.size(); ++s) {
-        legend.AddEntry(&efficiencyGraphs[s], sides[s], "lp");
+        legend.AddEntry(&efficiencyGraphs[s], sides[s], "lep");
     }
     if (reference > 0) legend.AddEntry(&referenceLine, "No-cut combined reference", "l");
     legend.Draw();
-    plotNotes({"8 PE: per-cut, per-side N_{pass}/D on following count pages",
+    plotNotes({"68.27% CP errors; 8 PE N_{pass}/D on following count pages",
                "D = candidates retained by that Q cut; reference labeled separately"});
     canvas.cd(2);
     gPad->SetLogx();
@@ -3672,6 +3694,142 @@ static void writeS234LineFitQuality()
     }
     saveWithCountTable(canvas, plotPath("S234_lineFitQuality.pdf"), table);
     std::cout << "\nS234 line-fit Q scan: " << plotPath("S234_lineFitQuality.txt") << '\n';
+}
+
+// Exploratory regions only: no candidate selection or denominator is changed.
+static void writeS234TimingRegions()
+{
+    constexpr int threshold = 8;
+    constexpr std::array<const char*, 8> names{
+        "A", "B", "C", "D", "E", "F", "G", "H"};
+    constexpr std::array<const char*, 8> definitions{
+        "free<=6 && fixed<=7", "free<=6 && fixed>7.5",
+        "free>7.5 && fixed<=7 (expected empty)", "free>7.5 && fixed>7.5",
+        "residual<=100 && delta<=1", "residual<=100 && delta>2",
+        "residual>100 && delta<=1", "residual>100 && delta>2"};
+    constexpr std::array<const char*, 2> references{
+        "all_valid_timing", "nominal_valid_timing"};
+    struct Region {
+        long long total = 0;
+        std::array<long long, 3> pass{};
+        double sumFree = 0, sumFixed = 0, sumDelta = 0, sumResidual = 0;
+    };
+    std::array<std::array<Region, 8>, 2> regions{};
+    std::array<long long, 2> referenceCounts{};
+    for (const auto& slot : slotDiagnostics) {
+        for (const auto& record : slot.s234) {
+            if (record.quality != CandidateQuality::valid ||
+                !record.time.valid || !record.time.fixedSpeedValid ||
+                !std::isfinite(record.time.rms) ||
+                !std::isfinite(record.time.fixedSpeedBestRMS) ||
+                !std::isfinite(record.time.deltaRMS) ||
+                !std::isfinite(record.residualMM)) continue;
+            const double free = record.time.rms, fixed = record.time.fixedSpeedBestRMS;
+            const double delta = record.time.deltaRMS, residual = record.residualMM;
+            const bool p0 = record.response.side0 >= threshold;
+            const bool p1 = record.response.side1 >= threshold;
+            const std::array<bool, 8> inside{
+                free <= 6 && fixed <= 7, free <= 6 && fixed > 7.5,
+                free > 7.5 && fixed <= 7, free > 7.5 && fixed > 7.5,
+                residual <= 100 && delta <= 1, residual <= 100 && delta > 2,
+                residual > 100 && delta <= 1, residual > 100 && delta > 2};
+            for (std::size_t ref = 0; ref < references.size(); ++ref) {
+                if (ref == 1 && residual > NOMINAL_S234_DISTANCE_MM) continue;
+                ++referenceCounts[ref];
+                for (std::size_t i = 0; i < inside.size(); ++i) {
+                    if (!inside[i]) continue;
+                    auto& region = regions[ref][i];
+                    ++region.total;
+                    region.pass[0] += p0 || p1;
+                    region.pass[1] += p0;
+                    region.pass[2] += p1;
+                    region.sumFree += free;
+                    region.sumFixed += fixed;
+                    region.sumDelta += delta;
+                    region.sumResidual += residual;
+                }
+            }
+        }
+    }
+
+    const std::string stem = plotPath("S234_timingSidebands");
+    std::ofstream csv(stem + ".csv"), text(stem + ".txt");
+    TFile output((stem + ".root").c_str(), "RECREATE");
+    if (!csv || !text || output.IsZombie())
+        throw std::runtime_error("Cannot open S234 timing-region outputs");
+    csv << std::setprecision(17)
+        << "region_group,region,reference,reference_count,count,fraction,side,pe_threshold,"
+           "passes,efficiency,cp68_low,cp68_high,mean_free_rms,mean_fixed_rms,"
+           "mean_delta_rms,mean_residual_mm\n";
+    text << "S234 exploratory timing regions; S1 at 8 PE, pointwise 68.27% CP intervals.\n"
+         << "Reference requires valid unambiguous geometry and finite valid timing fits.\n"
+         << "Regions have gaps and are not an exhaustive partition; C is a model consistency check.\n"
+         << "Nominal reference additionally requires residual <= "
+         << NOMINAL_S234_DISTANCE_MM << " mm. Counts are candidates, not independent events.\n";
+    for (std::size_t i = 0; i < names.size(); ++i)
+        text << names[i] << ": " << definitions[i] << '\n';
+    const std::array<int, 3> colors{kBlack, kBlue, kRed};
+    for (std::size_t ref = 0; ref < references.size(); ++ref) {
+        text << "\nReference " << references[ref] << ": " << referenceCounts[ref] << '\n';
+        for (std::size_t side = 0; side < RESPONSE_SIDE_NAMES.size(); ++side) {
+            TGraphAsymmErrors graph;
+            const std::string tag = std::string(references[ref]) + "_" + RESPONSE_SIDE_NAMES[side];
+            graph.SetName(("regionEfficiency_" + tag).c_str());
+            graph.SetMarkerStyle(20);
+            graph.SetMarkerColor(colors[side]);
+            graph.SetLineColor(colors[side]);
+            std::vector<std::string> table;
+            for (std::size_t i = 0; i < names.size(); ++i) {
+                const auto& region = regions[ref][i];
+                const auto point = inefficiencyPoint(region.total, region.pass[side]);
+                const double fraction = ratioOrNaN(region.total, referenceCounts[ref]);
+                const double low = 1.0 - point.upper, high = 1.0 - point.lower;
+                const auto mean = [&](double sum) {
+                    return region.total > 0 ? sum / region.total :
+                        std::numeric_limits<double>::quiet_NaN();
+                };
+                addEfficiencyPoint(graph, i, region.pass[side], region.total);
+                csv << (i < 4 ? "ABCD" : "EFGH") << ',' << names[i] << ','
+                    << references[ref] << ',' << referenceCounts[ref] << ','
+                    << region.total << ',' << fraction << ',' << RESPONSE_SIDE_NAMES[side]
+                    << ",8," << region.pass[side] << ',' << point.efficiency << ','
+                    << low << ',' << high << ','
+                    << mean(region.sumFree) << ',' << mean(region.sumFixed) << ','
+                    << mean(region.sumDelta) << ',' << mean(region.sumResidual) << '\n';
+                text << names[i] << " / " << RESPONSE_SIDE_NAMES[side]
+                     << ": N=" << region.total << ", fraction=" << format5(fraction)
+                     << ", pass(8 PE)=" << region.pass[side]
+                     << ", efficiency=" << format5(point.efficiency)
+                     << " +" << format5(high - point.efficiency)
+                     << " -" << format5(point.efficiency - low) << '\n';
+                table.push_back(count8Label(std::string(names[i]) + ": " + definitions[i],
+                                            region.pass[side], region.total));
+            }
+            output.cd();
+            if (graph.Write() <= 0) throw std::runtime_error("Cannot write timing-region graph");
+            TH1D frame(("regionFrame_" + tag).c_str(),
+                       ("S234 " + tag + ";Timing region;S1 efficiency at 8 PE").c_str(),
+                       names.size(), -0.5, names.size() - 0.5);
+            frame.SetDirectory(nullptr);
+            frame.SetStats(false);
+            frame.SetMinimum(0);
+            frame.SetMaximum(1.05);
+            for (std::size_t i = 0; i < names.size(); ++i)
+                frame.GetXaxis()->SetBinLabel(i + 1, names[i]);
+            TCanvas canvas(("cRegions_" + tag).c_str(), "", 1200, 800);
+            frame.Draw("AXIS");
+            graph.Draw("P SAME");
+            plotNotes({"Pointwise 68.27% CP; empty regions omitted; diagnostic only",
+                       "8 PE pass/denominator and efficiencies on following page"});
+            saveWithCountTable(canvas, stem + "_" + tag + ".pdf", table);
+        }
+    }
+    csv.close();
+    text.close();
+    if (!csv || !text) throw std::runtime_error("Cannot write S234 timing-region summaries");
+    output.Close();
+    gROOT->cd();
+    std::cout << "Timing regions written: " << stem << ".{csv,txt,root}\n";
 }
 
 // Time-consistency diagnostic for the S234 reference; all output is post-loop.
@@ -3815,7 +3973,7 @@ static void writeS234TimingComparison()
         << "partition,side,pe_threshold,retained,valid_timing,invalid_timing,"
            "free_slope_rms_mean,fixed_speed_rms_mean,near_zero_count,near_zero_fraction,"
            "delta_rms_near_zero_threshold,s1_passes,s1_pass_fraction\n";
-    text << std::setprecision(17)
+    text << std::setprecision(5)
          << "S234 timing comparison: all valid unambiguous geometry; no timing selection.\n"
          << "Free slope: t=t0+k*s, diagnostic linear consistency (one residual degree of freedom).\n"
          << "Fixed speed: t=t0+sign*s/c, fit only t0 for sign=+1 and -1 (two residual degrees "
@@ -3996,7 +4154,7 @@ static void writeS234TimeConsistency()
     tree.Branch("efficiencyShift", &shift, "efficiencyShift/D");
     tree.Branch("invalidTimeFitCount", &invalid, "invalidTimeFitCount/L");
 
-    std::array<TGraph, 3> efficiencyGraphs;
+    std::array<TGraphAsymmErrors, 3> efficiencyGraphs;
     TGraph fractionGraph;
     const std::array<const char*, 3> sides{"combined_OR", "side0", "side1"};
     const std::array<int, 3> colors{kBlack, kBlue, kRed};
@@ -4015,12 +4173,12 @@ static void writeS234TimeConsistency()
             if (tree.Fill() < 0) throw std::runtime_error("Cannot fill S234 time-consistency tree");
             if (scanPoint && retained > 0) {
                 auto& graph = efficiencyGraphs[s];
-                graph.SetPoint(graph.GetN(), cut, efficiencyValue);
+                addEfficiencyPoint(graph, cut, passes, retained);
             }
             if (s == 0) {
                 summary << selection << ": retained=" << retained << ", S1 passes=" << passes
-                        << ", efficiency=" << efficiencyValue << ", retained_fraction="
-                        << fraction << ", efficiency_shift=" << shift << '\n';
+                        << ", efficiency=" << format5(efficiencyValue) << ", retained_fraction="
+                        << format5(fraction) << ", efficiency_shift=" << format5(shift) << '\n';
             }
         }
         if (scanPoint && reference > 0) {
@@ -4120,11 +4278,11 @@ static void writeS234TimeConsistency()
         if (reference > 0) referenceLine.Draw();
         TLegend legend(0.48, 0.15, 0.89, 0.4);
         for (std::size_t s = 0; s < sides.size(); ++s) {
-            legend.AddEntry(&efficiencyGraphs[s], sides[s], "lp");
+            legend.AddEntry(&efficiencyGraphs[s], sides[s], "lep");
         }
         if (reference > 0) legend.AddEntry(&referenceLine, "No-cut combined reference", "l");
         legend.Draw();
-        plotNotes({"8 PE: per-cut, per-side N_{pass}/D on following count pages",
+        plotNotes({"68.27% CP errors; 8 PE N_{pass}/D on following count pages",
                    "D = candidates retained by that RMS cut; reference labeled separately"});
         canvas.cd(2);
         gPad->DrawFrame(xMin, 0.0, xMax, 1.05, fractionGraph.GetTitle());
@@ -4611,17 +4769,14 @@ static void writeCombinationOverlay(const AnalysisMode& unique, const AnalysisMo
     counts.Branch("efficiencyUpper", &upper);
     std::array<std::array<TGraphAsymmErrors, 2>, 3> graphs;
     // Primitives outlive the canvas, which must be destroyed first.
-    std::array<TLegend, 3> legends;
-    TCanvas canvas((tag + "_comparison").c_str(), "", 1500, 850);
-    canvas.Divide(3, 1);
-    const auto index8 = std::find(keyList.begin(), keyList.end(), 8);
     for (int side = 0; side < 3; ++side) {
-        canvas.cd(side + 1);
+        TLegend legend;
+        TCanvas canvas((tag + "_comparison_" + RESPONSE_SIDE_NAMES[side]).c_str(),
+                       "", 1200, 800);
         auto& frame = *gPad->DrawFrame(MIN_PE_THRESHOLD, 0, MAX_PE_THRESHOLD, 1.05);
         frame.SetTitle((tag + ": " + RESPONSE_SIDE_NAMES[side] +
                         ";S1 PE threshold (PE);Efficiency (" +
                         atLeastLabel(MIN_LAYERS) + ")").c_str());
-        auto& legend = legends[side];
         legend.SetX1NDC(0.12); legend.SetX2NDC(0.89);
         legend.SetY1NDC(0.72); legend.SetY2NDC(0.89);
         legend.SetTextSize(0.025); legend.SetBorderSize(0); legend.SetFillStyle(0);
@@ -4654,11 +4809,8 @@ static void writeCombinationOverlay(const AnalysisMode& unique, const AnalysisMo
             graph.SetMarkerColor(m == 0 ? kBlue : kRed);
             graph.SetMarkerStyle(m == 0 ? 20 : 24);
             graph.Draw("LP SAME");
-            std::ostringstream label;
-            label << mode.prefix << ": Npass(8)/D=";
-            if (index8 == keyList.end() || mode.totalCandidates <= 0) label << "NA";
-            else label << pass[index8 - keyList.begin()] << '/' << mode.totalCandidates;
-            legend.AddEntry(&graph, label.str().c_str(), "lp");
+            const auto label = count8Label(mode.prefix, pass, mode.totalCandidates);
+            legend.AddEntry(&graph, label.c_str(), "lep");
             output.cd();
             if (graph.Write() <= 0) throw std::runtime_error("Cannot write comparison graph");
         }
@@ -4668,8 +4820,8 @@ static void writeCombinationOverlay(const AnalysisMode& unique, const AnalysisMo
         text.DrawLatex(0.12, 0.67, policy.c_str());
         text.DrawLatex(0.12, 0.63, ("#DeltaD (all - components) = " +
                        std::to_string(all.totalCandidates - unique.totalCandidates)).c_str());
+        canvas.SaveAs((stem + "_" + RESPONSE_SIDE_NAMES[side] + ".pdf").c_str());
     }
-    canvas.SaveAs((stem + ".pdf").c_str());
     output.cd();
     if (counts.Write() <= 0) throw std::runtime_error("Cannot write comparisonResponse");
     csv.close();
