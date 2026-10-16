@@ -334,6 +334,90 @@ arguments the behaviour and output directory are unchanged. These options feed
 S1 association. No dataset denominator differences can be reported until the
 analysis is run on that dataset.
 
+### S234 nearest-S1 timing and window-gain diagnostics
+
+These **diagnostics do not change selection, S1 association, existing efficiency
+counts, or existing output columns**. Their reference is every valid,
+unambiguous merged S234 component (exactly one S2/S3/S4 coincidence, finite valid
+geometry), **before** the nominal distance cut and configured track-quality
+cuts. `all_reference` includes candidates outside 100 mm;
+`nominal_le100mm` is its inclusive S3-residual `<=100 mm` subset.
+
+For each reference candidate, finite reconstructed S1 times are searched within
+the **same event**, without a PE cut:
+
+```text
+dtMin = tS1 - tMin                 dtMax = tS1 - tMax
+requiredWindow = max(abs(dtMin), abs(dtMax))
+midpointOffset = tS1 - (tMin + tMax)/2
+```
+
+“Nearest” minimizes `requiredWindow`; exact ties keep the first S1 in input-cache
+order. Metrics use double arithmetic; candidate endpoints and S1 finite/existence
+flags are explicit. Missing/nonfinite times have invalid metrics, NaNs and
+nearest index `-1`, never a fabricated zero. This temporal proximity is **not
+proof that S1 and S234 belong to the same physical track**.
+New nearest/failure candidate CSVs and ROOT trees include `currentlyCompatible`,
+explicitly `response.timeCompatibleS1 > 0`, alongside the existing-compatible count.
+
+| New output | Contents |
+|---|---|
+| `S234_nearestS1Timing.{csv,root,txt,pdf}` | All reference candidates in CSV/tree, including currently compatible ones; ROOT tree `nearestS1Candidates` contains endpoint times, member hit indices, nearest time/cache index, signed/absolute endpoint differences, required window, midpoint offset, validity flags, and existing S1 counts. PDF shows the timing-failing histograms for both populations. |
+| `S234_timeWindowGain.{csv,root,txt,pdf}` | Candidate-level timing-only counts and cumulative fractions at current `MAX_TIME_DIFF_S1` (50), 60, 75, 100, 150, 200, 300 ns, separately for both populations. ROOT tree `timeWindowGain`, graphs `combined_OR_<population>`, and PDF gain curves. |
+| `S234_timingFailures.{csv,root,txt}` | Detailed dump of **all currently timing-failing reference candidates**, including outside nominal, independent of `WRITE_DEBUG_FAILS`; ROOT trees `timingFailures` and `coincidences`. |
+| `S234_timingFailureCoincidences.csv` | All reconstructed coincidences in each dumped event, not just S1 or candidate members; joined to candidate rows by `(run,subrun,event)`. |
+
+The gain denominator is **existing `response.timeCompatibleS1 == 0`**, including
+no reconstructed S1, no finite S1, and invalid candidate-time cases.
+`combined_OR_recovered` counts candidates gaining **at least one
+timing-compatible S1**, independent of PE or readout side. There are no
+counterfactual side or PE efficiency definitions. Fractions divide by the full failing denominator, not just
+finite-nearest candidates; empty denominators produce NaN and empty graphs.
+Windows use the unchanged legacy float endpoint comparisons, inclusive at both
+endpoints. Diagnostic nearest metrics use double arithmetic. At rounding
+boundaries a double required window can exceed 50 while the legacy float
+subtraction rounds to 50 and accepts the S1; scan response flags, not double
+metrics, determine gains. Consequently the current-window gain is always zero
+among existing float-rule timing failures.
+These are cumulative, correlated candidate counts, not independent event
+efficiencies or projected physical tracking efficiencies.
+
+ROOT nearest-file histograms `requiredWindow_<population>` and
+`midpointOffset_<population>` describe the **currently failing** candidates
+with valid nearest metrics, over `[0,300)` and `[-300,300)` ns. Under/overflow is
+retained and reported in gain CSV/ROOT and nearest TXT, alongside beyond-300,
+missing-S1, nonfinite-S1, and invalid-candidate counts. `W=300` is accepted in
+the scan but lies in required-window histogram overflow. Missing S1 and
+nonfinite-only S1 counts are disjoint; invalid candidate time can overlap
+either, and total invalid-nearest is `denominator - valid_nearest`.
+Every new PDF page visibly states that these are diagnostics only and temporal
+proximity is not proof of the same physical track; ROOT histogram/graph titles
+carry the same caveats.
+
+The detailed candidate CSV/TXT includes endpoint times, nearest metrics,
+nominal membership, candidate member indices, and combined-OR timing-only gains
+for every window. The ROOT `combinedORTimingAtWindow` array uses the seven-window order above.
+`candidateIndex` is the zero-based **built-component** index within the event;
+`nominalCandidateIndex` preserves the existing nominal-only index (`-1`
+outside nominal). Event coincidences are dumped once per event, with their
+original hit-vector index, sector, start/end/average time, total PE, position,
+per-layer PE, all layer-side PE, number of hits/layers, and angle. TXT
+includes field-name legends for candidate and coincidence rows, and explicitly
+marks no-S1 and no-finite-S1 cases. Raw hit values are unsanitized. Only events
+having a timing-failing reference candidate retain a shared full `Hits` copy;
+all calculations are event-local and writers run after the event loop, before
+diagnostic records are cleared.
+
+Focused synthetic check (ROOT/CLHEP development environment; no input data):
+
+```bash
+mkdir -p run_dir
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_timeWindow_test.cc $(root-config --libs) \
+    -lROOTDataFrame -lCLHEP -o run_dir/efficiency_time_window_test
+run_dir/efficiency_time_window_test
+```
+
 ### S234 failure composition versus track-quality selection
 
 This extends the composition-vs-cut implementation from task
