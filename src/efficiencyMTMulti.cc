@@ -1304,6 +1304,43 @@ static CandidateResponse evaluateCandidate(
     return response;
 }
 
+// Diagnostic only: the finite-time S1 coincidence nearest to the candidate
+// window. windowExcess = max(|t1-tMin|, |t1-tMax|) - MAX_TIME_DIFF_S1, which is
+// identical to |t1-mid| + span/2 - MAX_TIME_DIFF_S1 with mid=(tMin+tMax)/2 and
+// span=tMax-tMin; it is computed with the same float expressions as
+// evaluateCandidate, so excess <= 0 exactly when that S1 is time-compatible.
+struct S1Mismatch {
+    long long finiteS1 = 0; // S1 coincidences with finite time
+    double time = std::numeric_limits<double>::quiet_NaN();
+    double centerOffset = std::numeric_limits<double>::quiet_NaN(); // t1 - mid
+    double windowExcess = std::numeric_limits<double>::quiet_NaN();
+    double side0Limit = std::numeric_limits<double>::quiet_NaN();
+    double side1Limit = std::numeric_limits<double>::quiet_NaN();
+    bool valid() const { return std::isfinite(windowExcess); }
+};
+
+static S1Mismatch nearestS1Mismatch(const Candidate& candidate,
+                                    const std::vector<S1CachedHit>& cache)
+{
+    S1Mismatch result;
+    const bool window = std::isfinite(candidate.tMin) && std::isfinite(candidate.tMax);
+    for (const auto& hit : cache) {
+        if (!std::isfinite(hit.time)) continue;
+        ++result.finiteS1;
+        if (!window) continue;
+        const float excess = std::max(std::fabs(hit.time - candidate.tMin),
+                                      std::fabs(hit.time - candidate.tMax)) - MAX_TIME_DIFF_S1;
+        if (result.valid() && !(excess < result.windowExcess)) continue;
+        result.time = hit.time;
+        result.windowExcess = excess;
+        result.centerOffset = static_cast<double>(hit.time) -
+            0.5 * (static_cast<double>(candidate.tMin) + static_cast<double>(candidate.tMax));
+        result.side0Limit = hit.limitSide0;
+        result.side1Limit = hit.limitSide1;
+    }
+    return result;
+}
+
 // Fixed layer, one side (0 or 1): some compatible coincidence has PE >= T.
 static bool layerSidePasses(const CandidateResponse& response,
                             int layer, int side, int threshold)
@@ -1415,6 +1452,10 @@ struct CandidateDiagnostic {
     double lineFitQMM2 = std::numeric_limits<double>::quiet_NaN();
     TimeConsistency time;
     CandidateResponse response;
+    // Diagnostic-only window and nearest-S1 data for every valid S234 candidate.
+    double tMin = std::numeric_limits<double>::quiet_NaN();
+    double tMax = std::numeric_limits<double>::quiet_NaN();
+    S1Mismatch nearestS1;
     // Only nominal failures retain hit-level data, and only when requested.
     std::unique_ptr<FailureDetails> failure;
 };
@@ -1762,6 +1803,9 @@ static std::size_t selectS234(
         record.residualMM = distance;
         record.lineFitQMM2 = s234LineFitQMM2(candidate, hits, distance);
         record.time = s234TimeConsistency(candidate, hits);
+        record.tMin = candidate.tMin;
+        record.tMax = candidate.tMax;
+        record.nearestS1 = nearestS1Mismatch(candidate, cache);
         if (distance <= NOMINAL_S234_DISTANCE_MM) {
             record.candidateIndex = static_cast<int>(selected++);
             captureFailure(record, candidate, hits);
@@ -1772,6 +1816,7 @@ static std::size_t selectS234(
 
 static void writeS234TimingComparison();
 static void writeS234TimingRegions();
+static void writeS234FailureQuality();
 
 static void aggregateDiagnostics()
 {
@@ -1877,8 +1922,9 @@ static void aggregateDiagnostics()
     }
     if (DO_S234) {
         writeS234TimingComparison();
-        // Both writers need the candidate records, before diagnostic cleanup.
+        // These writers need the candidate records, before diagnostic cleanup.
         writeS234TimingRegions();
+        writeS234FailureQuality();
     }
     slotDiagnostics.clear();
 }
@@ -2144,10 +2190,12 @@ static std::vector<std::string> count8Table(const std::vector<PlotCount8>& rows)
 // Tables are additional pages in the same PDF, so every varying denominator is
 // visible without squeezing dozens of cut/bin counts into the response panel.
 static void saveWithCountTable(TCanvas& canvas, const std::string& filename,
-                               const std::vector<std::string>& lines)
+                               const std::vector<std::string>& lines,
+                               const std::vector<TCanvas*>& extraPages = {})
 {
     canvas.Print((filename + "[").c_str());
     canvas.Print(filename.c_str());
+    for (auto* page : extraPages) page->Print(filename.c_str());
     constexpr std::size_t perPage = 22;
     for (std::size_t begin = 0; begin < lines.size(); begin += perPage) {
         TCanvas table("cCount8Table", "", 1200, 900);
@@ -3830,6 +3878,557 @@ static void writeS234TimingRegions()
     output.Close();
     gROOT->cd();
     std::cout << "Timing regions written: " << stem << ".{csv,txt,root}\n";
+}
+
+// Failure-vs-quality diagnostic only; never a selection. Applies to valid
+// unambiguous S234 candidates (any residual, i.e. before the nominal distance
+// cut) that fail S1 at S234_FAILURE_PE.
+//   spatial pass: finite residualMM <= NOMINAL_S234_DISTANCE_MM (nominal cut).
+//   timing pass:  valid finite free-slope fit with RMS <= S234_FAILURE_TIME_RMS_CUT.
+constexpr int S234_FAILURE_PE = 8;
+constexpr double S234_FAILURE_TIME_RMS_CUT = 5.0;
+constexpr std::array<S1Outcome, 3> S234_FAILURE_CATEGORIES{
+    S1Outcome::no_s1_coincidence, S1Outcome::no_time_compatible_s1,
+    S1Outcome::insufficient_layers_above_threshold};
+static_assert([] {
+    for (std::size_t i = 0; i < S234_FAILURE_CATEGORIES.size(); ++i)
+        if (static_cast<std::size_t>(S234_FAILURE_CATEGORIES[i]) != i) return false;
+    return true;
+}(), "Failure categories must be the leading S1Outcome indices");
+
+// Side view of classifyS1: side 0 = combined OR; sides 1/2 ignore the other side.
+static S1Outcome classifyS1Side(const CandidateResponse& response, int threshold,
+                                std::size_t side)
+{
+    if (side == 0) return classifyS1(response, threshold);
+    CandidateResponse single = response;
+    (side == 1 ? single.side1 : single.side0) = -std::numeric_limits<float>::infinity();
+    return classifyS1(single, threshold);
+}
+
+static void writeS234FailureQuality()
+{
+    constexpr int threshold = S234_FAILURE_PE;
+    constexpr double window = MAX_TIME_DIFF_S1;
+    constexpr std::size_t nCategories = S234_FAILURE_CATEGORIES.size();
+    const std::string thresholdText = std::to_string(threshold) + " PE";
+    struct QualityCounts {
+        long long total = 0, spatialEvaluable = 0, timingEvaluable = 0;
+        long long passSpatial = 0, passTiming = 0, passBoth = 0;
+    };
+    // [side][category], category index nCategories = all failures in that side view.
+    std::array<std::array<QualityCounts, nCategories + 1>, 3> counts{};
+    std::array<std::array<std::unique_ptr<TH2D>, nCategories>, 3> qualityMaps;
+    for (std::size_t side = 0; side < 3; ++side) {
+        for (std::size_t c = 0; c < nCategories; ++c) {
+            const std::string tag = std::string(S1_OUTCOME_NAMES[c]) + "_" + RESPONSE_SIDE_NAMES[side];
+            qualityMaps[side][c] = std::make_unique<TH2D>(
+                ("hS234FailureResidualVsFreeRMS_" + tag).c_str(),
+                ("S234 failures at " + thresholdText + ", " + tag +
+                 ";S3 residual from S2/S4 line (mm);Free-slope RMS (time units)").c_str(),
+                100, 0.0, 500.0, 75, 0.0, 15.0);
+            qualityMaps[side][c]->SetDirectory(nullptr);
+        }
+    }
+    const auto makeHist = [](const char* name, const char* title, int bins, double low,
+                             double high) {
+        auto hist = std::make_unique<TH1D>(name, title, bins, low, high);
+        hist->SetDirectory(nullptr);
+        return hist;
+    };
+    const auto makeMap = [](const char* name, const char* title, int xBins, double xLow,
+                            double xHigh, int yBins, double yLow, double yHigh) {
+        auto hist = std::make_unique<TH2D>(name, title, xBins, xLow, xHigh, yBins, yLow, yHigh);
+        hist->SetDirectory(nullptr);
+        return hist;
+    };
+    auto hOffset = makeHist("hS234NoTimeS1CenterOffset",
+        "No time-compatible S1: nearest S1;t_{1} - (t_{min}+t_{max})/2 (time units);Candidates",
+        200, -1000.0, 1000.0);
+    auto hExcess = makeHist("hS234NoTimeS1WindowExcess",
+        "No time-compatible S1: nearest S1;|t_{1}-mid| + span/2 - W (time units);Candidates",
+        200, 0.0, 1000.0);
+    auto hSpan = makeHist("hS234NoTimeS1Span",
+        "No time-compatible S1;t_{max} - t_{min} (time units);Candidates", 100, 0.0, 500.0);
+    auto hExcessVsSpan = makeMap("hS234NoTimeS1ExcessVsSpan",
+        "No time-compatible S1;Candidate span t_{max}-t_{min} (time units);"
+        "Window excess (time units)", 100, 0.0, 500.0, 100, 0.0, 1000.0);
+    auto hOffsetVsSpan = makeMap("hS234NoTimeS1OffsetVsSpan",
+        "No time-compatible S1;Candidate span t_{max}-t_{min} (time units);"
+        "t_{1} - mid (time units)", 100, 0.0, 500.0, 100, -1000.0, 1000.0);
+    auto hExcessVsResidual = makeMap("hS234NoTimeS1ExcessVsResidual",
+        "No time-compatible S1;S3 residual from S2/S4 line (mm);Window excess (time units)",
+        100, 0.0, 500.0, 100, 0.0, 1000.0);
+    struct MismatchStats {
+        long long total = 0, noFiniteWindow = 0, noFiniteS1 = 0, measured = 0;
+        long long impossible = 0, early = 0, late = 0, centered = 0;
+        std::vector<double> excess;
+    } mismatch;
+
+    const std::string stem = plotPath("S234_failedCandidates_qualityDiagnostics");
+    std::ofstream candidateCSV(stem + ".csv");
+    TFile output((stem + ".root").c_str(), "RECREATE");
+    if (!candidateCSV || output.IsZombie())
+        throw std::runtime_error("Cannot open S234 failed-candidate quality outputs");
+    gROOT->cd();
+    TTree candidates("failedCandidates",
+        "Valid unambiguous S234 candidates failing S1 at 8 PE in at least one side view");
+    candidates.SetDirectory(&output);
+    Int_t run, subrun, event, candidateIndex, category[3];
+    std::string combinedCategory;
+    Bool_t hasSpatial, hasTiming, passSpatial, passTiming, passBoth, impossible;
+    Long64_t s1Coincidences, timeCompatibleS1, finiteS1;
+    Double_t residual, q, freeRMS, fixedRMS, delta, tMin, tMax, span, mid;
+    Double_t nearestTime, centerOffset, windowExcess, nearestPE[2], responsePE[2];
+    candidates.Branch("run", &run, "run/I");
+    candidates.Branch("subrun", &subrun, "subrun/I");
+    candidates.Branch("event", &event, "event/I");
+    candidates.Branch("candidateIndex", &candidateIndex, "candidateIndex/I");
+    candidates.Branch("category", category, "category[3]/I");
+    candidates.Branch("categoryCombined", &combinedCategory);
+    candidates.Branch("hasSpatial", &hasSpatial, "hasSpatial/O");
+    candidates.Branch("hasTiming", &hasTiming, "hasTiming/O");
+    candidates.Branch("passSpatial", &passSpatial, "passSpatial/O");
+    candidates.Branch("passTiming", &passTiming, "passTiming/O");
+    candidates.Branch("passBoth", &passBoth, "passBoth/O");
+    candidates.Branch("residualMM", &residual, "residualMM/D");
+    candidates.Branch("lineFitQMM2", &q, "lineFitQMM2/D");
+    candidates.Branch("freeRMS", &freeRMS, "freeRMS/D");
+    candidates.Branch("fixedBestRMS", &fixedRMS, "fixedBestRMS/D");
+    candidates.Branch("deltaRMS", &delta, "deltaRMS/D");
+    candidates.Branch("tMin", &tMin, "tMin/D");
+    candidates.Branch("tMax", &tMax, "tMax/D");
+    candidates.Branch("span", &span, "span/D");
+    candidates.Branch("mid", &mid, "mid/D");
+    candidates.Branch("s1Coincidences", &s1Coincidences, "s1Coincidences/L");
+    candidates.Branch("timeCompatibleS1", &timeCompatibleS1, "timeCompatibleS1/L");
+    candidates.Branch("finiteTimeS1", &finiteS1, "finiteTimeS1/L");
+    candidates.Branch("nearestS1Time", &nearestTime, "nearestS1Time/D");
+    candidates.Branch("centerOffset", &centerOffset, "centerOffset/D");
+    candidates.Branch("windowExcess", &windowExcess, "windowExcess/D");
+    candidates.Branch("structurallyImpossible", &impossible, "structurallyImpossible/O");
+    candidates.Branch("nearestS1SidePE", nearestPE, "nearestS1SidePE[2]/D");
+    candidates.Branch("compatibleS1SidePE", responsePE, "compatibleS1SidePE[2]/D");
+    candidateCSV << std::setprecision(17)
+        << "run,subrun,event,candidateIndex,category_combined_OR,category_side0,category_side1,"
+           "hasSpatial,hasTiming,passSpatial,passTiming,passBoth,residualMM,lineFitQMM2,"
+           "freeRMS,fixedBestRMS,deltaRMS,tMin,tMax,span,mid,s1Coincidences,timeCompatibleS1,"
+           "finiteTimeS1,nearestS1Time,centerOffset,windowExcess,structurallyImpossible,"
+           "nearestS1Side0PE,nearestS1Side1PE\n";
+
+    long long reference = 0;
+    for (const auto& slot : slotDiagnostics) {
+        for (const auto& record : slot.s234) {
+            if (record.quality != CandidateQuality::valid) continue;
+            ++reference;
+            std::array<S1Outcome, 3> outcomes{};
+            bool failsAny = false;
+            for (std::size_t side = 0; side < 3; ++side) {
+                outcomes[side] = classifyS1Side(record.response, threshold, side);
+                category[side] = static_cast<Int_t>(outcomes[side]);
+                failsAny = failsAny || outcomes[side] != S1Outcome::pass;
+            }
+            if (!failsAny) continue;
+            const auto& time = record.time;
+            hasSpatial = std::isfinite(record.residualMM) && record.residualMM >= 0.0;
+            hasTiming = time.valid && std::isfinite(time.rms);
+            passSpatial = hasSpatial && record.residualMM <= NOMINAL_S234_DISTANCE_MM;
+            passTiming = hasTiming && time.rms <= S234_FAILURE_TIME_RMS_CUT;
+            passBoth = passSpatial && passTiming;
+            for (std::size_t side = 0; side < 3; ++side) {
+                if (outcomes[side] == S1Outcome::pass) continue;
+                const auto c = static_cast<std::size_t>(outcomes[side]);
+                for (const std::size_t index : {c, nCategories}) {
+                    auto& entry = counts[side][index];
+                    ++entry.total;
+                    entry.spatialEvaluable += hasSpatial;
+                    entry.timingEvaluable += hasTiming;
+                    entry.passSpatial += passSpatial;
+                    entry.passTiming += passTiming;
+                    entry.passBoth += passBoth;
+                }
+                if (hasSpatial && hasTiming) qualityMaps[side][c]->Fill(record.residualMM, time.rms);
+            }
+
+            run = record.run;
+            subrun = record.subrun;
+            event = record.event;
+            candidateIndex = record.candidateIndex;
+            combinedCategory = S1_OUTCOME_NAMES[static_cast<std::size_t>(outcomes[0])];
+            residual = record.residualMM;
+            q = record.lineFitQMM2;
+            freeRMS = time.rms;
+            fixedRMS = time.fixedSpeedBestRMS;
+            delta = time.deltaRMS;
+            tMin = record.tMin;
+            tMax = record.tMax;
+            span = tMax - tMin;
+            mid = 0.5 * (tMin + tMax);
+            s1Coincidences = record.response.s1Coincidences;
+            timeCompatibleS1 = record.response.timeCompatibleS1;
+            const auto& nearest = record.nearestS1;
+            finiteS1 = nearest.finiteS1;
+            nearestTime = nearest.time;
+            centerOffset = nearest.centerOffset;
+            windowExcess = nearest.windowExcess;
+            impossible = std::isfinite(span) && span > 2.0 * window;
+            nearestPE[0] = nearest.side0Limit;
+            nearestPE[1] = nearest.side1Limit;
+            responsePE[0] = record.response.side0;
+            responsePE[1] = record.response.side1;
+            if (candidates.Fill() < 0) throw std::runtime_error("Cannot fill failed-candidate tree");
+            candidateCSV << run << ',' << subrun << ',' << event << ',' << candidateIndex;
+            for (const auto outcome : outcomes)
+                candidateCSV << ',' << S1_OUTCOME_NAMES[static_cast<std::size_t>(outcome)];
+            candidateCSV << ',' << hasSpatial << ',' << hasTiming << ',' << passSpatial << ','
+                << passTiming << ',' << passBoth << ',' << residual << ',' << q << ','
+                << freeRMS << ',' << fixedRMS << ',' << delta << ',' << tMin << ',' << tMax
+                << ',' << span << ',' << mid << ',' << s1Coincidences << ','
+                << timeCompatibleS1 << ',' << finiteS1 << ',' << nearestTime << ','
+                << centerOffset << ',' << windowExcess << ',' << impossible << ','
+                << nearestPE[0] << ',' << nearestPE[1] << '\n';
+
+            // Time-compatibility is side-independent, so the combined view suffices.
+            if (outcomes[0] != S1Outcome::no_time_compatible_s1) continue;
+            ++mismatch.total;
+            if (!std::isfinite(span)) { ++mismatch.noFiniteWindow; continue; }
+            hSpan->Fill(span);
+            mismatch.impossible += impossible;
+            if (!nearest.valid()) { ++mismatch.noFiniteS1; continue; }
+            if (!(windowExcess > 0.0))
+                throw std::runtime_error("Nearest S1 is time-compatible for a no-time-compatible failure");
+            ++mismatch.measured;
+            mismatch.excess.push_back(windowExcess);
+            mismatch.early += centerOffset < 0.0;
+            mismatch.late += centerOffset > 0.0;
+            mismatch.centered += centerOffset == 0.0;
+            hOffset->Fill(centerOffset);
+            hExcess->Fill(windowExcess);
+            hExcessVsSpan->Fill(span, windowExcess);
+            hOffsetVsSpan->Fill(span, centerOffset);
+            if (hasSpatial) hExcessVsResidual->Fill(residual, windowExcess);
+        }
+    }
+
+    // Cross-check against the populations already aggregated for the reference.
+    const auto& expected = s234Stability.reference;
+    if (reference != expected.retained)
+        throw std::runtime_error("S234 failure-quality reference disagrees with stability reference");
+    if (MIN_PE_THRESHOLD == threshold) {
+        for (std::size_t side = 0; side < 3; ++side) {
+            if (counts[side][nCategories].total != reference - expected.pass[side])
+                throw std::runtime_error("S234 failure-quality counts disagree with reference passes");
+        }
+    }
+    for (std::size_t c = 0; c < 2; ++c) {
+        // No coincidence / no time-compatible S1 cannot depend on the side view.
+        if (counts[1][c].total != counts[0][c].total || counts[2][c].total != counts[0][c].total)
+            throw std::runtime_error("Side-independent S234 failure categories disagree");
+    }
+
+    struct Fraction { long long passes, total; double value, low, high; };
+    const auto fraction = [](long long passes, long long total) {
+        Fraction result{passes, total, ratioOrNaN(passes, total),
+                        std::numeric_limits<double>::quiet_NaN(),
+                        std::numeric_limits<double>::quiet_NaN()};
+        if (total > 0) {
+            result.low = TEfficiency::ClopperPearson(total, passes, INEFFICIENCY_CL, false);
+            result.high = TEfficiency::ClopperPearson(total, passes, INEFFICIENCY_CL, true);
+        }
+        return result;
+    };
+    const auto fractionLabel = [](const std::string& label, const Fraction& f) {
+        std::string text = label + ": " + std::to_string(f.passes) + "/" + std::to_string(f.total);
+        if (f.total <= 0) return text + "; fraction = NA (empty denominator)";
+        return text + "; fraction = " + format5(f.value) + "^{+" + format5(f.high - f.value) +
+            "}_{-" + format5(f.value - f.low) + "}";
+    };
+    const std::string spatialDefinition = "spatial pass: residual #leq " +
+        format5(NOMINAL_S234_DISTANCE_MM) + " mm (nominal S234 distance cut)";
+    const std::string timingDefinition = "timing pass: valid finite free-slope fit, RMS #leq " +
+        format5(S234_FAILURE_TIME_RMS_CUT) + " time units";
+    const std::array<const char*, 6> quantityNames{
+        "spatial_evaluable", "timing_evaluable", "pass_spatial", "pass_timing", "pass_both",
+        "pass_timing_given_timing_evaluable"};
+    const auto quantities = [&](const QualityCounts& entry) {
+        return std::array<Fraction, 6>{
+            fraction(entry.spatialEvaluable, entry.total), fraction(entry.timingEvaluable, entry.total),
+            fraction(entry.passSpatial, entry.total), fraction(entry.passTiming, entry.total),
+            fraction(entry.passBoth, entry.total), fraction(entry.passTiming, entry.timingEvaluable)};
+    };
+
+    const std::string summaryStem = plotPath("S234_failureQualitySummary");
+    std::ofstream summaryCSV(summaryStem + ".csv"), summaryText(summaryStem + ".txt");
+    if (!summaryCSV || !summaryText)
+        throw std::runtime_error("Cannot open S234 failure-quality summaries");
+    summaryCSV << std::setprecision(17)
+        << "category,side,pe_threshold,reference_valid_candidates,side_failures,total,"
+           "spatial_evaluable,timing_evaluable,pass_spatial,pass_timing,pass_both,"
+           "pass_spatial_fraction,pass_spatial_cp68_low,pass_spatial_cp68_high,"
+           "pass_timing_fraction,pass_timing_cp68_low,pass_timing_cp68_high,"
+           "pass_both_fraction,pass_both_cp68_low,pass_both_cp68_high,"
+           "pass_timing_given_timing_evaluable,spatial_cut_mm,timing_rms_cut\n";
+    summaryText << std::setprecision(5)
+        << "S234 failure-vs-quality diagnostic (diagnostic only; no selection is changed).\n"
+        << "Population: valid unambiguous S234 merged components (any residual, i.e. BEFORE the "
+           "nominal distance cut) that fail S1 at " << thresholdText << ".\n"
+        << "Failure categories from classifyS1 at " << thresholdText << ": "
+           "no_s1_coincidence, no_time_compatible_s1, insufficient_layers_above_threshold.\n"
+        << "Sides: combined_OR fails when neither side passes; side0/side1 views ignore the other "
+           "side (insufficient_layers in side0 can include side1 passes).\n"
+        << "Spatial pass: finite residualMM <= " << NOMINAL_S234_DISTANCE_MM
+        << " mm (NOMINAL_S234_DISTANCE_MM, the existing nominal cut).\n"
+        << "Timing pass: valid finite free-slope timing fit with RMS <= "
+        << S234_FAILURE_TIME_RMS_CUT << " time units (S234_FAILURE_TIME_RMS_CUT).\n"
+        << "Denominator D for every fraction: failed candidates in that category and side view; "
+           "pass_timing_given_timing_evaluable uses timing-evaluable failures instead.\n"
+        << "Intervals: pointwise 68.27% Clopper-Pearson. Counts are candidates, not events; "
+           "candidates sharing an event are correlated.\n"
+        << "Reference valid candidates = " << reference << ".\n\n";
+    const auto categoryName = [&](std::size_t c) {
+        return std::string(c < nCategories ? S1_OUTCOME_NAMES[c] : "all_failures");
+    };
+    for (std::size_t c = 0; c <= nCategories; ++c) {
+        for (std::size_t side = 0; side < 3; ++side) {
+            const auto& entry = counts[side][c];
+            const auto f = quantities(entry);
+            summaryCSV << categoryName(c) << ',' << RESPONSE_SIDE_NAMES[side] << ',' << threshold
+                << ',' << reference << ',' << counts[side][nCategories].total << ','
+                << entry.total << ',' << entry.spatialEvaluable << ',' << entry.timingEvaluable
+                << ',' << entry.passSpatial << ',' << entry.passTiming << ',' << entry.passBoth;
+            for (std::size_t i = 2; i < 5; ++i)
+                summaryCSV << ',' << f[i].value << ',' << f[i].low << ',' << f[i].high;
+            summaryCSV << ',' << f[5].value << ',' << NOMINAL_S234_DISTANCE_MM << ','
+                << S234_FAILURE_TIME_RMS_CUT << '\n';
+            summaryText << categoryName(c) << " / " << RESPONSE_SIDE_NAMES[side]
+                << ": failed=" << entry.total << ", spatial evaluable=" << entry.spatialEvaluable
+                << ", timing evaluable=" << entry.timingEvaluable
+                << ", pass spatial=" << entry.passSpatial << ", pass timing=" << entry.passTiming
+                << ", pass both=" << entry.passBoth << '\n';
+        }
+    }
+
+    std::sort(mismatch.excess.begin(), mismatch.excess.end());
+    const auto quantile = [&](double p) {
+        if (mismatch.excess.empty()) return std::numeric_limits<double>::quiet_NaN();
+        // Linear interpolation between order statistics.
+        const double position = p * (mismatch.excess.size() - 1);
+        const auto low = static_cast<std::size_t>(position);
+        const auto high = std::min(low + 1, mismatch.excess.size() - 1);
+        return mismatch.excess[low] + (position - low) * (mismatch.excess[high] - mismatch.excess[low]);
+    };
+    double excessSum = 0.0;
+    for (const double value : mismatch.excess) excessSum += value;
+    const double excessMean = mismatch.excess.empty() ?
+        std::numeric_limits<double>::quiet_NaN() : excessSum / mismatch.excess.size();
+    const std::array<double, 9> tolerances{5, 10, 25, 50, 100, 200, 300, 500, 1000};
+    TGraphAsymmErrors recovery;
+    recovery.SetName("noTimeS1RecoveryVsExtraTolerance");
+    recovery.SetTitle("No time-compatible S1: nearest S1 becomes compatible (PE not required);"
+                      "Additional window tolerance (time units);Fraction of no_time_compatible_s1");
+    recovery.SetMarkerStyle(20);
+    std::vector<std::string> mismatchLines{
+        "No time-compatible S1 failures (combined view; side-independent) at " + thresholdText,
+        "S1 window W = " + format5(window) + "; mid=(t_{min}+t_{max})/2, span=t_{max}-t_{min}",
+        "excess = |t_{1}-mid| + span/2 - W, nearest finite-time S1 (minimum excess)",
+        "Total D = " + std::to_string(mismatch.total) + "; measured = " +
+            std::to_string(mismatch.measured) + "; no finite S1 time = " +
+            std::to_string(mismatch.noFiniteS1) + "; no finite window = " +
+            std::to_string(mismatch.noFiniteWindow),
+        "span > 2W (structurally impossible) = " + std::to_string(mismatch.impossible) +
+            " of " + std::to_string(mismatch.total - mismatch.noFiniteWindow) + " finite windows",
+        "S1 earlier than mid = " + std::to_string(mismatch.early) + "; later = " +
+            std::to_string(mismatch.late) + "; equal = " + std::to_string(mismatch.centered),
+        "excess mean = " + format5(excessMean) + "; median = " + format5(quantile(0.5)) +
+            "; min = " + format5(quantile(0.0)) + "; max = " + format5(quantile(1.0))};
+    std::ofstream mismatchCSV(plotPath("S234_noTimeCompatibleS1_mismatchSummary.csv"));
+    if (!mismatchCSV) throw std::runtime_error("Cannot open S1 mismatch summary");
+    mismatchCSV << std::setprecision(17) << "quantity,value\n"
+        << "pe_threshold," << threshold << "\nwindow," << window
+        << "\ntotal," << mismatch.total << "\nno_finite_window," << mismatch.noFiniteWindow
+        << "\nno_finite_s1_time," << mismatch.noFiniteS1 << "\nmeasured," << mismatch.measured
+        << "\nstructurally_impossible_span_gt_2W," << mismatch.impossible
+        << "\nnearest_s1_earlier," << mismatch.early << "\nnearest_s1_later," << mismatch.late
+        << "\nnearest_s1_at_mid," << mismatch.centered << "\nexcess_mean," << excessMean
+        << "\nexcess_median," << quantile(0.5) << "\nexcess_q16," << quantile(0.16)
+        << "\nexcess_q84," << quantile(0.84) << "\nexcess_min," << quantile(0.0)
+        << "\nexcess_max," << quantile(1.0) << '\n';
+    for (const double tolerance : tolerances) {
+        const auto recovered = static_cast<long long>(
+            std::upper_bound(mismatch.excess.begin(), mismatch.excess.end(), tolerance) -
+            mismatch.excess.begin());
+        addEfficiencyPoint(recovery, tolerance, recovered, mismatch.total);
+        const auto f = fraction(recovered, mismatch.total);
+        mismatchCSV << "recovered_within_extra_" << tolerance << ',' << recovered << '\n';
+        mismatchLines.push_back(fractionLabel("excess #leq " + format5(tolerance), f));
+    }
+    mismatchCSV.close();
+    if (!mismatchCSV) throw std::runtime_error("Cannot write S1 mismatch summary");
+    summaryText << "\nNo-time-compatible S1 mismatch (side-independent):\n";
+    for (const auto& line : mismatchLines) summaryText << line << '\n';
+    summaryText << "Recovery = nearest S1 would be time-compatible with the window widened by the "
+                   "tolerance; it does not require the PE condition and can add accidentals.\n";
+    summaryCSV.close();
+    summaryText.close();
+    candidateCSV.close();
+    if (!summaryCSV || !summaryText || !candidateCSV)
+        throw std::runtime_error("Cannot write S234 failure-quality summaries");
+
+    output.cd();
+    TTree summaryTree("failureQualitySummary",
+        "S234 8 PE failures by category and side; fractions use the category/side failures");
+    std::string treeCategory, treeSide;
+    Long64_t total, spatialEvaluable, timingEvaluable, nSpatial, nTiming, nBoth;
+    Double_t spatialCut = NOMINAL_S234_DISTANCE_MM, timingCut = S234_FAILURE_TIME_RMS_CUT;
+    Int_t peThreshold = threshold;
+    summaryTree.Branch("category", &treeCategory);
+    summaryTree.Branch("side", &treeSide);
+    summaryTree.Branch("peThreshold", &peThreshold, "peThreshold/I");
+    summaryTree.Branch("total", &total, "total/L");
+    summaryTree.Branch("spatialEvaluable", &spatialEvaluable, "spatialEvaluable/L");
+    summaryTree.Branch("timingEvaluable", &timingEvaluable, "timingEvaluable/L");
+    summaryTree.Branch("passSpatial", &nSpatial, "passSpatial/L");
+    summaryTree.Branch("passTiming", &nTiming, "passTiming/L");
+    summaryTree.Branch("passBoth", &nBoth, "passBoth/L");
+    summaryTree.Branch("spatialCutMM", &spatialCut, "spatialCutMM/D");
+    summaryTree.Branch("timingRMSCut", &timingCut, "timingRMSCut/D");
+    for (std::size_t c = 0; c <= nCategories; ++c) {
+        for (std::size_t side = 0; side < 3; ++side) {
+            const auto& entry = counts[side][c];
+            treeCategory = categoryName(c);
+            treeSide = RESPONSE_SIDE_NAMES[side];
+            total = entry.total;
+            spatialEvaluable = entry.spatialEvaluable;
+            timingEvaluable = entry.timingEvaluable;
+            nSpatial = entry.passSpatial;
+            nTiming = entry.passTiming;
+            nBoth = entry.passBoth;
+            if (summaryTree.Fill() < 0) throw std::runtime_error("Cannot fill failure summary tree");
+        }
+    }
+    if (candidates.Write() <= 0 || summaryTree.Write() <= 0 || recovery.Write() <= 0)
+        throw std::runtime_error("Cannot write S234 failure-quality trees");
+    for (TH1* hist : std::initializer_list<TH1*>{hOffset.get(), hExcess.get(), hSpan.get(),
+             hExcessVsSpan.get(), hOffsetVsSpan.get(), hExcessVsResidual.get()}) {
+        if (hist->Write() <= 0) throw std::runtime_error("Cannot write S1 mismatch histogram");
+    }
+    for (const auto& side : qualityMaps)
+        for (const auto& map : side)
+            if (map->Write() <= 0) throw std::runtime_error("Cannot write failure quality map");
+    candidates.SetDirectory(nullptr);
+    summaryTree.SetDirectory(nullptr);
+    output.Close();
+    gROOT->cd();
+
+    // Side-split PDFs and tables for each failure category.
+    for (std::size_t c = 0; c < nCategories; ++c) {
+        for (std::size_t side = 0; side < 3; ++side) {
+            const auto& entry = counts[side][c];
+            const auto f = quantities(entry);
+            const std::string tag = categoryName(c) + "_" + RESPONSE_SIDE_NAMES[side];
+            const std::string fileStem = plotPath("S234_failureQuality_" + tag);
+            std::ofstream table(fileStem + ".csv");
+            if (!table) throw std::runtime_error("Cannot open failure-quality table: " + tag);
+            table << std::setprecision(17)
+                  << "category,side,pe_threshold,quantity,count,denominator,fraction,"
+                     "cp68_low,cp68_high,denominator_definition\n";
+            std::vector<std::string> lines{
+                "Category " + categoryName(c) + ", " + RESPONSE_SIDE_LABELS[side] +
+                    ", S1 threshold " + thresholdText,
+                "D = valid unambiguous S234 (before distance cut) failing S1 at " +
+                    thresholdText + " in this category/side",
+                spatialDefinition, timingDefinition};
+            TGraphAsymmErrors graph;
+            graph.SetName(("failureQuality_" + tag).c_str());
+            graph.SetMarkerStyle(20);
+            for (std::size_t i = 0; i < quantityNames.size(); ++i) {
+                const bool conditional = i == 5;
+                table << categoryName(c) << ',' << RESPONSE_SIDE_NAMES[side] << ',' << threshold
+                      << ',' << quantityNames[i] << ',' << f[i].passes << ',' << f[i].total << ','
+                      << f[i].value << ',' << f[i].low << ',' << f[i].high << ','
+                      << (conditional ? "timing-evaluable failures in category/side"
+                                      : "failures in category/side") << '\n';
+                lines.push_back(fractionLabel(std::string(quantityNames[i]) +
+                    (conditional ? " (D = timing evaluable)" : " (D = failures)"), f[i]));
+                addEfficiencyPoint(graph, i, f[i].passes, f[i].total);
+            }
+            table.close();
+            if (!table) throw std::runtime_error("Cannot write failure-quality table: " + tag);
+            TH1D frame(("failureQualityFrame_" + tag).c_str(),
+                       ("S234 " + tag + ";;Fraction of failures (8 PE)").c_str(),
+                       quantityNames.size(), -0.5, quantityNames.size() - 0.5);
+            frame.SetDirectory(nullptr);
+            frame.SetStats(false);
+            frame.SetMinimum(0);
+            frame.SetMaximum(1.05);
+            for (std::size_t i = 0; i < quantityNames.size(); ++i)
+                frame.GetXaxis()->SetBinLabel(i + 1, quantityNames[i]);
+            TCanvas canvas(("cFailureQuality_" + tag).c_str(), "", 1200, 800);
+            canvas.SetBottomMargin(0.2);
+            canvas.SetRightMargin(0.08);
+            frame.Draw("AXIS");
+            graph.Draw("P SAME");
+            plotNotes({lines[0], lines[1] + " = " + std::to_string(entry.total),
+                       spatialDefinition, timingDefinition,
+                       "Pointwise 68.27% CP; last point uses D = timing evaluable; empty omitted"});
+            TCanvas mapCanvas(("cFailureQualityMap_" + tag).c_str(), "", 1200, 800);
+            auto& map = *qualityMaps[side][c];
+            map.SetStats(false);
+            map.Draw("COLZ");
+            TLine line;
+            line.SetLineColor(kRed);
+            line.SetLineStyle(2);
+            line.DrawLine(NOMINAL_S234_DISTANCE_MM, 0.0, NOMINAL_S234_DISTANCE_MM, 15.0);
+            line.DrawLine(0.0, S234_FAILURE_TIME_RMS_CUT, 500.0, S234_FAILURE_TIME_RMS_CUT);
+            plotNotes({lines[0], "Entries = " + std::to_string(static_cast<long long>(map.GetEntries())) +
+                           " (spatial and timing evaluable) of D = " + std::to_string(entry.total),
+                       "Dashed: spatial and timing cuts; pass both = lower-left box",
+                       "Overflow kept in ROOT histogram, not shown"});
+            saveWithCountTable(canvas, fileStem + ".pdf", lines, {&mapCanvas});
+        }
+    }
+
+    // Mismatch diagnostics for no_time_compatible_s1 (side-independent population).
+    TCanvas mismatchCanvas("cS234NoTimeS1Mismatch", "", 1800, 1200);
+    mismatchCanvas.Divide(3, 2);
+    const std::array<TH1*, 5> mismatchPlots{hOffset.get(), hExcess.get(), hExcessVsSpan.get(),
+                                            hOffsetVsSpan.get(), hExcessVsResidual.get()};
+    for (std::size_t i = 0; i < mismatchPlots.size(); ++i) {
+        mismatchCanvas.cd(i + 1);
+        mismatchPlots[i]->SetStats(false);
+        mismatchPlots[i]->Draw(i < 2 ? "HIST" : "COLZ");
+        TLine line;
+        line.SetLineColor(kRed);
+        line.SetLineStyle(2);
+        if (mismatchPlots[i] == hExcessVsSpan.get())
+            line.DrawLine(2.0 * window, 0.0, 2.0 * window, 1000.0);
+        if (mismatchPlots[i] == hOffsetVsSpan.get()) {
+            // Compatible region |t1-mid| <= W - span/2 (empty for span > 2W).
+            line.DrawLine(0.0, window, 2.0 * window, 0.0);
+            line.DrawLine(0.0, -window, 2.0 * window, 0.0);
+        }
+        plotNotes({"no_time_compatible_s1 at " + thresholdText + "; measured = " +
+                       std::to_string(mismatch.measured) + " of D = " + std::to_string(mismatch.total),
+                   i == 2 ? "Dashed: span = 2W (right: structurally impossible)" :
+                   i == 3 ? "Dashed: compatible region |t_{1}-mid| #leq W - span/2" :
+                            "Nearest finite-time S1 (minimum excess)"});
+    }
+    mismatchCanvas.cd(6);
+    TH1D recoveryFrame("noTimeS1RecoveryFrame",
+        "Nearest S1 recovered (PE not required);Additional tolerance (time units);"
+        "Fraction of no_time_compatible_s1", 1, 0.0, 1050.0);
+    recoveryFrame.SetDirectory(nullptr);
+    recoveryFrame.SetStats(false);
+    recoveryFrame.SetMinimum(0);
+    recoveryFrame.SetMaximum(1.05);
+    recoveryFrame.Draw("AXIS");
+    recovery.Draw("P SAME");
+    plotNotes({"D = all no_time_compatible_s1 failures = " + std::to_string(mismatch.total),
+               "Pointwise 68.27% CP; widening can add accidental S1"});
+    saveWithCountTable(mismatchCanvas, plotPath("S234_noTimeCompatibleS1_mismatch.pdf"),
+                       mismatchLines);
+    std::cout << "S234 failure-quality diagnostics written: " << summaryStem << ".{csv,txt}, "
+              << stem << ".{csv,root}\n";
 }
 
 // Time-consistency diagnostic for the S234 reference; all output is post-loop.
