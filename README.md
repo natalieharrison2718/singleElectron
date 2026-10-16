@@ -152,6 +152,16 @@ g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
 The test includes the analysis source with `EFFICIENCY_V5_NO_MAIN` defined and
 writes its outputs under a temporary directory.
 
+The S234 timing-quality test checks cumulative weighted and legacy residual
+selections, S1 timing partitions, timing-fit validity, and output reconciliation:
+
+```
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_timingQuality_test.cc \
+    $(root-config --libs) -lROOTDataFrame \
+    -o /tmp/efficiency_timing_quality_test && /tmp/efficiency_timing_quality_test
+```
+
 The main `efficiencyMTMulti.cc` shutdown regression exercises batch S1 and
 normalized-inefficiency plotting, debug-tree persistence, and explicit debug-file
 destruction (including a missing-tree case), without an input dataset:
