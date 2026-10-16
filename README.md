@@ -167,6 +167,42 @@ Compile the main analysis with `-DEFFICIENCY_DEBUG_CLEANUP` to print markers
 before mode finalization, before final S1 plotting, and after its canvases have
 been destroyed. Normal builds do not print these markers.
 
+### S234 failure-vs-quality diagnostics in `efficiencyMTMulti.cc`
+
+`writeS234FailureQuality()` is called from `aggregateDiagnostics()` **before**
+`slotDiagnostics.clear()` (not from `main()`). It is diagnostic only: no
+selection, denominator or existing output changes.
+
+- **Population:** valid unambiguous S234 merged components at any residual
+  (before the nominal distance cut) that fail S1 at **8 PE**, classified with
+  `classifyS1(...)` as `no_s1_coincidence`, `no_time_compatible_s1` or
+  `insufficient_layers_above_threshold`. `combined_OR` fails when neither side
+  passes; `side0`/`side1` views ignore the other side.
+- **Spatial pass:** finite `residualMM <= NOMINAL_S234_DISTANCE_MM` (100 mm).
+- **Timing pass:** valid finite free-slope fit with RMS
+  `<= S234_FAILURE_TIME_RMS_CUT` (5.0 time units).
+- **Denominator:** failed candidates in that category and side view
+  (`pass_timing_given_timing_evaluable` uses timing-evaluable failures).
+  Intervals are pointwise 68.27% Clopper–Pearson; counts are candidates.
+- **No time-compatible S1:** for the nearest finite-time S1,
+  `centerOffset = t1 - mid` and `windowExcess = |t1-mid| + span/2 - 50`
+  (`mid=(tMin+tMax)/2`, `span=tMax-tMin`); `span > 100` is flagged as
+  structurally impossible. Records without finite S1 times are counted separately.
+
+Outputs: `S234_failureQualitySummary.{csv,txt}`;
+`S234_failedCandidates_qualityDiagnostics.{csv,root}` (trees
+`failedCandidates`, `failureQualitySummary`, mismatch histograms and
+quality maps); `S234_failureQuality_<category>_<side>.{pdf,csv}` for each
+category and `combined_OR`/`side0`/`side1`;
+`S234_noTimeCompatibleS1_mismatch.pdf` and
+`S234_noTimeCompatibleS1_mismatchSummary.csv`. Synthetic test:
+
+```bash
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_failureQuality_test.cc $(root-config --libs) \
+    -lROOTDataFrame -o /tmp/efficiency_failure_quality_test && /tmp/efficiency_failure_quality_test
+```
+
 ### All-combinations comparison in `efficiencyMTMulti.cc`
 
 This executable now runs the existing S23/S234 modes **and** parallel
