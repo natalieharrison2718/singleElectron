@@ -30,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <queue>
 #include <set>
@@ -1931,6 +1932,7 @@ static std::size_t selectS234(
 static void writeS234TimingComparison();
 static void writeS234TimingRegions();
 static void writeS234FailureComposition();
+static void writeS234TimingQualitySlices();
 static void mergeResponseCounts(ResponseCounts& target, const ResponseCounts& source);
 
 static void aggregateTrackQualityModes()
@@ -2070,6 +2072,7 @@ static void aggregateDiagnostics()
         // These writers need the candidate records, before diagnostic cleanup.
         writeS234TimingRegions();
         writeS234FailureComposition();
+        writeS234TimingQualitySlices();
     }
     slotDiagnostics.clear();
 }
@@ -5600,6 +5603,602 @@ static void writeS234VetoEfficiencyVsQ()
         << results.lineFitBands.back().retained << '\n'
         << "Intervals are pointwise; candidates within an event "
            "can be correlated.\n";
+}
+
+struct S234TimingQualityMetric {
+    const char* name;
+    const char* title;
+    const char* unit;
+    int bins;
+    double minimum, maximum;
+    std::function<std::optional<double>(const TimeConsistency&)> value;
+};
+
+static const std::array<S234TimingQualityMetric, 4>& s234TimingQualityMetrics()
+{
+    static const std::array<S234TimingQualityMetric, 4> metrics{{
+        {"free_rms", "Free-slope RMS", "ns", 150, 0.0, 15.0,
+         [](const TimeConsistency& time) -> std::optional<double> {
+             if (!time.valid || !std::isfinite(time.rms)) return std::nullopt;
+             return time.rms;
+         }},
+        {"fixed_speed_best_rms", "Best fixed-speed RMS", "ns", 150, 0.0, 15.0,
+         [](const TimeConsistency& time) -> std::optional<double> {
+             if (!time.valid || !time.fixedSpeedValid ||
+                 !std::isfinite(time.fixedSpeedBestRMS)) return std::nullopt;
+             return time.fixedSpeedBestRMS;
+         }},
+        {"delta_rms", "Fixed-best minus free RMS", "ns", 200, -5.0, 15.0,
+         [](const TimeConsistency& time) -> std::optional<double> {
+             if (!time.valid || !time.fixedSpeedValid ||
+                 !std::isfinite(time.deltaRMS)) return std::nullopt;
+             return time.deltaRMS;
+         }},
+        {"inverse_beta_eff", "Signed effective 1/#beta", "dimensionless", 200, -10.0, 10.0,
+         [](const TimeConsistency& time) -> std::optional<double> {
+             if (!time.valid) return std::nullopt;
+             const double value = time.inverseBetaEff();
+             return std::isfinite(value) ? std::optional<double>(value) : std::nullopt;
+         }}
+    }};
+    return metrics;
+}
+
+struct S234TimingQualityGroup {
+    long long candidates = 0, validTiming = 0, invalidTiming = 0;
+    long long noReconstructedS1 = 0;
+    std::set<std::tuple<int, int, int>> events;
+    std::array<std::vector<double>, 4> values;
+    std::array<std::unique_ptr<TH1D>, 4> histograms, normalized;
+};
+
+struct S234TimingQualitySelection {
+    std::string family, name, label, unit;
+    double cut = std::numeric_limits<double>::quiet_NaN();
+    bool available = true;
+    std::function<bool(const CandidateDiagnostic&)> keep;
+    std::array<S234TimingQualityGroup, 2> groups;
+};
+
+struct S234TimingQualityFamily {
+    std::string name, title, unit, note;
+    bool available = true;
+    std::vector<S234TimingQualitySelection> selections;
+};
+
+struct S234TimingQualityResults {
+    long long referenceCandidates = 0, referenceEvents = 0;
+    std::array<S234TimingQualityFamily, 2> families;
+};
+
+static double s234TimingMedian(std::vector<double> values)
+{
+    if (values.empty()) return std::numeric_limits<double>::quiet_NaN();
+    const auto middle = values.begin() + values.size() / 2;
+    std::nth_element(values.begin(), middle, values.end());
+    if (values.size() % 2) return *middle;
+    const double upper = *middle;
+    const double lower = *std::max_element(values.begin(), middle);
+    return 0.5 * (lower + upper);
+}
+
+static S234TimingQualityResults computeS234TimingQualityDiagnostics(
+    const std::vector<const CandidateDiagnostic*>& records, bool weightedAvailable)
+{
+    S234TimingQualityResults result;
+    auto& weighted = result.families[0];
+    weighted.name = "weighted_spatial_chi2_ndof";
+    weighted.title = "Weighted spatial #chi^{2}/ndof";
+    weighted.unit = "chi2/ndof";
+    weighted.available = weightedAvailable;
+    weighted.note = weightedAvailable
+        ? "Weighted three-point spatial fit, valid converged status only; inclusive <= cuts."
+        : "UNAVAILABLE: all of --s2-long-axis, --s3-long-axis, and --s4-long-axis "
+          "are required; no substitute is used.";
+    auto& legacy = result.families[1];
+    legacy.name = "legacy_s3_residual_mm";
+    legacy.title = "LEGACY S3 residual distance (not chi-square)";
+    legacy.unit = "mm";
+    legacy.available = true;
+    legacy.note = "Unweighted S3 distance from the infinite S2/S4 line, in mm; "
+                  "not a chi-square or weighted-fit substitute.";
+
+    const auto noCut = [](const std::string& family) {
+        return S234TimingQualitySelection{
+            family, "no_trkqual_cut", "No trkQual cut", "",
+            std::numeric_limits<double>::quiet_NaN(), true,
+            [](const CandidateDiagnostic&) { return true; }, {}};
+    };
+    weighted.selections.push_back(noCut(weighted.name));
+    for (const double cut : S234_WEIGHTED_CHI2NDOF_SCAN) {
+        weighted.selections.push_back({
+            weighted.name, "chi2ndof_le_" + cutText(cut),
+            "#chi^{2}/ndof #leq " + cutText(cut), weighted.unit, cut, weightedAvailable,
+            [cut](const CandidateDiagnostic& record) {
+                return record.weightedStatus == SpatialFitStatus::valid &&
+                       std::isfinite(record.weightedChi2NDoF) &&
+                       record.weightedChi2NDoF <= cut;
+            }, {}});
+    }
+    legacy.selections.push_back(noCut(legacy.name));
+    for (const double cut : S234_DISTANCE_SCAN_MM) {
+        legacy.selections.push_back({
+            legacy.name, "residual_le_" + cutText(cut) + "_mm",
+            "S3 residual #leq " + cutText(cut) + " mm", legacy.unit, cut, true,
+            [cut](const CandidateDiagnostic& record) {
+                return std::isfinite(record.residualMM) && record.residualMM <= cut;
+            }, {}});
+    }
+
+    std::set<std::tuple<int, int, int>> referenceEvents;
+    for (const auto* record : records) {
+        if (!record || record->quality != CandidateQuality::valid) continue;
+        ++result.referenceCandidates;
+        referenceEvents.emplace(record->run, record->subrun, record->event);
+        const int groupIndex = record->response.timeCompatibleS1 > 0 ? 0 :
+                               record->response.timeCompatibleS1 == 0 ? 1 : -1;
+        if (groupIndex < 0)
+            throw std::runtime_error("Negative time-compatible S1 count in timing diagnostics");
+        for (auto& family : result.families) {
+            for (auto& selection : family.selections) {
+                if (!selection.available || !selection.keep(*record)) continue;
+                auto& group = selection.groups[groupIndex];
+                ++group.candidates;
+                group.events.emplace(record->run, record->subrun, record->event);
+                group.validTiming += record->time.valid;
+                group.invalidTiming += !record->time.valid;
+                group.noReconstructedS1 += groupIndex == 1 && record->response.s1Coincidences == 0;
+                const auto& metrics = s234TimingQualityMetrics();
+                for (std::size_t metric = 0; metric < metrics.size(); ++metric) {
+                    if (const auto value = metrics[metric].value(record->time))
+                        group.values[metric].push_back(*value);
+                }
+            }
+        }
+    }
+    result.referenceEvents = static_cast<long long>(referenceEvents.size());
+
+    for (const auto& family : result.families) {
+        long long previousCandidates[2]{};
+        for (const auto& selection : family.selections) {
+            if (!selection.available) continue;
+            const auto& compatible = selection.groups[0];
+            const auto& incompatible = selection.groups[1];
+            const long long selected = compatible.candidates + incompatible.candidates;
+            if (compatible.validTiming + compatible.invalidTiming != compatible.candidates ||
+                incompatible.validTiming + incompatible.invalidTiming != incompatible.candidates ||
+                compatible.noReconstructedS1 > incompatible.candidates ||
+                (family.available && selected > result.referenceCandidates))
+                throw std::runtime_error("Inconsistent S234 timing-quality selection counts");
+            if (selection.name != "no_trkqual_cut") {
+                for (int group = 0; group < 2; ++group) {
+                    const long long count = selection.groups[group].candidates;
+                    if (count < previousCandidates[group])
+                        throw std::runtime_error("S234 trkQual selections are not nested");
+                    previousCandidates[group] = count;
+                }
+            }
+        }
+        const auto& reference = family.selections.front();
+        if (reference.available &&
+            reference.groups[0].candidates + reference.groups[1].candidates !=
+                result.referenceCandidates)
+            throw std::runtime_error("S234 timing-quality S1 groups do not reconcile");
+    }
+    return result;
+}
+
+static void writeS234TimingQualitySlices()
+{
+    gROOT->SetBatch(kTRUE);
+    std::vector<const CandidateDiagnostic*> records;
+    for (const auto& slot : slotDiagnostics)
+        for (const auto& record : slot.s234) records.push_back(&record);
+    auto result = computeS234TimingQualityDiagnostics(
+        records, weightedSpatialConfigured());
+    const auto& metrics = s234TimingQualityMetrics();
+    const std::array<const char*, 2> groupNames{
+        "has_time_compatible_s1", "no_time_compatible_s1"};
+    const std::array<const char*, 2> groupLabels{
+        "Time-compatible S1", "No time-compatible S1"};
+    const std::array<int, 2> groupColors{kBlue + 1, kRed + 1};
+    const std::array<int, 2> groupStyles{1, 2};
+    const std::array<int, 11> selectionColors{
+        kBlack, kBlue + 1, kRed + 1, kGreen + 2, kMagenta + 1, kCyan + 2,
+        kOrange + 7, kViolet + 1, kAzure + 2, kPink + 7, kGray + 2};
+    const std::string stem = plotPath("S234_timingQualityByTrkQual");
+    std::ofstream csv(stem + ".csv");
+    std::ofstream notes(stem + ".txt");
+    if (!csv || !notes) throw std::runtime_error("Cannot open S234 timing-quality summaries");
+
+    TFile output((stem + ".root").c_str(), "RECREATE");
+    if (output.IsZombie()) throw std::runtime_error("Cannot open S234 timing-quality ROOT output");
+    output.cd();
+    TTree counts("timingQualityCounts",
+                 "S234 timing diagnostics by cumulative trkQual cut and S1 timing group");
+    counts.SetDirectory(nullptr);
+    TTree availability("timingQualityFamilyAvailability",
+                       "Availability and reference counts for each S234 trkQual family");
+    availability.SetDirectory(nullptr);
+    std::string familyName, selectionName, cutUnit, groupName, metricName, familyNote;
+    Double_t cutValue = std::numeric_limits<double>::quiet_NaN();
+    Double_t mean = std::numeric_limits<double>::quiet_NaN();
+    Double_t rms = std::numeric_limits<double>::quiet_NaN();
+    Double_t median = std::numeric_limits<double>::quiet_NaN();
+    Bool_t familyAvailable = false, selectionAvailable = false;
+    Long64_t candidates = 0, distinctEvents = 0, noS1 = 0, validTiming = 0;
+    Long64_t invalidTiming = 0, entries = 0, invalidMetric = 0;
+    Long64_t underflow = 0, overflow = 0;
+    counts.Branch("family", &familyName);
+    counts.Branch("selection", &selectionName);
+    counts.Branch("cutValue", &cutValue, "cutValue/D");
+    counts.Branch("cutUnit", &cutUnit);
+    counts.Branch("familyAvailable", &familyAvailable, "familyAvailable/O");
+    counts.Branch("selectionAvailable", &selectionAvailable, "selectionAvailable/O");
+    counts.Branch("s1Group", &groupName);
+    counts.Branch("metric", &metricName);
+    counts.Branch("candidates", &candidates, "candidates/L");
+    counts.Branch("distinctEvents", &distinctEvents, "distinctEvents/L");
+    counts.Branch("noReconstructedS1Candidates", &noS1, "noReconstructedS1Candidates/L");
+    counts.Branch("validTiming", &validTiming, "validTiming/L");
+    counts.Branch("invalidTiming", &invalidTiming, "invalidTiming/L");
+    counts.Branch("entries", &entries, "entries/L");
+    counts.Branch("invalidMetric", &invalidMetric, "invalidMetric/L");
+    counts.Branch("underflow", &underflow, "underflow/L");
+    counts.Branch("overflow", &overflow, "overflow/L");
+    counts.Branch("mean", &mean, "mean/D");
+    counts.Branch("rms", &rms, "rms/D");
+    counts.Branch("median", &median, "median/D");
+    availability.Branch("family", &familyName);
+    availability.Branch("available", &familyAvailable, "available/O");
+    availability.Branch("note", &familyNote);
+    availability.Branch("referenceCandidates", &candidates, "referenceCandidates/L");
+    availability.Branch("referenceEvents", &distinctEvents, "referenceEvents/L");
+
+    csv << std::setprecision(17)
+        << "family,selection,cut_value,cut_unit,family_available,selection_available,"
+           "s1_group,metric,candidates,distinct_events,no_reconstructed_s1_candidates,"
+           "valid_timing,invalid_timing,entries,invalid_metric,underflow,overflow,mean,rms,median\n";
+    notes << std::setprecision(12)
+          << "S234 timing metrics versus trkQual (diagnostic only)\n"
+          << "Reference: valid, unambiguous merged S2/S3/S4 components: exactly one hit "
+             "in each sector, finite positions, distinct S2/S4, and finite S3 residual; "
+             "before the nominal 100 mm distance cut and before configured trkQual cuts.\n"
+          << "S1 split: time-compatible means at least one reconstructed S1 time is within "
+          << MAX_TIME_DIFF_S1 << " ns of BOTH candidate tMin and tMax; no PE threshold. "
+             "No-time-compatible is response.timeCompatibleS1 == 0. Of that group, "
+             "no reconstructed S1 is counted separately.\n"
+          << "Metrics are S2/S3/S4 only: free-slope RMS requires time.valid; best fixed-speed "
+             "RMS and deltaRMS require fixedSpeedValid; signed effective 1/beta requires "
+             "time.valid. RMS/delta units are ns and inverse beta is dimensionless (assuming "
+             "input time ns and positions mm).\n"
+          << "Weighted family: " << weighted.note << '\n'
+          << "Legacy family: " << legacy.note << '\n'
+          << "Histogram ranges: free/fixed RMS [0,15] ns; delta RMS [-5,15] ns; "
+             "signed effective 1/beta [-10,10]. Values outside ranges are preserved in "
+             "ROOT under/overflow and reported in CSV/counts tree. Normalized histograms "
+             "scale by all metric entries, including flows; empty groups are not divided.\n"
+          << "Counts are candidates, not independent events; distinct event counts mean "
+             "unique (run,subrun,event) tuples. Timing metrics are unweighted diagnostics, "
+             "not calibrated chi-square or timing resolution. Cumulative selections are "
+             "nested and correlated. Median summary graphs omit the no-cut reference because "
+             "it has no finite cut value. valid_timing/invalid_timing classify the free fit; "
+             "invalid_metric=candidates-entries records metric-specific invalid fits, including "
+             "invalid fixed-speed fits for fixed-speed metrics.\n"
+          << "Reference candidates=" << result.referenceCandidates
+          << ", distinct events=" << result.referenceEvents << ".\n";
+
+    gROOT->cd();
+    for (std::size_t f = 0; f < result.families.size(); ++f) {
+        const auto& family = result.families[f];
+        familyName = family.name;
+        familyAvailable = family.available;
+        familyNote = family.note;
+        candidates = result.referenceCandidates;
+        distinctEvents = result.referenceEvents;
+        if (availability.Fill() < 0)
+            throw std::runtime_error("Cannot fill S234 timing-quality availability tree");
+        for (std::size_t s = 0; s < family.selections.size(); ++s) {
+            const auto& selection = family.selections[s];
+            for (std::size_t g = 0; g < groupNames.size(); ++g) {
+                auto& group = selection.groups[g];
+                for (std::size_t m = 0; m < metrics.size(); ++m) {
+                    if (!selection.available) continue;
+                    std::ostringstream histName;
+                    histName << "h_" << family.name << '_' << s << '_'
+                             << groupNames[g] << '_' << metrics[m].name;
+                    const std::string title = family.title + ", " + selection.label + ", " +
+                        groupLabels[g] + ';' + metrics[m].title + " (" + metrics[m].unit +
+                        ");Candidates/bin";
+                    group.histograms[m] = std::make_unique<TH1D>(
+                        histName.str().c_str(), title.c_str(), metrics[m].bins,
+                        metrics[m].minimum, metrics[m].maximum);
+                    group.histograms[m]->SetDirectory(nullptr);
+                    group.histograms[m]->Sumw2();
+                    group.histograms[m]->SetLineColor(groupColors[g]);
+                    group.histograms[m]->SetLineStyle(groupStyles[g]);
+                    group.histograms[m]->SetLineWidth(2);
+                    for (const double value : group.values[m])
+                        group.histograms[m]->Fill(value);
+                    group.normalized[m] = std::unique_ptr<TH1D>(
+                        static_cast<TH1D*>(group.histograms[m]->Clone(
+                            (histName.str() + "_unitArea").c_str())));
+                    group.normalized[m]->SetDirectory(nullptr);
+                    group.normalized[m]->SetTitle(
+                        (family.title + ", " + selection.label + ", " + groupLabels[g] +
+                         ';' + metrics[m].title + " (" + metrics[m].unit +
+                         ");Unit-area normalized candidates/bin").c_str());
+                    group.normalized[m]->SetLineColor(groupColors[g]);
+                    group.normalized[m]->SetLineStyle(groupStyles[g]);
+                    group.normalized[m]->SetLineWidth(2);
+                    if (!group.values[m].empty())
+                        group.normalized[m]->Scale(1.0 / group.values[m].size());
+                }
+            }
+        }
+    }
+
+    for (const auto& family : result.families) {
+        familyName = family.name;
+        familyAvailable = family.available;
+        for (std::size_t s = 0; s < family.selections.size(); ++s) {
+            const auto& selection = family.selections[s];
+            selectionName = selection.name;
+            cutValue = selection.cut;
+            cutUnit = selection.unit;
+            selectionAvailable = selection.available;
+            for (std::size_t g = 0; g < groupNames.size(); ++g) {
+                const auto& group = selection.groups[g];
+                groupName = groupNames[g];
+                candidates = selection.available ? group.candidates : -1;
+                distinctEvents = selection.available ?
+                    static_cast<Long64_t>(group.events.size()) : -1;
+                noS1 = selection.available ? group.noReconstructedS1 : -1;
+                validTiming = selection.available ? group.validTiming : -1;
+                invalidTiming = selection.available ? group.invalidTiming : -1;
+                for (std::size_t m = 0; m < metrics.size(); ++m) {
+                    metricName = metrics[m].name;
+                    entries = selection.available ? group.values[m].size() : -1;
+                    invalidMetric = selection.available ? candidates - entries : -1;
+                    underflow = selection.available
+                        ? static_cast<Long64_t>(group.histograms[m]->GetBinContent(0)) : -1;
+                    overflow = selection.available
+                        ? static_cast<Long64_t>(group.histograms[m]->GetBinContent(
+                              group.histograms[m]->GetNbinsX() + 1)) : -1;
+                    mean = rms = median = std::numeric_limits<double>::quiet_NaN();
+                    if (selection.available && entries > 0) {
+                        const auto& values = group.values[m];
+                        mean = std::accumulate(values.begin(), values.end(), 0.0) / values.size();
+                        double squares = 0.0;
+                        for (const double value : values) squares += (value - mean) * (value - mean);
+                        rms = std::sqrt(squares / values.size());
+                        median = s234TimingMedian(values);
+                    }
+                    csv << family.name << ',' << selection.name << ',' << cutValue << ','
+                        << cutUnit << ',' << family.available << ',' << selection.available
+                        << ',' << groupName << ',' << metricName << ',' << candidates << ','
+                        << distinctEvents << ',' << noS1 << ',' << validTiming << ','
+                        << invalidTiming << ',' << entries << ',' << invalidMetric << ','
+                        << underflow << ',' << overflow << ',' << mean << ',' << rms << ','
+                        << median << '\n';
+                    if (counts.Fill() < 0)
+                        throw std::runtime_error("Cannot fill S234 timing-quality counts");
+                    if (selection.available &&
+                        group.histograms[m]->GetEntries() != group.values[m].size())
+                        throw std::runtime_error("S234 timing-quality histogram count mismatch");
+                }
+            }
+        }
+    }
+
+    output.cd();
+    if (counts.Write() <= 0 || availability.Write() <= 0)
+        throw std::runtime_error("Cannot write S234 timing-quality count trees");
+    for (const auto& family : result.families)
+        for (const auto& selection : family.selections)
+            if (selection.available)
+                for (const auto& group : selection.groups)
+                    for (std::size_t m = 0; m < metrics.size(); ++m)
+                        if (group.histograms[m]->Write() <= 0 ||
+                            group.normalized[m]->Write() <= 0)
+                            throw std::runtime_error("Cannot write S234 timing-quality histogram");
+
+    const auto makeLegend = [&](const S234TimingQualitySelection& selection,
+                                std::size_t metric) {
+        auto legend = std::make_unique<TLegend>(0.48, 0.68, 0.89, 0.89);
+        legend->SetBorderSize(0);
+        legend->SetFillStyle(0);
+        for (std::size_t g = 0; g < groupNames.size(); ++g) {
+            const auto& group = selection.groups[g];
+            const std::string label = std::string(groupLabels[g]) + ": N=" +
+                std::to_string(group.candidates) + ", events=" +
+                std::to_string(group.events.size()) + ", entries=" +
+                std::to_string(group.values[metric].size()) + ", invalid=" +
+                std::to_string(group.candidates - group.values[metric].size()) +
+                (group.values[metric].empty() ? " (EMPTY)" : "");
+            legend->AddEntry(group.histograms[metric].get(), label.c_str(), "l");
+        }
+        return legend;
+    };
+    for (auto& family : result.families) {
+        for (auto& selection : family.selections) {
+            if (!selection.available) continue;
+            for (std::size_t m = 0; m < metrics.size(); ++m) {
+                auto legend = makeLegend(selection, m);
+                TCanvas canvas(("cS234TimingQuality_" + family.name + "_" +
+                                selection.name + "_" + metrics[m].name).c_str(), "", 1100, 900);
+                canvas.Divide(1, 2);
+                canvas.cd(1);
+                selection.groups[0].histograms[m]->Draw("HIST");
+                selection.groups[1].histograms[m]->Draw("HIST SAME");
+                legend->Draw();
+                canvas.cd(2);
+                selection.groups[0].normalized[m]->Draw("HIST");
+                selection.groups[1].normalized[m]->Draw("HIST SAME");
+                legend->Draw();
+                canvas.SaveAs(plotPath("S234_timingQuality_" + family.name + "_" +
+                    selection.name + "_" + metrics[m].name + ".pdf").c_str());
+            }
+        }
+    }
+
+    for (std::size_t f = 0; f < result.families.size(); ++f) {
+        const auto& family = result.families[f];
+        for (std::size_t m = 0; m < metrics.size(); ++m) {
+            for (int normalized = 0; normalized < 2; ++normalized) {
+                double maxValue = 0.0;
+                for (const auto& selection : family.selections) {
+                    if (!selection.available) continue;
+                    for (const auto& group : selection.groups) {
+                        const auto* hist = normalized ? group.normalized[m].get() :
+                                                       group.histograms[m].get();
+                        maxValue = std::max(maxValue, hist->GetMaximum());
+                    }
+                }
+                const double maximum = maxValue > 0 ? maxValue * 1.2 : 1.0;
+                std::vector<std::unique_ptr<TLegend>> panelLegends;
+                for (const auto& selection : family.selections) {
+                    if (!selection.available) continue;
+                    auto legend = std::make_unique<TLegend>(0.50, 0.74, 0.90, 0.90);
+                    legend->SetBorderSize(0);
+                    legend->SetFillStyle(0);
+                    for (std::size_t g = 0; g < groupNames.size(); ++g) {
+                        const auto& group = selection.groups[g];
+                        const auto* hist = normalized ? group.normalized[m].get() :
+                                                       group.histograms[m].get();
+                        const std::string label = std::string(groupLabels[g]) + ": N=" +
+                            std::to_string(group.candidates) + ", events=" +
+                            std::to_string(group.events.size()) + ", entries=" +
+                            std::to_string(group.values[m].size()) + ", invalid=" +
+                            std::to_string(group.candidates - group.values[m].size()) +
+                            (group.values[m].empty() ? " (EMPTY)" : "");
+                        legend->AddEntry(hist, label.c_str(), "l");
+                    }
+                    panelLegends.push_back(std::move(legend));
+                }
+                TCanvas canvas(("cS234TimingQualityPanels_" + family.name + "_" +
+                    metrics[m].name + (normalized ? "_unitArea" : "_raw")).c_str(), "", 1800, 1200);
+                const int columns = 4;
+                const int rows = static_cast<int>((family.selections.size() + columns - 1) / columns);
+                canvas.Divide(columns, rows);
+                std::size_t panel = 0;
+                for (const auto& selection : family.selections) {
+                    if (!selection.available) continue;
+                    canvas.cd(++panel);
+                    for (const auto& group : selection.groups) {
+                        auto* hist = normalized ? group.normalized[m].get() :
+                                                  group.histograms[m].get();
+                        hist->SetMaximum(maximum);
+                        hist->SetMinimum(0.0);
+                    }
+                    auto* first = normalized ? selection.groups[0].normalized[m].get() :
+                                               selection.groups[0].histograms[m].get();
+                    auto* second = normalized ? selection.groups[1].normalized[m].get() :
+                                                selection.groups[1].histograms[m].get();
+                    first->Draw("HIST");
+                    second->Draw("HIST SAME");
+                    panelLegends[panel - 1]->Draw();
+                }
+                canvas.SaveAs(plotPath("S234_timingQuality_" + family.name + "_" +
+                    metrics[m].name + (normalized ? "_unitArea" : "_raw") +
+                    "_multipanel.pdf").c_str());
+            }
+
+            TLegend overlayLegend(0.58, 0.55, 0.89, 0.89);
+            overlayLegend.SetBorderSize(0);
+            overlayLegend.SetFillStyle(0);
+            overlayLegend.SetNColumns(2);
+            for (std::size_t s = 0; s < family.selections.size(); ++s) {
+                const auto& selection = family.selections[s];
+                if (!selection.available) continue;
+                const int color = selectionColors[s % selectionColors.size()];
+                for (std::size_t g = 0; g < groupNames.size(); ++g) {
+                    auto* hist = selection.groups[g].normalized[m].get();
+                    hist->SetLineColor(color);
+                    hist->SetLineStyle(groupStyles[g]);
+                    const std::string label = selection.label + " / " + groupLabels[g] +
+                        ": N=" + std::to_string(selection.groups[g].candidates) +
+                        ", events=" + std::to_string(selection.groups[g].events.size()) +
+                        ", entries=" + std::to_string(selection.groups[g].values[m].size()) +
+                        ", invalid=" + std::to_string(selection.groups[g].candidates -
+                                                        selection.groups[g].values[m].size()) +
+                        (selection.groups[g].values[m].empty() ? " (EMPTY)" : "");
+                    overlayLegend.AddEntry(hist, label.c_str(), "l");
+                }
+            }
+            TCanvas overlay(("cS234TimingQualityOverlay_" + family.name + "_" +
+                             metrics[m].name).c_str(), "", 1400, 900);
+            bool firstDraw = true;
+            for (std::size_t s = 0; s < family.selections.size(); ++s) {
+                const auto& selection = family.selections[s];
+                if (!selection.available) continue;
+                const int color = selectionColors[s % selectionColors.size()];
+                for (std::size_t g = 0; g < groupNames.size(); ++g) {
+                    auto* hist = selection.groups[g].normalized[m].get();
+                    hist->SetLineColor(color);
+                    hist->SetLineStyle(groupStyles[g]);
+                    hist->SetMinimum(0.0);
+                    if (firstDraw) {
+                        hist->Draw("HIST");
+                        firstDraw = false;
+                    } else {
+                        hist->Draw("HIST SAME");
+                    }
+                }
+            }
+            overlayLegend.Draw();
+            overlay.SaveAs(plotPath("S234_timingQuality_" + family.name + "_" +
+                metrics[m].name + "_allSelections_unitArea.pdf").c_str());
+
+            TGraph medianGraphs[2];
+            output.cd();
+            for (std::size_t g = 0; g < groupNames.size(); ++g) {
+                medianGraphs[g].SetName(("median_" + family.name + "_" +
+                    metrics[m].name + "_" + groupNames[g]).c_str());
+                medianGraphs[g].SetTitle((family.title + " median " + metrics[m].title +
+                    " vs trkQual cut;trkQual cut (" + family.unit + ");Median " +
+                    metrics[m].title + " (" + metrics[m].unit + ")").c_str());
+                medianGraphs[g].SetLineColor(groupColors[g]);
+                medianGraphs[g].SetMarkerColor(groupColors[g]);
+                medianGraphs[g].SetLineStyle(groupStyles[g]);
+                medianGraphs[g].SetMarkerStyle(20 + g);
+                for (const auto& selection : family.selections) {
+                    if (!selection.available || !std::isfinite(selection.cut) ||
+                        selection.groups[g].values[m].empty()) continue;
+                    medianGraphs[g].SetPoint(medianGraphs[g].GetN(), selection.cut,
+                        s234TimingMedian(selection.groups[g].values[m]));
+                }
+                if (medianGraphs[g].Write() <= 0)
+                    throw std::runtime_error("Cannot write S234 timing-quality median graph");
+            }
+            TLegend medianLegend(0.58, 0.72, 0.89, 0.89);
+            medianLegend.SetBorderSize(0);
+            medianLegend.SetFillStyle(0);
+            for (std::size_t g = 0; g < groupNames.size(); ++g)
+                medianLegend.AddEntry(&medianGraphs[g], groupLabels[g], "lp");
+            TCanvas medians(("cS234TimingQualityMedian_" + family.name + "_" +
+                             metrics[m].name).c_str(), "", 1100, 800);
+            if (family.name == "weighted_spatial_chi2_ndof") medians.SetLogx();
+            bool haveMedian = false;
+            for (auto& graph : medianGraphs) {
+                if (graph.GetN() > 0) {
+                    graph.Draw(haveMedian ? "LP SAME" : "ALP");
+                    haveMedian = true;
+                }
+            }
+            if (haveMedian) medianLegend.Draw();
+            medians.SaveAs(plotPath("S234_timingQuality_" + family.name + "_" +
+                metrics[m].name + "_medianVsCut.pdf").c_str());
+        }
+    }
+
+    csv.close();
+    notes.close();
+    if (!csv || !notes) throw std::runtime_error("Cannot write S234 timing-quality summaries");
+    counts.SetDirectory(nullptr);
+    availability.SetDirectory(nullptr);
+    output.Close();
+    gROOT->cd();
 }
 
 
