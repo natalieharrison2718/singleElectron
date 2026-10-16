@@ -216,12 +216,12 @@ void testTimingOutcomes()
     if (baseline) {
         CHECK((baseline->outcomes == std::array<long long, 4>{1, 2, 1, 2}));
         CHECK(baseline->metrics[0][0].values.size() == 1);
-        CHECK(baseline->metrics[0][0].quartile(0.5) == 2);
+        CHECK(baseline->metrics[0][0].quantile(TimingMetricSummary::Quantile::median) == 2);
         CHECK(baseline->metrics[0][1].values.size() == 1);
         CHECK(baseline->metrics[1][0].values.size() == 2);
-        CHECK(baseline->metrics[1][0].quartile(0.5) == 2);
-        CHECK(baseline->metrics[1][1].quartile(0.25) == 2.5);
-        CHECK(baseline->metrics[1][1].quartile(0.75) == 3.5);
+        CHECK(baseline->metrics[1][0].quantile(TimingMetricSummary::Quantile::median) == 2);
+        CHECK(baseline->metrics[1][1].quantile(TimingMetricSummary::Quantile::q25) == 2.5);
+        CHECK(baseline->metrics[1][1].quantile(TimingMetricSummary::Quantile::q75) == 3.5);
     }
     if (distance100) {
         CHECK(distance100->outcomes[1] == 2);

@@ -226,7 +226,8 @@ merged-component and tuple counting. `S234_<policy>_uniqueVsAllCombinations`
 comparison plots show the S1 response for merged S2/S3/S4 components versus
 raw S2/S3/S4 tuples; S1 is a response, not an added denominator requirement.
 
-`S234_timingByS1Outcome.{pdf,csv,root,txt}` provides timing-fit quartiles in the
+`S234_timingByS1Outcome.{csv,root,txt}` and
+`S234_timingByS1Outcome_<scan>_<metric>.pdf` provide timing-fit quartiles in the
 configured track-quality slices. It contrasts valid unambiguous merged
 S2/S3/S4 components where reconstructed S1 exists but none is time-compatible
 with the candidate window against components that pass the >=3-of-4-layer S1

@@ -4359,6 +4359,7 @@ constexpr std::array<const char*, 3> TIMING_METRIC_LABELS{
     "Fixed-speed best RMS - free-slope RMS (time units)"};
 
 struct TimingMetricSummary {
+    enum class Quantile { q25, median, q75 };
     std::vector<double> values;
     double q25 = std::numeric_limits<double>::quiet_NaN();
     double q50 = std::numeric_limits<double>::quiet_NaN();
@@ -4378,11 +4379,13 @@ struct TimingMetricSummary {
         q50 = quantile(0.5);
         q75 = quantile(0.75);
     }
-    double quartile(double probability) const
+    double quantile(Quantile which) const
     {
-        if (probability == 0.25) return q25;
-        if (probability == 0.5) return q50;
-        if (probability == 0.75) return q75;
+        switch (which) {
+        case Quantile::q25: return q25;
+        case Quantile::median: return q50;
+        case Quantile::q75: return q75;
+        }
         return std::numeric_limits<double>::quiet_NaN();
     }
 };
@@ -4522,9 +4525,9 @@ static void writeS234TimingByS1Outcome()
                 metricName = TIMING_METRIC_NAMES[metric];
                 const auto& values = slice.metrics[group][metric];
                 validTiming = static_cast<Long64_t>(values.values.size());
-                q25 = values.quartile(0.25);
-                median = values.quartile(0.5);
-                q75 = values.quartile(0.75);
+                q25 = values.quantile(TimingMetricSummary::Quantile::q25);
+                median = values.quantile(TimingMetricSummary::Quantile::median);
+                q75 = values.quantile(TimingMetricSummary::Quantile::q75);
                 csv << scanName << ',' << selectionName << ','
                     << quotedCSVField(definition) << ',' << categoryName << ','
                     << selectedCandidates << ',' << noS1 << ',' << noTime << ','
@@ -4555,8 +4558,10 @@ static void writeS234TimingByS1Outcome()
                 for (std::size_t group = 0; group < TIMING_OUTCOME_NAMES.size(); ++group) {
                     const auto& summary = slice->metrics[group][metric];
                     if (summary.values.empty()) continue;
-                    yMin = std::min(yMin, summary.quartile(0.25));
-                    yMax = std::max(yMax, summary.quartile(0.75));
+                    yMin = std::min(yMin, summary.quantile(
+                        TimingMetricSummary::Quantile::q25));
+                    yMax = std::max(yMax, summary.quantile(
+                        TimingMetricSummary::Quantile::q75));
                 }
             }
             if (!std::isfinite(yMin) || !std::isfinite(yMax)) {
@@ -4600,9 +4605,9 @@ static void writeS234TimingByS1Outcome()
                     if (summary.values.empty()) continue;
                     const double center = static_cast<double>(i + 1) +
                         (group == 0 ? -0.12 : 0.12);
-                    const double low = summary.quartile(0.25);
-                    const double mid = summary.quartile(0.5);
-                    const double high = summary.quartile(0.75);
+                    const double low = summary.quantile(TimingMetricSummary::Quantile::q25);
+                    const double mid = summary.quantile(TimingMetricSummary::Quantile::median);
+                    const double high = summary.quantile(TimingMetricSummary::Quantile::q75);
                     const int point = graph.GetN();
                     graph.SetPoint(point, center, mid);
                     graph.SetPointError(point, 0, 0, mid - low, high - mid);
@@ -4616,7 +4621,9 @@ static void writeS234TimingByS1Outcome()
             legend.Draw();
             plotNotes({"Median and interquartile range; candidates, not independent events.",
                        "no_time_compatible_s1 requires reconstructed S1 but zero compatible S1; "
-                       "s1_track_pass requires a compatible S1 and >=3/4 layers at 8 PE."});
+                       "s1_track_pass requires a compatible S1 and >=" +
+                           std::to_string(MIN_LAYERS) + "/" + std::to_string(N_LAYERS) +
+                           " layers at " + std::to_string(FAILURE_COMPOSITION_PE) + " PE."});
             const std::string filename = stem + "_" + scan + "_" +
                                          TIMING_METRIC_NAMES[metric] + ".pdf";
             std::vector<std::string> table;
@@ -4629,9 +4636,9 @@ static void writeS234TimingByS1Outcome()
                         ", valid timing=" + std::to_string(summary.values.size()) +
                         ", q25/median/q75=" +
                         (summary.values.empty() ? std::string("NA") :
-                         format5(summary.quartile(0.25)) + "/" +
-                         format5(summary.quartile(0.5)) + "/" +
-                         format5(summary.quartile(0.75))));
+                         format5(summary.quantile(TimingMetricSummary::Quantile::q25)) + "/" +
+                         format5(summary.quantile(TimingMetricSummary::Quantile::median)) + "/" +
+                         format5(summary.quantile(TimingMetricSummary::Quantile::q75))));
                 }
             }
             saveWithCountTable(canvas, filename, table);
