@@ -100,9 +100,10 @@ static_assert([] {
     }
     return true;
 }(), "Time-residual scan edges must be positive and strictly increasing");
-// Used only to express the fitted effective slowness as a labeled effective
-// 1/beta, assuming crvcoincs positions in mm and times in ns.
+// Timing diagnostics assume crvcoincs positions in mm and times in ns.
 constexpr double SPEED_OF_LIGHT_MM_PER_NS = 299.792458;
+// Diagnostic comparison tolerance in existing time units, not a timing resolution.
+constexpr double S234_DELTA_RMS_NEAR_ZERO = 0.5;
 constexpr double INEFFICIENCY_CL = 0.682689492137;
 
 // Disable for timing runs if you do not need failure dumps.
@@ -162,6 +163,9 @@ Int_t tS2Index = -1, tS3Index = -1, tS4Index = -1;
 Double_t tResidualMM = std::numeric_limits<double>::quiet_NaN();
 Double_t tNominalDistanceMM = NOMINAL_S234_DISTANCE_MM;
 Double_t tTimeResidualRMS = std::numeric_limits<double>::quiet_NaN();
+Double_t tFixedSpeedBestRMS = std::numeric_limits<double>::quiet_NaN();
+Double_t tDeltaRMS = std::numeric_limits<double>::quiet_NaN();
+Int_t tFixedSpeedDirection = 0;
 Double_t tInverseBetaEff = std::numeric_limits<double>::quiet_NaN();
 Int_t tTimeOrderMonotonic = -1;
 std::string tS1Outcome;
@@ -536,6 +540,12 @@ struct TimeConsistency {
     double rms = std::numeric_limits<double>::quiet_NaN();
     // Time ordered monotonically (ties allowed) in arc length; -1 if invalid.
     int monotonic = -1;
+    bool fixedSpeedValid = false;
+    // Hypotheses indexed as +1, -1 along the same fitted line.
+    std::array<double, 2> fixedSpeedT0{}, fixedSpeedSumSquares{}, fixedSpeedRMS{};
+    double fixedSpeedBestRMS = std::numeric_limits<double>::quiet_NaN();
+    double deltaRMS = std::numeric_limits<double>::quiet_NaN();
+    int fixedSpeedDirection = 0; // 0 = invalid; ties choose +1.
 
     // Effective, assumption-labeled quantities derived from slowness.
     double inverseBetaEff() const { return slowness * SPEED_OF_LIGHT_MM_PER_NS; }
@@ -635,6 +645,34 @@ static TimeConsistency s234TimeConsistency(const Candidate& candidate, const Hit
     result.monotonic = monotonic ? 1 : 0;
     result.valid = std::isfinite(result.t0) && std::isfinite(result.slowness) &&
                    std::isfinite(result.rms);
+    if (result.valid) {
+        for (std::size_t h = 0; h < 2; ++h) {
+            const int sign = h == 0 ? 1 : -1;
+            double intercept = 0.0, squares = 0.0;
+            for (std::size_t i = 0; i < 3; ++i)
+                intercept += (times[i] - sign * arc[i] / SPEED_OF_LIGHT_MM_PER_NS) / 3.0;
+            for (std::size_t i = 0; i < 3; ++i) {
+                const double residual =
+                    times[i] - intercept - sign * arc[i] / SPEED_OF_LIGHT_MM_PER_NS;
+                squares += residual * residual;
+            }
+            result.fixedSpeedT0[h] = intercept;
+            result.fixedSpeedSumSquares[h] = squares;
+            result.fixedSpeedRMS[h] = std::sqrt(squares / 3.0);
+        }
+        const std::size_t best = result.fixedSpeedRMS[0] <= result.fixedSpeedRMS[1] ? 0 : 1;
+        result.fixedSpeedBestRMS = result.fixedSpeedRMS[best];
+        result.fixedSpeedDirection = best == 0 ? 1 : -1;
+        result.deltaRMS = result.fixedSpeedBestRMS - result.rms;
+        result.fixedSpeedValid = std::isfinite(result.deltaRMS);
+        for (std::size_t h = 0; h < 2; ++h) {
+            result.fixedSpeedValid = result.fixedSpeedValid &&
+                std::isfinite(result.fixedSpeedT0[h]) &&
+                std::isfinite(result.fixedSpeedSumSquares[h]) &&
+                std::isfinite(result.fixedSpeedRMS[h]);
+        }
+        if (!result.fixedSpeedValid) result.fixedSpeedDirection = 0;
+    }
     return result.valid ? result : TimeConsistency{};
 }
 
@@ -974,6 +1012,10 @@ static void initializeMode(AnalysisMode& mode)
         mode.debugTree->Branch("s1Coincidences", &tS1Coincidences, "s1Coincidences/L");
         mode.debugTree->Branch("timeCompatibleS1", &tTimeCompatibleS1, "timeCompatibleS1/L");
         mode.debugTree->Branch("timeResidualRMS", &tTimeResidualRMS, "timeResidualRMS/D");
+        mode.debugTree->Branch("lineFitQMM2", &tLineFitQMM2, "lineFitQMM2/D");
+        mode.debugTree->Branch("fixedSpeedBestRMS", &tFixedSpeedBestRMS, "fixedSpeedBestRMS/D");
+        mode.debugTree->Branch("fixedSpeedDirection", &tFixedSpeedDirection, "fixedSpeedDirection/I");
+        mode.debugTree->Branch("deltaRMS", &tDeltaRMS, "deltaRMS/D");
         mode.debugTree->Branch("inverseBetaEff", &tInverseBetaEff, "inverseBetaEff/D");
         mode.debugTree->Branch("timeOrderMonotonic", &tTimeOrderMonotonic, "timeOrderMonotonic/I");
     }
@@ -1039,6 +1081,10 @@ static void dumpFailures(
         tS1Coincidences = response.s1Coincidences;
         tTimeCompatibleS1 = response.timeCompatibleS1;
         tTimeResidualRMS = record.time.rms;
+        tLineFitQMM2 = record.lineFitQMM2;
+        tFixedSpeedBestRMS = record.time.fixedSpeedBestRMS;
+        tFixedSpeedDirection = record.time.fixedSpeedDirection;
+        tDeltaRMS = record.time.deltaRMS;
         tInverseBetaEff = record.time.valid ? record.time.inverseBetaEff()
                                             : std::numeric_limits<double>::quiet_NaN();
         tTimeOrderMonotonic = record.time.monotonic;
@@ -1048,7 +1094,12 @@ static void dumpFailures(
                        << ", RESIDUAL_MM: " << tResidualMM
                        << ", S1_OUTCOME: " << tS1Outcome
                        << ", S1_COINCIDENCES: " << tS1Coincidences
-                       << ", TIME_COMPATIBLE_S1: " << tTimeCompatibleS1 << '\n';
+                       << ", TIME_COMPATIBLE_S1: " << tTimeCompatibleS1
+                       << ", LINE_FIT_Q_MM2: " << tLineFitQMM2
+                       << ", FREE_SLOPE_RMS: " << tTimeResidualRMS
+                       << ", FIXED_SPEED_BEST_RMS: " << tFixedSpeedBestRMS
+                       << ", FIXED_SPEED_DIRECTION: " << tFixedSpeedDirection
+                       << ", DELTA_RMS: " << tDeltaRMS << '\n';
     }
 
     for (const auto& hit : details.hits) {
@@ -1168,6 +1219,8 @@ static std::size_t selectS234(
     return selected;
 }
 
+static void writeS234TimingComparison();
+
 static void aggregateDiagnostics()
 {
   
@@ -1235,7 +1288,8 @@ static void aggregateDiagnostics()
                     .add(record.response);
                 s234Stability.timeOrder[record.time.monotonic == 1].add(record.response);
                 stability.hTimeRMS->Fill(record.time.rms);
-                stability.hInverseBetaEff->Fill(record.time.inverseBetaEff());
+                if (std::isfinite(record.time.inverseBetaEff()))
+                    stability.hInverseBetaEff->Fill(record.time.inverseBetaEff());
                 stability.hTimeRMSVsResidual->Fill(record.residualMM, record.time.rms);
                 if (record.lineFitQMM2 > 0.0 && std::isfinite(record.lineFitQMM2)) {
                     stability.hTimeRMSVsLog10Q->Fill(std::log10(record.lineFitQMM2),
@@ -1248,7 +1302,6 @@ static void aggregateDiagnostics()
             if (record.candidateIndex >= 0) processCandidates(modeS234, record);
         }
         slot.s23.clear();
-        slot.s234.clear();
     }
 
     
@@ -1270,6 +1323,7 @@ static void aggregateDiagnostics()
         timeCumulative.merge(s234Stability.timeBands[i]);
         s234Stability.timeScan[i] = timeCumulative;
     }
+    if (DO_S234) writeS234TimingComparison();
     slotDiagnostics.clear();
 }
 
@@ -2725,6 +2779,220 @@ static void writeS234LineFitQuality()
 
 // Time-consistency diagnostic for the S234 reference; all output is post-loop.
 // Independent of, and never applied to, the nominal residual selection.
+static void writeS234TimingComparison()
+{
+    gROOT->SetBatch(kTRUE);
+    const std::array<const char*, 3> names{"tight_le_20_mm", "nominal_le_100_mm",
+                                         "loose_tail_gt_100_mm"};
+    const std::array<const char*, 3> sides{"combined_OR", "side0", "side1"};
+    struct Partition {
+        long long retained = 0, valid = 0, nearZero = 0;
+        std::array<long long, 3> pass{};
+        double freeSum = 0.0, fixedSum = 0.0;
+        std::unique_ptr<TH2D> comparison;
+    };
+    std::array<Partition, 3> groups;
+    TFile output(plotPath("S234_timingComparison.root").c_str(), "RECREATE");
+    if (output.IsZombie()) throw std::runtime_error("Cannot open timing comparison ROOT output");
+    // Keep histogram ownership independent of the output file.
+    gROOT->cd();
+    for (std::size_t p = 0; p < groups.size(); ++p) {
+        groups[p].comparison = std::make_unique<TH2D>(
+            ("hS234FreeVsFixed_" + std::string(names[p])).c_str(),
+            (std::string(names[p]) + ";Free-slope RMS (time units);"
+             "Best fixed-speed RMS (time units)").c_str(),
+            75, 0.0, 15.0, 75, 0.0, 15.0);
+        groups[p].comparison->SetDirectory(nullptr);
+    }
+    TH2D fixedResidual("hS234FixedRMSVsResidual",
+        "Fixed-speed timing;S3 residual (mm);Best fixed-speed RMS (time units)",
+        100, 0, 500, 75, 0, 15);
+    TH2D fixedQ("hS234FixedRMSVsLog10Q",
+        "Fixed-speed timing;log_{10}(Q / mm^{2});Best fixed-speed RMS (time units)",
+        70, -1, 6, 75, 0, 15);
+    TH2D deltaResidual("hS234DeltaRMSVsResidual",
+        "Timing comparison;S3 residual (mm);Fixed - free RMS (time units)",
+        100, 0, 500, 80, -1, 15);
+    TH2D deltaQ("hS234DeltaRMSVsLog10Q",
+        "Timing comparison;log_{10}(Q / mm^{2});Fixed - free RMS (time units)",
+        70, -1, 6, 80, -1, 15);
+    const std::array<TH2D*, 4> crossPlots{&fixedResidual, &fixedQ, &deltaResidual, &deltaQ};
+    for (auto* hist : crossPlots) hist->SetDirectory(nullptr);
+    TTree candidates("timingCandidates", "All valid unambiguous S234 geometry, no spatial/S1 cut");
+    // Stream baskets to disk rather than retaining the full reference tree in memory.
+    candidates.SetDirectory(&output);
+    Int_t run, subrun, event, candidateIndex, direction;
+    Bool_t freeValid, fixedValid, s1Pass[3];
+    Double_t residual, q, freeRMS, fixedRMS, delta, t0[2], squares[2], hypothesisRMS[2];
+    candidates.Branch("run", &run, "run/I");
+    candidates.Branch("subrun", &subrun, "subrun/I");
+    candidates.Branch("event", &event, "event/I");
+    candidates.Branch("candidateIndex", &candidateIndex, "candidateIndex/I");
+    candidates.Branch("residualMM", &residual, "residualMM/D");
+    candidates.Branch("lineFitQMM2", &q, "lineFitQMM2/D");
+    candidates.Branch("freeSlopeValid", &freeValid, "freeSlopeValid/O");
+    candidates.Branch("fixedSpeedValid", &fixedValid, "fixedSpeedValid/O");
+    candidates.Branch("freeSlopeRMS", &freeRMS, "freeSlopeRMS/D");
+    candidates.Branch("fixedSpeedBestRMS", &fixedRMS, "fixedSpeedBestRMS/D");
+    candidates.Branch("fixedSpeedDirection", &direction, "fixedSpeedDirection/I");
+    candidates.Branch("deltaRMS", &delta, "deltaRMS/D");
+    candidates.Branch("fixedSpeedT0", t0, "fixedSpeedT0[2]/D");
+    candidates.Branch("fixedSpeedSumSquares", squares, "fixedSpeedSumSquares[2]/D");
+    candidates.Branch("fixedSpeedRMS", hypothesisRMS, "fixedSpeedRMS[2]/D");
+    candidates.Branch("s1Pass", s1Pass, "s1Pass[3]/O");
+    long long reference = 0, validTiming = 0;
+    for (const auto& slot : slotDiagnostics) {
+        for (const auto& record : slot.s234) {
+            if (record.quality != CandidateQuality::valid) continue;
+            ++reference;
+            run = record.run;
+            subrun = record.subrun;
+            event = record.event;
+            candidateIndex = record.candidateIndex;
+            residual = record.residualMM;
+            q = record.lineFitQMM2;
+            const auto& time = record.time;
+            freeValid = time.valid && std::isfinite(time.rms);
+            fixedValid = freeValid && time.fixedSpeedValid &&
+                std::isfinite(time.fixedSpeedBestRMS) && std::isfinite(time.deltaRMS);
+            freeRMS = time.rms;
+            fixedRMS = time.fixedSpeedBestRMS;
+            delta = time.deltaRMS;
+            direction = time.fixedSpeedDirection;
+            for (std::size_t h = 0; h < 2; ++h) {
+                t0[h] = time.fixedSpeedT0[h];
+                squares[h] = time.fixedSpeedSumSquares[h];
+                hypothesisRMS[h] = time.fixedSpeedRMS[h];
+            }
+            s1Pass[1] = record.response.side0 >= MIN_PE_THRESHOLD;
+            s1Pass[2] = record.response.side1 >= MIN_PE_THRESHOLD;
+            s1Pass[0] = s1Pass[1] || s1Pass[2];
+            if (candidates.Fill() < 0) throw std::runtime_error("Cannot fill timing candidate tree");
+            for (std::size_t p = 0; p < groups.size(); ++p) {
+                const bool inGroup = p == 0 ? residual <= 20.0 :
+                    p == 1 ? residual <= NOMINAL_S234_DISTANCE_MM :
+                             residual > NOMINAL_S234_DISTANCE_MM;
+                if (!inGroup) continue;
+                auto& group = groups[p];
+                ++group.retained;
+                for (std::size_t s = 0; s < sides.size(); ++s) group.pass[s] += s1Pass[s];
+                if (!fixedValid) continue;
+                ++group.valid;
+                group.nearZero += std::fabs(delta) <= S234_DELTA_RMS_NEAR_ZERO;
+                group.freeSum += freeRMS;
+                group.fixedSum += fixedRMS;
+                group.comparison->Fill(freeRMS, fixedRMS);
+            }
+            if (!fixedValid) continue;
+            ++validTiming;
+            if (delta < -1e-8 * std::max(1.0, fixedRMS))
+                throw std::runtime_error("Fixed-speed RMS is smaller than free-slope RMS");
+            if (std::isfinite(residual)) {
+                fixedResidual.Fill(residual, fixedRMS);
+                deltaResidual.Fill(residual, delta);
+            }
+            if (std::isfinite(q) && q > 0.0) {
+                fixedQ.Fill(std::log10(q), fixedRMS);
+                deltaQ.Fill(std::log10(q), delta);
+            }
+        }
+    }
+    const auto& expected = s234Stability.reference;
+    const auto tightEdge = std::find(S234_DISTANCE_SCAN_MM.begin(), S234_DISTANCE_SCAN_MM.end(), 20.0);
+    const auto& tight = s234Stability.scan[tightEdge - S234_DISTANCE_SCAN_MM.begin()];
+    if (reference != expected.retained || candidates.GetEntries() != reference ||
+        groups[1].retained + groups[2].retained != reference ||
+        groups[1].valid + groups[2].valid != validTiming ||
+        groups[0].retained != tight.retained || groups[0].pass != tight.pass ||
+        groups[1].retained != s234Stability.trackQuality.passNominal) {
+        throw std::runtime_error("Timing comparison populations disagree with spatial reference");
+    }
+    for (std::size_t s = 0; s < sides.size(); ++s) {
+        if (groups[1].pass[s] + groups[2].pass[s] != expected.pass[s])
+            throw std::runtime_error("Timing comparison S1 counts disagree with reference");
+    }
+    std::ofstream csv(plotPath("S234_timingComparison.csv"));
+    std::ofstream text(plotPath("S234_timingComparison.txt"));
+    if (!csv || !text) throw std::runtime_error("Cannot open timing comparison summaries");
+    csv << std::setprecision(17)
+        << "partition,side,pe_threshold,retained,valid_timing,invalid_timing,"
+           "free_slope_rms_mean,fixed_speed_rms_mean,near_zero_count,near_zero_fraction,"
+           "delta_rms_near_zero_threshold,s1_passes,s1_pass_fraction\n";
+    text << std::setprecision(17)
+         << "S234 timing comparison: all valid unambiguous geometry; no timing selection.\n"
+         << "Free slope: t=t0+k*s, diagnostic linear consistency (one residual degree of freedom).\n"
+         << "Fixed speed: t=t0+sign*s/c, fit only t0 for sign=+1 and -1 (two residual degrees "
+            "of freedom per hypothesis); choose smaller RMS, ties +1. c="
+         << SPEED_OF_LIGHT_MM_PER_NS << " mm/ns; assumes input times in ns.\n"
+         << "Both RMS=sqrt(sum residual^2/3), in existing time units. Neither model nor "
+            "spatial residual/Q is a calibrated chi-square without measurement uncertainties.\n"
+         << "deltaRMS=fixedSpeedBestRMS-freeSlopeRMS; near zero means abs(deltaRMS)<="
+         << S234_DELTA_RMS_NEAR_ZERO
+         << " time units, an analysis tolerance, not detector calibration or a selection.\n"
+         << "Tight (<=20 mm) is a subset of nominal (<=100 mm), not disjoint; "
+            "nominal and loose tail (>100 mm) partition the reference.\n"
+         << "Timing means and near-zero fractions use valid paired fits only; invalid fits "
+            "remain in retained and S1 denominators. Side rows share timing distributions "
+            "and populations, differing only in S1 pass (combined=side0 OR side1).\n"
+         << "S1 threshold=" << MIN_PE_THRESHOLD << " PE. Zero denominators are NaN.\n"
+         << "Reference=" << reference << ", valid paired timing=" << validTiming
+         << ", invalid paired timing=" << reference - validTiming << ".\n"
+         << "Tree: timingCandidates; hypothesis arrays ordered [+1,-1], direction 0 invalid; "
+            "s1Pass ordered [combined_OR,side0,side1]; candidateIndex -1 means non-nominal.\n"
+         << "Plots include overflow in ROOT histograms, not necessarily in displayed ranges; "
+            "Q<=0/nonfinite is excluded only from log10(Q) plots.\n";
+    output.cd();
+    if (candidates.Write() <= 0) throw std::runtime_error("Cannot write timing candidate tree");
+    for (std::size_t p = 0; p < groups.size(); ++p) {
+        const auto& group = groups[p];
+        if (group.valid > group.retained || group.nearZero > group.valid ||
+            group.comparison->GetEntries() != group.valid)
+            throw std::runtime_error("Timing comparison histogram/count mismatch");
+        const double meanFree = group.valid ? group.freeSum / group.valid :
+            std::numeric_limits<double>::quiet_NaN();
+        const double meanFixed = group.valid ? group.fixedSum / group.valid :
+            std::numeric_limits<double>::quiet_NaN();
+        for (std::size_t s = 0; s < sides.size(); ++s) {
+            csv << names[p] << ',' << sides[s] << ',' << MIN_PE_THRESHOLD << ','
+                << group.retained << ',' << group.valid << ',' << group.retained - group.valid
+                << ',' << meanFree << ',' << meanFixed << ',' << group.nearZero << ','
+                << ratioOrNaN(group.nearZero, group.valid) << ',' << S234_DELTA_RMS_NEAR_ZERO
+                << ',' << group.pass[s] << ',' << ratioOrNaN(group.pass[s], group.retained) << '\n';
+            text << names[p] << ' ' << sides[s] << ": retained=" << group.retained
+                 << ", valid_timing=" << group.valid << ", free_RMS_mean=" << meanFree
+                 << ", fixed_RMS_mean=" << meanFixed << ", near_zero_fraction="
+                 << ratioOrNaN(group.nearZero, group.valid) << ", S1_pass_fraction="
+                 << ratioOrNaN(group.pass[s], group.retained) << '\n';
+        }
+        if (group.comparison->Write() <= 0) throw std::runtime_error("Cannot write timing comparison");
+    }
+    for (auto* hist : crossPlots) {
+        if (hist->Write() <= 0) throw std::runtime_error("Cannot write fixed-speed cross plot");
+    }
+    csv.close();
+    text.close();
+    if (!csv || !text) throw std::runtime_error("Cannot write timing comparison summaries");
+    candidates.SetDirectory(nullptr);
+    output.Close();
+    gROOT->cd();
+    TCanvas comparison("cS234TimingComparison", "", 1800, 600);
+    comparison.Divide(3, 1);
+    for (std::size_t p = 0; p < groups.size(); ++p) {
+        comparison.cd(p + 1);
+        gPad->SetLogz();
+        groups[p].comparison->Draw("COLZ");
+    }
+    comparison.SaveAs(plotPath("S234_timingComparison.pdf").c_str());
+    TCanvas cross("cS234FixedSpeedCross", "", 1400, 1200);
+    cross.Divide(2, 2);
+    for (std::size_t i = 0; i < crossPlots.size(); ++i) {
+        cross.cd(i + 1);
+        gPad->SetLogz();
+        crossPlots[i]->Draw("COLZ");
+    }
+    cross.SaveAs(plotPath("S234_spaceVsFixedSpeedTiming.pdf").c_str());
+}
+
 static void writeS234TimeConsistency()
 {
     auto& results = s234Stability;
@@ -2771,7 +3039,14 @@ static void writeS234TimeConsistency()
                "no particle speed or direction is assumed. One degree of freedom.\n"
             << "Metric: RMS time residual sqrt(sum r_i^2 / 3), in crvcoincs time units. "
                "No per-point timing uncertainties are available, so sum r_i^2 is a relative, "
-               "chi-squared-like score only: not a calibrated chi-square; no p-value.\n"
+               "diagnostic score only: not a calibrated chi-square; no p-value.\n"
+            << "Free-slope RMS measures linear timing consistency, not a speed test.\n"
+            << "Fixed-speed t = t0 +/- s/c fits only t0 in each direction; best RMS tests "
+               "relativistic plausibility assuming ns. Neither model is a calibrated "
+               "chi-square without timing uncertainties. No timing metric changes selection.\n"
+            << "Fixed-speed candidate tree and spatial comparisons: "
+               "S234_timingComparison.{root,csv,txt,pdf}; "
+               "S234_spaceVsFixedSpeedTiming.pdf.\n"
             << "Effective 1/beta = c*k is reported only as a labeled effective model, "
                "assuming positions in mm and times in ns (c = " << SPEED_OF_LIGHT_MM_PER_NS
             << " mm/ns); sign + means times increase from S2 toward S4.\n"
