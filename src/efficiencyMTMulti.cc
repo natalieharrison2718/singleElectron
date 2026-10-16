@@ -3972,7 +3972,8 @@ static void writeS234FailureQuality()
         throw std::runtime_error("Cannot open S234 failed-candidate quality outputs");
     gROOT->cd();
     TTree candidates("failedCandidates",
-        "Valid unambiguous S234 candidates failing S1 at 8 PE in at least one side view");
+        ("Valid unambiguous S234 candidates failing S1 at " + thresholdText +
+         " in at least one side view").c_str());
     candidates.SetDirectory(&output);
     Int_t run, subrun, event, candidateIndex, category[3];
     std::string combinedCategory;
@@ -4276,7 +4277,8 @@ static void writeS234FailureQuality()
 
     output.cd();
     TTree summaryTree("failureQualitySummary",
-        "S234 8 PE failures by category and side; fractions use the category/side failures");
+        ("S234 " + thresholdText +
+         " failures by category and side; fractions use the category/side failures").c_str());
     std::string treeCategory, treeSide;
     Long64_t total, spatialEvaluable, timingEvaluable, nSpatial, nTiming, nBoth;
     Double_t spatialCut = NOMINAL_S234_DISTANCE_MM, timingCut = S234_FAILURE_TIME_RMS_CUT;
@@ -4355,7 +4357,7 @@ static void writeS234FailureQuality()
             table.close();
             if (!table) throw std::runtime_error("Cannot write failure-quality table: " + tag);
             TH1D frame(("failureQualityFrame_" + tag).c_str(),
-                       ("S234 " + tag + ";;Fraction of failures (8 PE)").c_str(),
+                       ("S234 " + tag + ";;Fraction of failures (" + thresholdText + ")").c_str(),
                        quantityNames.size(), -0.5, quantityNames.size() - 0.5);
             frame.SetDirectory(nullptr);
             frame.SetStats(false);
