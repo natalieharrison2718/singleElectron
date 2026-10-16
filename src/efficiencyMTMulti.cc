@@ -4420,8 +4420,7 @@ static TimingOutcomeResult computeS234TimingByS1Outcome(
             const auto outcome = classifyS1(record->response, FAILURE_COMPOSITION_PE);
             ++slice.outcomes[static_cast<std::size_t>(outcome)];
             int group = -1;
-            if (record->response.s1Coincidences > 0 &&
-                record->response.timeCompatibleS1 == 0) {
+            if (outcome == S1Outcome::no_time_compatible_s1) {
                 group = 0;
             } else if (outcome == S1Outcome::pass) {
                 group = 1;
