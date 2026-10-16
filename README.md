@@ -282,6 +282,22 @@ analysis is run on that dataset.
 
 ### S234 failure composition versus track-quality selection
 
+This extends the composition-vs-cut implementation from task
+`fdb9d1f6-83d7-4f84-8ce8-b7cd5f363e4a` (merged in PR #17); it reuses its
+reference population, failure categories, and candidate/event counting.
+For the inclusive joint selection **free-slope RMS <= 1.5 ns AND distance
+<= 300 mm**, run:
+
+```bash
+/tmp/efficiencyMTMulti --free-rms 1.5 --distance-mm 300 --output-dir /tmp/joint-plots
+```
+
+Both cuts accept arbitrary finite nonnegative values, including zero; a
+nonempty output path is required after `--output-dir`. Invalid/nonfinite timing
+fits fail an RMS cut. No weighted-fit axes are needed for these two cuts.
+The joint sample is the `cutflow / spatial_plus_free_rms` point, not the
+nominal S234 sample (which still uses 100 mm).
+
 At 8 PE (`FAILURE_COMPOSITION_PE`), `efficiencyMTMulti.cc` shows how the
 **composition of S1-veto failures** changes as spatial track quality tightens.
 It runs inside `aggregateDiagnostics()` before `slotDiagnostics` is cleared. It
@@ -311,6 +327,17 @@ use `FailureDetails`, which has nominal failures only and no S1 hits.
   - `legacy_unweighted_q_mm2`: the separately labelled legacy unweighted
     line-fit Q, using `S234_LINE_FIT_Q_SCAN_MM2`. A component with an invalid
     Q fails every cut.
+- **Joint scans** use the same reference and counters:
+  - `distance_free_rms`: holds `--free-rms` fixed and scans distance, without
+    weighted or delta-RMS cuts. Its first point applies only the RMS cut.
+  - `spatial_free_rms`: holds the configured spatial cuts fixed and scans
+    free-slope RMS, without a delta-RMS cut. Its first point applies only the
+    spatial cuts.
+
+  These scans use the existing distance/RMS grids, insert the exact requested
+  cut values if off-grid, and deduplicate and sort from loosest to tightest.
+  They are unavailable unless their fixed cut is configured. Retention always
+  uses the original reference, not the fixed-cut starting population.
 - **Staged combined cutflow** (`cutflow`), built only from configured options:
   1. `none`;
   2. `spatial` (`--spatial-chi2-ndof`, which requires a valid weighted fit,
@@ -333,6 +360,9 @@ use `FailureDetails`, which has nominal failures only and no S1 hits.
   - **composition** = N_category / N_failed *at that selection*. The three
     fractions sum to 1.
   - **inefficiency** = N_failed / N_selected.
+  - **absolute category rate** = N_category / N_selected; these sum to
+    inefficiency, not 1. This is a fraction of the selected population, not
+    a rate per unit time or a fraction of the original reference.
   - **retention** = N_selected / N_reference.
 
   Each fraction has a pointwise 68.27% Clopper-Pearson (kFCP) interval, and
@@ -356,8 +386,8 @@ Artifacts (in `--output-dir`, default `PLOT_DIR`):
 | `S234_failureComposition.csv` | Integer counts and full-precision fractions, one row per scan/point/level/side. |
 | `S234_failureComposition.txt` | Notes and a table rounded to five significant figures. |
 | `S234_failureComposition_availability.csv` | Which scans are available or not applicable, and why. |
-| `S234_failureComposition.root` | Trees `failureComposition`, `scanAvailability` and `reference`, plus `TGraphAsymmErrors` named `frac_*`, `inefficiency_*` and `retention_*`. |
-| `S234_failureComposition_{candidate,event}_{combined_OR,side0,side1}.pdf` | A notes page, then for each scan a page with the failure composition on top and inefficiency and retention below, followed by integer-count tables. |
+| `S234_failureComposition.root` | Trees `failureComposition`, `scanAvailability` and `reference`, plus `TGraphAsymmErrors` named `frac_*`, `rate_*`, `inefficiency_*` and `retention_*`. Category rates and their CP bounds are in `rate`, `rateLow`, `rateHigh` arrays, in failure-category order; CSV appends matching `rate_*` columns. |
+| `S234_failureComposition_{candidate,event}_{combined_OR,side0,side1}.pdf` | Notes, then for each scan a page with failure composition, absolute category rates, and inefficiency/retention panels, followed by integer-count tables. |
 
 Synthetic test (no data needed):
 
