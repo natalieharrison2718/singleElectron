@@ -2070,11 +2070,10 @@ static void makeS1Plots()
     }
 
     {
+        // Pads reference these legends; destroy the canvas before their owners.
+        std::vector<std::unique_ptr<TLegend>> legends;
         TCanvas canvas("cS1EachS1SidePEs", "", 1000, 2400);
         canvas.Divide(2, N_LAYERS);
-
-        // Keep legends alive until the canvas has been saved.
-        std::vector<std::unique_ptr<TLegend>> legends;
 
         for (int layer = 0; layer < N_LAYERS; ++layer) {
             canvas.cd(2 * layer + 1);
@@ -2568,18 +2567,25 @@ static void writeInefficiency(const AnalysisMode& mode)
 static void finishMode(AnalysisMode& mode)
 {
     if (mode.debugFile) {
-        mode.debugFile->cd();
+        bool writeFailed = false;
+        if (mode.debugFile->IsOpen()) {
+            mode.debugFile->cd();
+            writeFailed = mode.debugTree && mode.debugTree->Write() <= 0;
+        }
 
-        if (mode.debugTree->Write() <= 0) {
+        // The file owns the tree. Release it while ROOT is still active,
+        // rather than leaving a closed TFile in a global AnalysisMode.
+        mode.debugTree = nullptr;
+        mode.debugFile->Close();
+        mode.debugFile.reset();
+        gROOT->cd();
+        mode.debugText.close();
+        if (writeFailed) {
             throw std::runtime_error(
                 "Failed to write debug tree for " + mode.prefix);
         }
-
-        mode.debugFile->Close();
-        mode.debugTree = nullptr;
-        mode.debugText.close();
-        gROOT->cd();
     }
+    if (mode.debugText.is_open()) mode.debugText.close();
 
     printSummary(mode);
 
@@ -3971,6 +3977,9 @@ int main()
 
         std::cout << "\nPRINTING THRESHOLD SUMMARIES:\n";
 
+#ifdef EFFICIENCY_DEBUG_CLEANUP
+        std::cerr << "[cleanup] finalizing modes\n";
+#endif
         if (DO_S23) finishMode(modeS23);
         if (DO_S234) finishMode(modeS234);
         if (DO_S234) {
@@ -3992,8 +4001,14 @@ int main()
                       << events / seconds << " events/second\n";
         }
 
+#ifdef EFFICIENCY_DEBUG_CLEANUP
+        std::cerr << "[cleanup] entering final S1 plots\n";
+#endif
         makeS1Plots();
 
+#ifdef EFFICIENCY_DEBUG_CLEANUP
+        std::cerr << "[cleanup] S1 canvases destroyed; leaving main scope\n";
+#endif
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "ERROR: " << error.what() << '\n';
