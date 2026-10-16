@@ -139,6 +139,97 @@ Multiple candidates in one event and nested thresholds are correlated. The
 intervals are pointwise diagnostics, not independent comparisons or tests of
 significance.
 
+## S234 selection and anisotropic spatial-fit diagnostics
+
+`src/efficiencyMTMulti.cc` writes four distinct S234 candidate populations:
+
+- `S234`: every valid, unambiguous S2/S3/S4 reference candidate, without added
+  distance or timing-fit cuts.
+- `S234_nominalLE100mm`: the legacy inclusive S3-to-S2/S4 distance `<= 100 mm`
+  sample used by existing nominal diagnostics and failure dumps.
+- `S234_distanceLT100mm`: the strict distance `< 100 mm` comparison.
+- `S234_selected`: the optional command-line selection, formed by AND-ing only
+  the cuts that were supplied. It does not change the other samples or scans.
+
+Example:
+
+```sh
+./efficiencyMTMulti \
+  --distance-mm 100 \
+  --free-rms 7.5 \
+  --delta-rms 2 \
+  --output-dir ../../plots/efficiency/d100_free7p5_delta2
+```
+
+Distance is inclusive (`<=`) in this selection, as are `--free-rms`,
+`--delta-rms`, and `--spatial-chi2-ndof`. Omitted cuts are disabled. Values
+must be finite and nonnegative; timing RMS values use the input time units.
+Invalid timing fits reject candidates only if the relevant timing cut is
+enabled. A significantly negative `fixedSpeedBestRMS - freeSlopeRMS` is an
+error; tiny floating-point roundoff below zero is treated as zero. Use a
+different output directory for each invocation to avoid replacing files.
+
+The weighted spatial fit is run only when all three global-coordinate axes are
+explicitly supplied; no global x/y/z orientation is inferred from test-stand
+images. S2 and S4 must be configured with their shared long-axis orientation.
+S3's axis is configured separately. For example, the following is only a
+syntax example, not a claim about the confirmed test-stand geometry:
+
+```sh
+./efficiencyMTMulti --s2-long-axis x --s3-long-axis z --s4-long-axis x \
+  --spatial-chi2-ndof 2 --output-dir ../../plots/efficiency/spatial_example
+```
+
+The fit assumes independent Gaussian coincidence-position errors with
+`sigmaLong = 137 mm` along each module's configured long axis and
+`sigmaTrans = 10 mm` along both perpendicular axes. These are assumed
+one-sigma coincidence-position resolutions for this analysis, not established
+detector calibration or individual-hit errors. The fit minimizes the weighted
+residuals over a free infinite 3D line and three independently profiled point
+coordinates (four independent line parameters); a converged nondegenerate
+three-point fit reports nominal `ndof = 2`. Invalid, degenerate, or
+unconverged fits report NaN fit quantities and remain in the original reference
+denominator. A missing axis configuration is recorded as `not_configured`.
+
+The candidate tree `timingCandidates` in `S234_timingComparison.root` and
+`S234_timingCandidates.csv` export fit status, convergence, chi-square,
+ndof, chi-square/ndof, fitted anchor/direction, point projections, and the
+separately labeled legacy residual, unweighted `lineFitQMM2`, and timing
+diagnostics. The fit axes/resolutions and selection settings are also recorded
+in ROOT metadata and candidate CSV fields. Existing timing fits and timing
+cuts retain their old unweighted geometry; spatial chi-square is not substituted
+into `freeRMS` or `deltaRMS`.
+
+`S234_vetoVsTrackQuality_8PE.{csv,root,pdf,txt}` consolidates the independent
+distance, unweighted-Q, and free-timing-RMS scans. Its 8-PE efficiencies use
+the actual per-scan combined/side counts, with Clopper-Pearson intervals, and
+also report reference retention. They are observed selection diagnostics, not
+intrinsic detector efficiencies. A chi-square p-value requires validating the
+assumed Gaussian resolutions and accounting for selection effects; the plots
+alone do not recommend a final physics cut.
+
+### Convert CSV output to LaTeX
+
+The standard-library-only converter reproduces every CSV row and column,
+escapes LaTeX special characters, and accepts header-only or empty files:
+
+```sh
+python3 tools/csv_to_latex.py \
+  ../../plots/efficiency/S234_vetoVsTrackQuality_8PE.csv \
+  --output S234_vetoVsTrackQuality_8PE.tex
+```
+
+Compile a generated table with a normal LaTeX installation:
+
+```tex
+\documentclass{article}
+\begin{document}
+\input{S234_vetoVsTrackQuality_8PE.tex}
+\end{document}
+```
+
+LaTeX is not required to run the analysis.
+
 Synthetic tests (no data needed) cover threshold equality, side indexing, no or
 out-of-time S1, NaN PEs, layers from different coincidences (must not pass
 3 of 4), per-side coincidences, aggregation, intervals, and output files:

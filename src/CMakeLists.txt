@@ -40,6 +40,10 @@ TARGET_INCLUDE_DIRECTORIES(cosmicRate PRIVATE ${ROOT_INCLUDE_DIRS} ${CMAKE_CURRE
 TARGET_LINK_LIBRARIES(cosmicRate PRIVATE nlohmann_json::nlohmann_json CLHEP::Vector ${ROOT_LIBRARIES})
 #target_link_libraries(cosmicRate PRIVATE TBB::tbb)
 
+ADD_EXECUTABLE(efficiencyMTMulti efficiencyMTMulti.cc)
+TARGET_LINK_LIBRARIES(efficiencyMTMulti PRIVATE cosmicRate ${ROOT_LIBRARIES} ROOT::ROOTDataFrame)
+TARGET_INCLUDE_DIRECTORIES(efficiencyMTMulti PRIVATE ${ROOT_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR})
+
 #crvModuleInefficiencies
 
 

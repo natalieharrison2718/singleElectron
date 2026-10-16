@@ -132,6 +132,9 @@ void testOutputs()
     CHECK(s234Stability.reference.retained == 7);
     CHECK(s234Stability.trackQuality.passNominal == 5);
     CHECK(modeS234.totalCandidates == 5);
+    CHECK(modeS234NoCut.totalCandidates == 7);
+    CHECK(modeS234DistanceLT100.totalCandidates == 4);
+    CHECK(modeS234Selected.totalCandidates == 7);
     CHECK(s234Stability.invalidTime == 1);
     writeS234TimeConsistency();
     TFile root(plotPath("S234_timingComparison.root").c_str());
@@ -142,7 +145,22 @@ void testOutputs()
              "fixedSpeedBestRMS", "fixedSpeedDirection", "deltaRMS", "fixedSpeedRMS",
              "fixedSpeedSumSquares", "fixedSpeedT0", "s1Pass", "fixedSpeedValid"})
             CHECK(tree->GetBranch(name));
+        for (const char* name : {"spatialFitStatus", "spatialFitStatusText",
+             "spatialFitValid", "spatialFitConverged", "spatialChi2", "spatialNDoF",
+             "spatialChi2NDoF", "spatialLineAnchor", "spatialLineDirection",
+             "spatialProjection"})
+            CHECK(tree->GetBranch(name));
     }
+    CHECK(root.Get<TNamed>("spatialFitAssumptions"));
+    std::ifstream candidateCSV(plotPath("S234_timingCandidates.csv"));
+    std::string candidateRow;
+    std::getline(candidateCSV, candidateRow);
+    CHECK(candidateRow.find("spatialChi2NDoF") != std::string::npos);
+    CHECK(candidateRow.find("sigmaLongMM") != std::string::npos);
+    int candidateRows = 0;
+    while (std::getline(candidateCSV, candidateRow)) ++candidateRows;
+    CHECK(candidateRows == 7);
+    candidateCSV.close();
     const std::array<const char*, 3> partitions{
         "tight_le_20_mm", "nominal_le_100_mm", "loose_tail_gt_100_mm"};
     const std::array<int, 3> retained{2, 5, 2}, valid{2, 4, 2};
@@ -177,14 +195,73 @@ void testOutputs()
     for (const char* file : {"S234_timingComparison.pdf", "S234_spaceVsFixedSpeedTiming.pdf",
                             "S234_timingComparison.txt", "S234_timeConsistency.root"})
         CHECK(fs::file_size(plotPath(file)) > 0);
+    writeS234VetoVsTrackQuality8PE();
+    TFile consolidated(plotPath("S234_vetoVsTrackQuality_8PE.root").c_str());
+    CHECK(consolidated.Get<TTree>("vetoVsTrackQuality"));
+    CHECK(consolidated.Get<TGraphAsymmErrors>(
+        "vetoEfficiency_distance_mm_combined_OR"));
+    CHECK(consolidated.Get<TGraph>("referenceRetention_free_timing_RMS"));
+    auto* consolidatedTree = consolidated.Get<TTree>("vetoVsTrackQuality");
+    CHECK(consolidatedTree && consolidatedTree->GetEntries() == 99);
+    consolidated.Close();
+    std::ifstream consolidatedCSV(plotPath("S234_vetoVsTrackQuality_8PE.csv"));
+    std::getline(consolidatedCSV, row);
+    CHECK(row.find("efficiency_cp68_lower") != std::string::npos);
+    CHECK(row.find("retained_fraction") != std::string::npos);
+    int consolidatedRows = 0;
+    while (std::getline(consolidatedCSV, row)) ++consolidatedRows;
+    CHECK(consolidatedRows == 99);
+    CHECK(fs::file_size(plotPath("S234_vetoVsTrackQuality_8PE.pdf")) > 0);
+    CHECK(fs::file_size(plotPath("S234_vetoVsTrackQuality_8PE.txt")) > 0);
     root.Close();
+
+    TH1D nominalMultiplicity("testNominalMultiplicity", "", 5, -0.5, 4.5);
+    TH1D referenceMultiplicity("testReferenceMultiplicity", "", 5, -0.5, 4.5);
+    TH1D strictMultiplicity("testStrictMultiplicity", "", 5, -0.5, 4.5);
+    TH1D selectedMultiplicity("testSelectedMultiplicity", "", 5, -0.5, 4.5);
+    modeS234.tracksPerEvent = &nominalMultiplicity;
+    modeS234NoCut.tracksPerEvent = &referenceMultiplicity;
+    modeS234DistanceLT100.tracksPerEvent = &strictMultiplicity;
+    modeS234Selected.tracksPerEvent = &selectedMultiplicity;
+    std::vector<CandidateDiagnostic> appended = slotDiagnostics.empty()
+        ? std::vector<CandidateDiagnostic>{} : slotDiagnostics.front().s234;
+    // slotDiagnostics are cleared after aggregation; exercise the per-event
+    // range helper with mixed valid/invalid records and a zero-candidate event.
+    appended.resize(3);
+    appended[0].quality = CandidateQuality::valid;
+    appended[0].candidateIndex = 0;
+    appended[0].residualMM = 100.0;
+    appended[1].quality = CandidateQuality::valid;
+    appended[1].candidateIndex = -1;
+    appended[1].residualMM = 99.0;
+    appended[2].quality = CandidateQuality::ambiguous;
+    appended[2].candidateIndex = -1;
+    auto eventCounts = countS234EventCandidates(appended, 0);
+    CHECK(eventCounts.nominal == 1 && eventCounts.reference == 2 &&
+          eventCounts.strict == 1 && eventCounts.selected == 2);
+    fillS234EventMultiplicities(eventCounts);
+    eventCounts = countS234EventCandidates(appended, appended.size());
+    CHECK(eventCounts.nominal == 0 && eventCounts.reference == 0 &&
+          eventCounts.strict == 0 && eventCounts.selected == 0);
+    fillS234EventMultiplicities(eventCounts);
+    CHECK(nominalMultiplicity.GetEntries() == 2);
+    CHECK(nominalMultiplicity.GetBinContent(nominalMultiplicity.FindBin(0)) == 1);
+    CHECK(referenceMultiplicity.GetBinContent(referenceMultiplicity.FindBin(0)) == 1);
+    CHECK(strictMultiplicity.GetBinContent(strictMultiplicity.FindBin(0)) == 1);
+    CHECK(selectedMultiplicity.GetBinContent(selectedMultiplicity.FindBin(0)) == 1);
+
     // Empty reference must produce summaries without filling NaN histogram entries.
     s234Stability = S234Stability{};
     writeS234TimingComparison();
+    writeS234VetoVsTrackQuality8PE();
     TFile empty(plotPath("S234_timingComparison.root").c_str());
     CHECK(empty.Get<TTree>("timingCandidates")->GetEntries() == 0);
     CHECK(empty.Get<TH2D>("hS234FixedRMSVsResidual")->GetEntries() == 0);
     empty.Close();
+    TFile emptyScans(plotPath("S234_vetoVsTrackQuality_8PE.root").c_str());
+    auto* emptyTree = emptyScans.Get<TTree>("vetoVsTrackQuality");
+    CHECK(emptyTree && emptyTree->GetEntries() == 99);
+    emptyScans.Close();
     // Deliberately inconsistent population must be rejected.
     s234Stability.reference.retained = 1;
     bool threw = false;

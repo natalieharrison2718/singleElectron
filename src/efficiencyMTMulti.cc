@@ -10,6 +10,7 @@
 #include <TLatex.h>
 #include <TLegend.h>
 #include <TLine.h>
+#include <TNamed.h>
 #include <TPad.h>
 #include <TROOT.h>
 #include <TString.h>
@@ -225,6 +226,8 @@ static bool parseArguments(int argc, char** argv)
                          selectionOptions.s4LongAxis;
     if (anyAxis && !allAxes)
         throw std::invalid_argument("Specify all of --s2-long-axis, --s3-long-axis, and --s4-long-axis");
+    if (allAxes && *selectionOptions.s2LongAxis != *selectionOptions.s4LongAxis)
+        throw std::invalid_argument("The configured S2 and S4 long axes must share orientation");
     if (selectionOptions.spatialChi2NDoF && !allAxes)
         throw std::invalid_argument("--spatial-chi2-ndof requires all three explicit long axes");
     return true;
@@ -243,6 +246,51 @@ static std::string selectedSampleDescription()
         !selectionOptions.deltaRMS && !selectionOptions.spatialChi2NDoF)
         text << ", no additional cuts";
     return text.str() + ")";
+}
+
+static std::string axisDescription(const std::optional<Axis>& axis)
+{
+    if (!axis) return "not_configured";
+    if (*axis == Axis{1.0, 0.0, 0.0}) return "x";
+    if (*axis == Axis{0.0, 1.0, 0.0}) return "y";
+    if (*axis == Axis{0.0, 0.0, 1.0}) return "z";
+    return "normalized_global_vector";
+}
+
+static std::string spatialFitAssumptions()
+{
+    std::ostringstream text;
+    text << std::setprecision(17)
+         << "axis_coordinates=global_xyz;"
+         << "s2_long_axis=" << axisDescription(selectionOptions.s2LongAxis) << ';'
+         << "s3_long_axis=" << axisDescription(selectionOptions.s3LongAxis) << ';'
+         << "s4_long_axis=" << axisDescription(selectionOptions.s4LongAxis) << ';'
+         << "sigma_long_mm=" << BAR_SIGMA_LONG_MM << ';'
+         << "sigma_trans_mm=" << BAR_SIGMA_TRANS_MM << ';'
+         << "resolutions=assumed_1sigma_coincidence_position_resolutions;"
+         << "not_detector_calibration_or_individual_hit_errors";
+    return text.str();
+}
+
+static std::string selectionSettings()
+{
+    const auto valueOrDisabled = [](const std::optional<double>& value) {
+        if (!value) return std::string("disabled");
+        std::ostringstream text;
+        text << std::setprecision(17) << *value;
+        return text.str();
+    };
+    std::ostringstream text;
+    text << "distance_comparison=le;distance_mm="
+         << valueOrDisabled(selectionOptions.distanceMM)
+         << ";free_rms_comparison=le;free_rms="
+         << valueOrDisabled(selectionOptions.freeRMS)
+         << ";delta_rms_comparison=le;delta_rms="
+         << valueOrDisabled(selectionOptions.deltaRMS)
+         << ";spatial_chi2_ndof_comparison=le;spatial_chi2_ndof="
+         << valueOrDisabled(selectionOptions.spatialChi2NDoF)
+         << ";line_fit_q_cut=disabled;command_line_sample_only";
+    return text.str();
 }
 
 static_assert(STEP_PE > 0);
@@ -388,7 +436,14 @@ struct AnalysisMode {
 };
 
 AnalysisMode modeS23("S23", "S2/S3");
-AnalysisMode modeS234("S234", "S2/S3/S4 (unambiguous, valid, nominal distance cut)");
+AnalysisMode modeS234(
+    "S234_nominalLE100mm",
+    "S2/S3/S4 (unambiguous, valid, legacy distance <= 100 mm)");
+AnalysisMode modeS234NoCut(
+    "S234", "S2/S3/S4 (unambiguous, valid, no additional distance or timing cuts)");
+AnalysisMode modeS234DistanceLT100(
+    "S234_distanceLT100mm", "S2/S3/S4 (unambiguous, valid, distance < 100 mm)");
+AnalysisMode modeS234Selected("S234_selected", "S2/S3/S4 (command-line selection)");
 
 // ==========================
 // CANDIDATE BUILDING
@@ -1381,6 +1436,7 @@ struct CandidateDiagnostic {
     CandidateQuality quality = CandidateQuality::valid;
     double residualMM = std::numeric_limits<double>::quiet_NaN();
     double lineFitQMM2 = std::numeric_limits<double>::quiet_NaN();
+    WeightedSpatialFit spatialFit;
     TimeConsistency time;
     CandidateResponse response;
     // Only nominal failures retain hit-level data, and only when requested.
@@ -1438,7 +1494,8 @@ static void initializeMode(AnalysisMode& mode)
              " mm;N_{selected candidates};Events").c_str());
     }
 
-    if (!WRITE_DEBUG_FAILS) return;
+    if (!WRITE_DEBUG_FAILS ||
+        (&mode != &modeS23 && &mode != &modeS234)) return;
 
     const std::string stem = plotPath("ineffEvents_" + mode.prefix);
     mode.debugText.open(stem + ".txt");
@@ -1528,7 +1585,11 @@ static void dumpFailures(
     AnalysisMode& mode,
     const CandidateDiagnostic& record)
 {
-    if (!record.failure) return;
+    if (&mode != &modeS23 && &mode != &modeS234) return;
+    if (!record.failure || !mode.debugTree) return;
+    if (!mode.debugFile || !mode.debugText.is_open()) {
+        throw std::runtime_error("Incomplete debug output for " + mode.prefix);
+    }
     const auto& details = *record.failure;
 
     mode.debugText
@@ -1681,12 +1742,70 @@ static std::size_t selectS234(
         record.residualMM = distance;
         record.lineFitQMM2 = s234LineFitQMM2(candidate, hits, distance);
         record.time = s234TimeConsistency(candidate, hits);
+        record.spatialFit = fitS234WeightedLine(candidate, hits);
         if (distance <= NOMINAL_S234_DISTANCE_MM) {
             record.candidateIndex = static_cast<int>(selected++);
             captureFailure(record, candidate, hits);
         }
     }
     return selected;
+}
+
+static bool passesCommandLineSelection(const CandidateDiagnostic& record)
+{
+    if (record.quality != CandidateQuality::valid) return false;
+    if (selectionOptions.distanceMM &&
+        (!std::isfinite(record.residualMM) ||
+         record.residualMM > *selectionOptions.distanceMM)) return false;
+    if (selectionOptions.freeRMS &&
+        (!record.time.valid || !std::isfinite(record.time.rms) ||
+         record.time.rms < 0.0 || record.time.rms > *selectionOptions.freeRMS))
+        return false;
+    if (selectionOptions.deltaRMS) {
+        const auto& time = record.time;
+        if (!time.valid || !time.fixedSpeedValid ||
+            !std::isfinite(time.rms) || !std::isfinite(time.fixedSpeedBestRMS) ||
+            !std::isfinite(time.deltaRMS) || time.rms < 0.0 ||
+            time.fixedSpeedBestRMS < 0.0) return false;
+        const double tolerance = 1e-8 * std::max(1.0, time.fixedSpeedBestRMS);
+        if (time.deltaRMS < -tolerance)
+            throw std::runtime_error("Significantly negative deltaRMS in candidate selection");
+        if (std::max(0.0, time.deltaRMS) > *selectionOptions.deltaRMS) return false;
+    }
+    if (selectionOptions.spatialChi2NDoF &&
+        (!record.spatialFit.valid || !record.spatialFit.converged ||
+         !std::isfinite(record.spatialFit.chi2NDoF) ||
+         record.spatialFit.chi2NDoF > *selectionOptions.spatialChi2NDoF))
+        return false;
+    return true;
+}
+
+struct EventS234Counts {
+    std::size_t nominal = 0, reference = 0, strict = 0, selected = 0;
+};
+
+static EventS234Counts countS234EventCandidates(
+    const std::vector<CandidateDiagnostic>& records, std::size_t firstRecord)
+{
+    if (firstRecord > records.size()) throw std::out_of_range("Invalid S234 record offset");
+    EventS234Counts counts;
+    for (std::size_t i = firstRecord; i < records.size(); ++i) {
+        const auto& record = records[i];
+        if (record.quality != CandidateQuality::valid) continue;
+        ++counts.reference;
+        counts.nominal += record.candidateIndex >= 0;
+        counts.strict += record.residualMM < NOMINAL_S234_DISTANCE_MM;
+        counts.selected += passesCommandLineSelection(record);
+    }
+    return counts;
+}
+
+static void fillS234EventMultiplicities(const EventS234Counts& counts)
+{
+    modeS234.tracksPerEvent->Fill(counts.nominal);
+    modeS234NoCut.tracksPerEvent->Fill(counts.reference);
+    modeS234DistanceLT100.tracksPerEvent->Fill(counts.strict);
+    modeS234Selected.tracksPerEvent->Fill(counts.selected);
 }
 
 static void writeS234TimingComparison();
@@ -1769,7 +1888,12 @@ static void aggregateDiagnostics()
  } else {
                 ++s234Stability.invalidTime;
             }
+            processCandidates(modeS234NoCut, record);
             if (record.candidateIndex >= 0) processCandidates(modeS234, record);
+            if (record.residualMM < NOMINAL_S234_DISTANCE_MM)
+                processCandidates(modeS234DistanceLT100, record);
+            if (passesCommandLineSelection(record))
+                processCandidates(modeS234Selected, record);
         }
         slot.s23.clear();
     }
@@ -1838,9 +1962,14 @@ static void efficiency(
 
     // Exactly one cache, shared by both analyses for this event.
     const auto cache = buildS1Cache(recoHits);
+    EventS234Counts s234EventCounts;
     if (DO_S234) {
+        const std::size_t firstRecord = records.s234.size();
         selectedS234 = selectS234(builtS234, recoHits, cache, run, subrun, event,
                                  records.s234);
+        s234EventCounts = countS234EventCandidates(records.s234, firstRecord);
+        if (selectedS234 != s234EventCounts.nominal)
+            throw std::runtime_error("S234 nominal event multiplicity disagrees");
     }
 
     {
@@ -1850,7 +1979,7 @@ static void efficiency(
             modeS23.tracksPerEvent->Fill(candidatesS23.size());
         }
         if (DO_S234) {
-            modeS234.tracksPerEvent->Fill(selectedS234);
+            fillS234EventMultiplicities(s234EventCounts);
         }
     }
 
@@ -2284,6 +2413,19 @@ static void fillInefficiencyGraphs(const ResponseSeries& entry, long long total,
     }
 }
 
+static std::string efficiency8PELabel(const ResponseSeries& entry, long long total)
+{
+    if (total <= 0) return entry.label + " (8 PE efficiency=NA)";
+    const auto point = inefficiencyPoint(total, (*entry.pass)[0]);
+    const double lower = 1.0 - point.upper;
+    const double upper = 1.0 - point.lower;
+    std::ostringstream label;
+    label << entry.label << " (8 PE efficiency="
+          << std::fixed << std::setprecision(1) << 100.0 * point.efficiency << "%, CP68 ["
+          << 100.0 * lower << "%, " << 100.0 * upper << "%])";
+    return label.str();
+}
+
 struct SeriesStyle {
     int color, marker, lineStyle;
 };
@@ -2326,7 +2468,8 @@ static void drawInefficiencyPad(
         limits->SetMarkerColor(style.color);
         if (measured->GetN() > 0) measured->Draw("P SAME");
         if (limits->GetN() > 0) limits->Draw("P SAME");
-        legend->AddEntry(measured.get(), entry->label.c_str(), "lep");
+        const auto label = efficiency8PELabel(*entry, mode.totalCandidates);
+        legend->AddEntry(measured.get(), label.c_str(), "lep");
         keep.push_back(std::move(measured));
         keep.push_back(std::move(limits));
     }
@@ -2442,6 +2585,14 @@ static void writeInefficiency(const AnalysisMode& mode)
     TFile output((stem + ".root").c_str(), "RECREATE");
     if (output.IsZombie()) throw std::runtime_error("Cannot open " + stem + ".root");
     output.cd();
+    TNamed sampleDescription("sampleDescription", mode.description.c_str());
+    TNamed cuts("selectionSettings", selectionSettings().c_str());
+    TNamed fitAssumptions("spatialFitAssumptions", spatialFitAssumptions().c_str());
+    TNamed command("commandLine", selectionOptions.commandLine.c_str());
+    if (sampleDescription.Write() <= 0 || cuts.Write() <= 0 ||
+        fitAssumptions.Write() <= 0 || command.Write() <= 0) {
+        throw std::runtime_error("Cannot write selection/fit metadata");
+    }
     TTree tree("inefficiency",
                (mode.prefix + " S1 candidate-level response; inefficiency = failures/total; "
                 "layerIndex 0-based, -1 = not a fixed layer").c_str());
@@ -2526,6 +2677,8 @@ static void writeInefficiency(const AnalysisMode& mode)
     notes << mode.prefix << " normalized S1 inefficiency vs PE threshold (data only)\n"
           << "Denominator for every series: the " << total << " " << mode.description
           << " candidates used by the existing efficiency (no S1 requirement).\n"
+          << "Selection settings: " << selectionSettings() << '\n'
+          << "Spatial-fit assumptions: " << spatialFitAssumptions() << '\n'
           << "Time compatibility: both candidate-window endpoints within " << MAX_TIME_DIFF_S1
           << " time units of the S1 coincidence time, as in the existing selection.\n"
           << "nominal_at_least_" << MIN_LAYERS << "_of_" << N_LAYERS << ": >= " << MIN_LAYERS
@@ -3264,6 +3417,11 @@ static void writeS234TimingComparison()
     std::array<Partition, 3> groups;
     TFile output(plotPath("S234_timingComparison.root").c_str(), "RECREATE");
     if (output.IsZombie()) throw std::runtime_error("Cannot open timing comparison ROOT output");
+    output.cd();
+    TNamed fitAssumptions("spatialFitAssumptions", spatialFitAssumptions().c_str());
+    TNamed cuts("selectionSettings", selectionSettings().c_str());
+    if (fitAssumptions.Write() <= 0 || cuts.Write() <= 0)
+        throw std::runtime_error("Cannot write timing-fit metadata");
     // Keep histogram ownership independent of the output file.
     gROOT->cd();
     for (std::size_t p = 0; p < groups.size(); ++p) {
@@ -3310,6 +3468,32 @@ static void writeS234TimingComparison()
     candidates.Branch("fixedSpeedSumSquares", squares, "fixedSpeedSumSquares[2]/D");
     candidates.Branch("fixedSpeedRMS", hypothesisRMS, "fixedSpeedRMS[2]/D");
     candidates.Branch("s1Pass", s1Pass, "s1Pass[3]/O");
+    Int_t spatialFitStatus = static_cast<Int_t>(SpatialFitStatus::notConfigured);
+    Bool_t spatialFitValid = false, spatialFitConverged = false;
+    Double_t spatialChi2 = std::numeric_limits<double>::quiet_NaN();
+    Double_t spatialNDoF = std::numeric_limits<double>::quiet_NaN();
+    Double_t spatialChi2NDoF = std::numeric_limits<double>::quiet_NaN();
+    Double_t spatialAnchor[3], spatialDirection[3], spatialProjection[3];
+    std::string spatialFitStatusText;
+    candidates.Branch("spatialFitStatus", &spatialFitStatus, "spatialFitStatus/I");
+    candidates.Branch("spatialFitStatusText", &spatialFitStatusText);
+    candidates.Branch("spatialFitValid", &spatialFitValid, "spatialFitValid/O");
+    candidates.Branch("spatialFitConverged", &spatialFitConverged, "spatialFitConverged/O");
+    candidates.Branch("spatialChi2", &spatialChi2, "spatialChi2/D");
+    candidates.Branch("spatialNDoF", &spatialNDoF, "spatialNDoF/D");
+    candidates.Branch("spatialChi2NDoF", &spatialChi2NDoF, "spatialChi2NDoF/D");
+    candidates.Branch("spatialLineAnchor", spatialAnchor, "spatialLineAnchor[3]/D");
+    candidates.Branch("spatialLineDirection", spatialDirection, "spatialLineDirection[3]/D");
+    candidates.Branch("spatialProjection", spatialProjection, "spatialProjection[3]/D");
+    std::ofstream candidateCSV(plotPath("S234_timingCandidates.csv"));
+    if (!candidateCSV) throw std::runtime_error("Cannot open S234 timing candidate CSV");
+    candidateCSV << "run,subrun,event,candidateIndex,residualMM,legacyLineFitQMM2,"
+                    "spatialFitStatus,spatialFitValid,spatialFitConverged,spatialChi2,"
+                    "spatialNDoF,spatialChi2NDoF,anchorX,anchorY,anchorZ,directionX,"
+                    "directionY,directionZ,projectionS2,projectionS3,projectionS4,"
+                    "freeSlopeRMS,fixedSpeedBestRMS,deltaRMS,sigmaLongMM,sigmaTransMM,"
+                    "s2LongAxis,s3LongAxis,s4LongAxis,selectionSettings\n"
+                 << std::setprecision(17);
     long long reference = 0, validTiming = 0;
     for (const auto& slot : slotDiagnostics) {
         for (const auto& record : slot.s234) {
@@ -3337,7 +3521,34 @@ static void writeS234TimingComparison()
             s1Pass[1] = record.response.side0 >= MIN_PE_THRESHOLD;
             s1Pass[2] = record.response.side1 >= MIN_PE_THRESHOLD;
             s1Pass[0] = s1Pass[1] || s1Pass[2];
+            const auto& spatial = record.spatialFit;
+            spatialFitStatus = static_cast<Int_t>(spatial.status);
+            spatialFitStatusText = spatialFitStatusName(spatial.status);
+            spatialFitValid = spatial.valid;
+            spatialFitConverged = spatial.converged;
+            spatialChi2 = spatial.chi2;
+            spatialNDoF = spatial.ndof;
+            spatialChi2NDoF = spatial.chi2NDoF;
+            for (std::size_t coordinate = 0; coordinate < 3; ++coordinate) {
+                spatialAnchor[coordinate] = spatial.anchor[coordinate];
+                spatialDirection[coordinate] = spatial.direction[coordinate];
+                spatialProjection[coordinate] = spatial.projections[coordinate];
+            }
             if (candidates.Fill() < 0) throw std::runtime_error("Cannot fill timing candidate tree");
+            candidateCSV << run << ',' << subrun << ',' << event << ',' << candidateIndex << ','
+                         << residual << ',' << q << ',' << spatialFitStatusText << ','
+                         << spatialFitValid << ',' << spatialFitConverged << ',' << spatialChi2 << ','
+                         << spatialNDoF << ',' << spatialChi2NDoF << ','
+                         << spatialAnchor[0] << ',' << spatialAnchor[1] << ',' << spatialAnchor[2] << ','
+                         << spatialDirection[0] << ',' << spatialDirection[1] << ','
+                         << spatialDirection[2] << ',' << spatialProjection[0] << ','
+                         << spatialProjection[1] << ',' << spatialProjection[2] << ','
+                         << time.rms << ',' << time.fixedSpeedBestRMS << ',' << time.deltaRMS << ','
+                         << BAR_SIGMA_LONG_MM << ',' << BAR_SIGMA_TRANS_MM << ','
+                         << axisDescription(selectionOptions.s2LongAxis) << ','
+                         << axisDescription(selectionOptions.s3LongAxis) << ','
+                         << axisDescription(selectionOptions.s4LongAxis) << ','
+                         << selectionSettings() << '\n';
             for (std::size_t p = 0; p < groups.size(); ++p) {
                 const bool inGroup = p == 0 ? residual <= 20.0 :
                     p == 1 ? residual <= NOMINAL_S234_DISTANCE_MM :
@@ -3377,6 +3588,8 @@ static void writeS234TimingComparison()
         groups[1].retained != s234Stability.trackQuality.passNominal) {
         throw std::runtime_error("Timing comparison populations disagree with spatial reference");
     }
+    candidateCSV.close();
+    if (!candidateCSV) throw std::runtime_error("Cannot write S234 timing candidate CSV");
     for (std::size_t s = 0; s < sides.size(); ++s) {
         if (groups[1].pass[s] + groups[2].pass[s] != expected.pass[s])
             throw std::runtime_error("Timing comparison S1 counts disagree with reference");
@@ -3396,6 +3609,17 @@ static void writeS234TimingComparison()
          << SPEED_OF_LIGHT_MM_PER_NS << " mm/ns; assumes input times in ns.\n"
          << "Both RMS=sqrt(sum residual^2/3), in existing time units. Neither model nor "
             "spatial residual/Q is a calibrated chi-square without measurement uncertainties.\n"
+         << "Weighted spatial fit, when configured, minimizes the anisotropic three-position "
+            "Gaussian objective over a free infinite 3D line and three profiled point "
+            "coordinates (four independent line parameters); nominal ndof=2. It is separate "
+            "from legacy lineFitQMM2 and the legacy-line timing model.\n"
+         << "Assumed 1-sigma coincidence-position resolutions are sigmaLong="
+         << BAR_SIGMA_LONG_MM << " mm and sigmaTrans=" << BAR_SIGMA_TRANS_MM
+         << " mm; they are not established detector calibration or individual-hit errors. "
+            "Axes must be explicitly supplied in global coordinates; no image-inferred defaults.\n"
+         << "A chi-square p-value or physics cut requires validating these Gaussian "
+            "resolutions and accounting for selection effects; these plots alone do not "
+            "justify a final physics cut.\n"
          << "deltaRMS=fixedSpeedBestRMS-freeSlopeRMS; near zero means abs(deltaRMS)<="
          << S234_DELTA_RMS_NEAR_ZERO
          << " time units, an analysis tolerance, not detector calibration or a selection.\n"
@@ -3407,7 +3631,10 @@ static void writeS234TimingComparison()
          << "S1 threshold=" << MIN_PE_THRESHOLD << " PE. Zero denominators are NaN.\n"
          << "Reference=" << reference << ", valid paired timing=" << validTiming
          << ", invalid paired timing=" << reference - validTiming << ".\n"
-         << "Tree: timingCandidates; hypothesis arrays ordered [+1,-1], direction 0 invalid; "
+         << "Tree/CSV: timingCandidates and S234_timingCandidates.csv export the legacy "
+            "residual/Q/time fields and weighted spatial fit status, convergence, chi2, ndof, "
+            "chi2/ndof, anchor, direction, and three point projections. Hypothesis arrays "
+            "ordered [+1,-1], direction 0 invalid; "
             "s1Pass ordered [combined_OR,side0,side1]; candidateIndex -1 means non-nominal.\n"
          << "Plots include overflow in ROOT histograms, not necessarily in displayed ranges; "
             "Q<=0/nonfinite is excluded only from log10(Q) plots.\n";
@@ -3884,6 +4111,200 @@ static void writeS234VetoEfficiencyVsQ()
            "can be correlated.\n";
 }
 
+static void writeS234VetoVsTrackQuality8PE()
+{
+    const auto& results = s234Stability;
+    const long long reference = results.reference.retained;
+    const std::array<std::string, 3> scanNames{"distance_mm", "unweighted_Q_mm2",
+                                               "free_timing_RMS"};
+    const std::array<std::vector<double>, 3> edges{
+        std::vector<double>(S234_DISTANCE_SCAN_MM.begin(), S234_DISTANCE_SCAN_MM.end()),
+        std::vector<double>(S234_LINE_FIT_Q_SCAN_MM2.begin(), S234_LINE_FIT_Q_SCAN_MM2.end()),
+        std::vector<double>(S234_TIME_RMS_SCAN.begin(), S234_TIME_RMS_SCAN.end())};
+    const std::array<std::vector<const StabilityCounts*>, 3> scans{
+        [&] { std::vector<const StabilityCounts*> v; for (const auto& c : results.scan) v.push_back(&c); return v; }(),
+        [&] { std::vector<const StabilityCounts*> v; for (const auto& c : results.lineFitScan) v.push_back(&c); return v; }(),
+        [&] { std::vector<const StabilityCounts*> v; for (const auto& c : results.timeScan) v.push_back(&c); return v; }()};
+    const std::array<long long, 3> invalid{0, results.invalidLineFit, results.invalidTime};
+    const std::array<const char*, 3> sides{"combined_OR", "side0", "side1"};
+    const std::array<int, 3> colors{kBlack, kBlue, kRed};
+    for (std::size_t scan = 0; scan < scans.size(); ++scan) {
+        if (scans[scan].size() != edges[scan].size())
+            throw std::runtime_error("Consolidated S234 scan has inconsistent edges");
+    }
+    if (reference < 0 || results.invalidLineFit > reference ||
+        results.invalidTime > reference)
+        throw std::runtime_error("Consolidated S234 scan has invalid reference counts");
+
+    const std::string stem = plotPath("S234_vetoVsTrackQuality_8PE");
+    std::ofstream csv(stem + ".csv");
+    std::ofstream notes(stem + ".txt");
+    if (!csv || !notes) throw std::runtime_error("Cannot open consolidated S234 scan output");
+    csv << "scan,selection,cut,cut_inclusive,side,pe_threshold,reference_count,retained,"
+           "retained_fraction,passes,failures,efficiency,efficiency_cp68_lower,"
+           "efficiency_cp68_upper,invalid_fit_count\n" << std::setprecision(17);
+
+    TFile output((stem + ".root").c_str(), "RECREATE");
+    if (output.IsZombie()) throw std::runtime_error("Cannot open consolidated S234 ROOT output");
+    output.cd();
+    TNamed description("description",
+        "Independent S234 distance, legacy unweighted Q, and free-timing-RMS scans at 8 PE; "
+        "denominator is the valid unambiguous no-cut reference");
+    TNamed assumptions("spatialFitAssumptions", spatialFitAssumptions().c_str());
+    if (description.Write() <= 0 || assumptions.Write() <= 0)
+        throw std::runtime_error("Cannot write consolidated S234 metadata");
+    TTree tree("vetoVsTrackQuality", description.GetTitle());
+    tree.SetDirectory(nullptr);
+    std::string scanName, selection, side;
+    Double_t cut = std::numeric_limits<double>::quiet_NaN();
+    Double_t retainedFraction = std::numeric_limits<double>::quiet_NaN();
+    Double_t efficiency = std::numeric_limits<double>::quiet_NaN();
+    Double_t efficiencyLower = std::numeric_limits<double>::quiet_NaN();
+    Double_t efficiencyUpper = std::numeric_limits<double>::quiet_NaN();
+    Long64_t referenceCount = reference, retained = 0, passes = 0, failures = 0;
+    Long64_t invalidFitCount = 0;
+    Int_t peThreshold = MIN_PE_THRESHOLD;
+    Bool_t cutInclusive = true;
+    tree.Branch("scan", &scanName);
+    tree.Branch("selection", &selection);
+    tree.Branch("cut", &cut, "cut/D");
+    tree.Branch("cutInclusive", &cutInclusive, "cutInclusive/O");
+    tree.Branch("side", &side);
+    tree.Branch("peThreshold", &peThreshold, "peThreshold/I");
+    tree.Branch("referenceCount", &referenceCount, "referenceCount/L");
+    tree.Branch("retained", &retained, "retained/L");
+    tree.Branch("retainedFraction", &retainedFraction, "retainedFraction/D");
+    tree.Branch("passes", &passes, "passes/L");
+    tree.Branch("failures", &failures, "failures/L");
+    tree.Branch("efficiency", &efficiency, "efficiency/D");
+    tree.Branch("efficiencyCP68Lower", &efficiencyLower, "efficiencyCP68Lower/D");
+    tree.Branch("efficiencyCP68Upper", &efficiencyUpper, "efficiencyCP68Upper/D");
+    tree.Branch("invalidFitCount", &invalidFitCount, "invalidFitCount/L");
+
+    std::array<std::array<TGraphAsymmErrors, 3>, 3> efficiencyGraphs;
+    std::array<TGraph, 3> retentionGraphs;
+    for (std::size_t scan = 0; scan < scanNames.size(); ++scan) {
+        for (std::size_t s = 0; s < sides.size(); ++s) {
+            auto& graph = efficiencyGraphs[scan][s];
+            graph.SetName(("vetoEfficiency_" + scanNames[scan] + "_" + sides[s]).c_str());
+            graph.SetTitle(("S234 " + scanNames[scan] + ", S1 at " +
+                std::to_string(MIN_PE_THRESHOLD) + " PE;" + scanNames[scan] +
+                " inclusive maximum;S1 efficiency").c_str());
+            graph.SetMarkerStyle(20 + static_cast<int>(s));
+            graph.SetMarkerColor(colors[s]);
+            graph.SetLineColor(colors[s]);
+        }
+        auto& graph = retentionGraphs[scan];
+        graph.SetName(("referenceRetention_" + scanNames[scan]).c_str());
+        graph.SetTitle(("S234 " + scanNames[scan] +
+            ";Inclusive maximum;Retained / no-cut reference").c_str());
+        graph.SetMarkerStyle(20);
+        graph.SetLineColor(kBlack);
+    }
+
+    const auto writeRows = [&](std::size_t scanIndex, const std::string& selectionName,
+                               double threshold, const StabilityCounts& counts,
+                               bool addToGraphs) {
+        validateS1Outcomes(counts);
+        if (counts.retained > reference)
+            throw std::runtime_error("Consolidated scan exceeds reference population");
+        scanName = scanNames[scanIndex];
+        selection = selectionName;
+        cut = threshold;
+        retained = counts.retained;
+        retainedFraction = ratioOrNaN(retained, reference);
+        invalidFitCount = invalid[scanIndex];
+        const std::string cutCSV = std::isfinite(threshold)
+            ? [&] { std::ostringstream value; value << std::setprecision(17) << threshold; return value.str(); }()
+            : "";
+        for (std::size_t s = 0; s < sides.size(); ++s) {
+            side = sides[s];
+            passes = counts.pass[s];
+            if (passes < 0 || passes > retained)
+                throw std::runtime_error("Consolidated scan has invalid S1 pass count");
+            const auto point = inefficiencyPoint(retained, passes);
+            failures = point.failures;
+            efficiency = point.efficiency;
+            efficiencyLower = retained > 0 ? 1.0 - point.upper :
+                std::numeric_limits<double>::quiet_NaN();
+            efficiencyUpper = retained > 0 ? 1.0 - point.lower :
+                std::numeric_limits<double>::quiet_NaN();
+            csv << scanName << ',' << selection << ',' << cutCSV << ',' << cutInclusive << ','
+                << side << ',' << peThreshold << ',' << reference << ',' << retained << ','
+                << retainedFraction << ',' << passes << ',' << failures << ',' << efficiency << ','
+                << efficiencyLower << ',' << efficiencyUpper << ',' << invalidFitCount << '\n';
+            if (tree.Fill() < 0)
+                throw std::runtime_error("Cannot fill consolidated S234 scan tree");
+            if (!addToGraphs || retained <= 0) continue;
+            auto& graph = efficiencyGraphs[scanIndex][s];
+            const int pointIndex = graph.GetN();
+            graph.SetPoint(pointIndex, threshold, efficiency);
+            graph.SetPointError(pointIndex, 0.0, 0.0,
+                std::max(0.0, efficiency - efficiencyLower),
+                std::max(0.0, efficiencyUpper - efficiency));
+            if (s == 0) {
+                auto& retainedGraph = retentionGraphs[scanIndex];
+                retainedGraph.SetPoint(retainedGraph.GetN(), threshold, retainedFraction);
+            }
+        }
+    };
+
+    for (std::size_t scan = 0; scan < scans.size(); ++scan) {
+        writeRows(scan, "no_cut", std::numeric_limits<double>::quiet_NaN(),
+                  results.reference, false);
+        for (std::size_t i = 0; i < scans[scan].size(); ++i) {
+            writeRows(scan, "le_" + std::to_string(i), edges[scan][i],
+                      *scans[scan][i], true);
+        }
+    }
+    csv.close();
+    notes << "Independent S234 reference scans at " << MIN_PE_THRESHOLD << " PE.\n"
+          << "Denominator: " << reference << " valid unambiguous candidates before any "
+             "distance, Q, or timing cut and without an S1 requirement.\n"
+          << "Scan boundaries are inclusive (<=). S1 efficiency is computed from each "
+             "scan's own candidate and side counts; interval is central "
+          << INEFFICIENCY_CL << " Clopper-Pearson.\n"
+          << "Distance uses the legacy S3-to-S2/S4 residual in mm. Q uses legacy unweighted "
+             "lineFitQMM2 in mm^2. Free RMS uses the unchanged unweighted timing fit.\n"
+          << "Invalid Q fits (" << results.invalidLineFit << ") and invalid timing fits ("
+          << results.invalidTime << ") fail only their corresponding enabled scan cuts "
+             "and remain in the no-cut reference denominator.\n"
+          << "These are observed veto efficiencies/retention curves, not particle "
+             "identification. A chi-square p-value or final physics cut requires validating "
+             "Gaussian position resolutions and selection effects.\n";
+    if (!csv || !notes) throw std::runtime_error("Cannot write consolidated S234 scan CSV/text");
+    if (tree.Write() <= 0) throw std::runtime_error("Cannot write consolidated S234 scan tree");
+    for (std::size_t scan = 0; scan < scanNames.size(); ++scan) {
+        for (auto& graph : efficiencyGraphs[scan]) {
+            if (graph.Write() <= 0)
+                throw std::runtime_error("Cannot write consolidated S234 efficiency graph");
+        }
+        if (retentionGraphs[scan].Write() <= 0)
+            throw std::runtime_error("Cannot write consolidated S234 retention graph");
+    }
+    output.Close();
+    gROOT->cd();
+
+    TCanvas canvas("cS234VetoVsTrackQuality8PE", "", 1800, 1200);
+    canvas.Divide(3, 2);
+    for (std::size_t scan = 0; scan < scanNames.size(); ++scan) {
+        canvas.cd(static_cast<int>(scan + 1));
+        const double min = edges[scan].front();
+        const double max = edges[scan].back();
+        gPad->DrawFrame(min, 0.0, max, 1.05, efficiencyGraphs[scan][0].GetTitle());
+        for (auto& graph : efficiencyGraphs[scan])
+            if (graph.GetN() > 0) graph.Draw("P SAME");
+        TLegend legend(0.54, 0.16, 0.89, 0.36);
+        for (std::size_t s = 0; s < sides.size(); ++s)
+            legend.AddEntry(&efficiencyGraphs[scan][s], sides[s].c_str(), "p");
+        legend.Draw();
+        canvas.cd(static_cast<int>(scan + 4));
+        gPad->DrawFrame(min, 0.0, max, 1.05, retentionGraphs[scan].GetTitle());
+        if (retentionGraphs[scan].GetN() > 0) retentionGraphs[scan].Draw("LP SAME");
+    }
+    canvas.SaveAs((stem + ".pdf").c_str());
+}
+
 
 
 // ==========================
@@ -3891,9 +4312,12 @@ static void writeS234VetoEfficiencyVsQ()
 // ==========================
 // Define EFFICIENCY_V5_NO_MAIN to include this file in synthetic tests.
 #ifndef EFFICIENCY_V5_NO_MAIN
-int main()
+int main(int argc, char** argv)
 {
     try {
+        if (!parseArguments(argc, argv)) return 0;
+        modeS234Selected.description = selectedSampleDescription();
+        std::cout << "Command-line sample: " << modeS234Selected.description << '\n';
         gROOT->SetBatch(true);
 
         // Histograms must not belong to a debug output file.
@@ -3901,7 +4325,7 @@ int main()
 
         initializeThresholds();
 
-        std::filesystem::create_directories(PLOT_DIR);
+        std::filesystem::create_directories(selectionOptions.outputDir);
 
         ROOT::EnableImplicitMT(N_THREADS);
 
@@ -3948,7 +4372,12 @@ int main()
         initializeS1Histograms();
 
         if (DO_S23) initializeMode(modeS23);
-        if (DO_S234) initializeMode(modeS234);
+        if (DO_S234) {
+            initializeMode(modeS234);
+            initializeMode(modeS234NoCut);
+            initializeMode(modeS234DistanceLT100);
+            initializeMode(modeS234Selected);
+        }
 
         ROOT::RDataFrame dataFrame(chain);
         slotDiagnostics.resize(dataFrame.GetNSlots());
@@ -3972,13 +4401,19 @@ int main()
         std::cout << "\nPRINTING THRESHOLD SUMMARIES:\n";
 
         if (DO_S23) finishMode(modeS23);
-        if (DO_S234) finishMode(modeS234);
+        if (DO_S234) {
+            finishMode(modeS234NoCut);
+            finishMode(modeS234);
+            finishMode(modeS234DistanceLT100);
+            finishMode(modeS234Selected);
+        }
         if (DO_S234) {
             writeS234Stability();
             writeS234TrackQuality();
             writeS234LineFitQuality();
 	    writeS234VetoEfficiencyVsQ();
             writeS234TimeConsistency();
+            writeS234VetoVsTrackQuality8PE();
         }
 
         const long long events = totalEvents.load();
