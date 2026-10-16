@@ -234,8 +234,12 @@ int main()
     std::filesystem::create_directories(output / "reports");
     std::filesystem::current_path(output);
     initializeS1Histograms();
-    modeS23.tracksPerEvent = new TH1D("testS23Tracks", "", 20, -.5, 19.5);
-    modeS234.tracksPerEvent = new TH1D("testS234Tracks", "", 20, -.5, 19.5);
+    std::vector<std::unique_ptr<TH1D>> trackHistograms;
+    for (auto* mode : modes()) {
+        trackHistograms.push_back(std::make_unique<TH1D>(
+            ("testTracks_" + mode->prefix).c_str(), "", 20, -.5, 19.5));
+        mode->tracksPerEvent = trackHistograms.back().get();
+    }
     testLayerSemantics();
     const auto single = run(1, false, false);
     CHECK(run(3, true, false) == single);
