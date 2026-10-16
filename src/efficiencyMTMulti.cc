@@ -4360,16 +4360,30 @@ constexpr std::array<const char*, 3> TIMING_METRIC_LABELS{
 
 struct TimingMetricSummary {
     std::vector<double> values;
+    double q25 = std::numeric_limits<double>::quiet_NaN();
+    double q50 = std::numeric_limits<double>::quiet_NaN();
+    double q75 = std::numeric_limits<double>::quiet_NaN();
+    void finalize()
+    {
+        if (values.empty()) return;
+        std::sort(values.begin(), values.end());
+        const auto quantile = [&](double probability) {
+            const double position = probability * (values.size() - 1);
+            const auto lower = static_cast<std::size_t>(std::floor(position));
+            const auto upper = static_cast<std::size_t>(std::ceil(position));
+            const double fraction = position - lower;
+            return values[lower] * (1.0 - fraction) + values[upper] * fraction;
+        };
+        q25 = quantile(0.25);
+        q50 = quantile(0.5);
+        q75 = quantile(0.75);
+    }
     double quartile(double probability) const
     {
-        if (values.empty()) return std::numeric_limits<double>::quiet_NaN();
-        auto sorted = values;
-        std::sort(sorted.begin(), sorted.end());
-        const double position = probability * (sorted.size() - 1);
-        const auto lower = static_cast<std::size_t>(std::floor(position));
-        const auto upper = static_cast<std::size_t>(std::ceil(position));
-        const double fraction = position - lower;
-        return sorted[lower] * (1.0 - fraction) + sorted[upper] * fraction;
+        if (probability == 0.25) return q25;
+        if (probability == 0.5) return q50;
+        if (probability == 0.75) return q75;
+        return std::numeric_limits<double>::quiet_NaN();
     }
 };
 
@@ -4420,6 +4434,8 @@ static TimingOutcomeResult computeS234TimingByS1Outcome(
                 slice.metrics[group][2].values.push_back(time.deltaRMS);
             }
         }
+        for (auto& group : slice.metrics)
+            for (auto& metric : group) metric.finalize();
         result.slices.push_back(std::move(slice));
     }
     return result;
@@ -4563,12 +4579,12 @@ static void writeS234TimingByS1Outcome()
                                         "Track-quality slice") + ";" +
                             TIMING_METRIC_LABELS[metric]).c_str());
             frame.GetXaxis()->SetLabelSize(slices.size() > 8 ? 0.024 : 0.03);
-            frame.GetXaxis()->SetLabelOption("v");
             for (std::size_t i = 0; i < slices.size(); ++i)
                 frame.GetXaxis()->SetBinLabel(i + 1, slices[i]->selection.label.c_str());
+            frame.GetXaxis()->LabelsOption("v");
             frame.Draw("AXIS");
             std::array<TGraphAsymmErrors, 2> graphs;
-            TLegend legend(0.12, 0.82, 0.88, 0.92);
+            TLegend legend(0.12, 0.75, 0.88, 0.86);
             legend.SetNColumns(2);
             legend.SetBorderSize(0);
             legend.SetFillStyle(0);

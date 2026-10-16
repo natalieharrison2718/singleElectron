@@ -508,6 +508,40 @@ void testOutputs()
         CHECK(std::fabs(rate->GetErrorYhigh(2) - (cp.high - cp.value)) < 1e-15);
     }
     root.Close();
+    TFile timingRoot(plotPath("S234_timingByS1Outcome.root").c_str());
+    auto* timingTree = timingRoot.Get<TTree>("timingByS1Outcome");
+    CHECK(timingTree && timingTree->GetEntries() > 0);
+    if (timingTree) {
+        for (const char* branch : {"scan", "selection", "definition", "category",
+             "selectedCandidates", "noTimeCompatibleS1", "s1TrackPass", "metric",
+             "validTiming", "q25", "median", "q75"})
+            CHECK(timingTree->GetBranch(branch));
+        Long64_t noTime = 0, pass = 0;
+        std::string* scanName = nullptr;
+        std::string* selectionName = nullptr;
+        std::string* categoryName = nullptr;
+        timingTree->SetBranchAddress("scan", &scanName);
+        timingTree->SetBranchAddress("selection", &selectionName);
+        timingTree->SetBranchAddress("category", &categoryName);
+        timingTree->SetBranchAddress("noTimeCompatibleS1", &noTime);
+        timingTree->SetBranchAddress("s1TrackPass", &pass);
+        bool foundBaselineNoTime = false, foundBaselinePass = false;
+        for (Long64_t row = 0; row < timingTree->GetEntries(); ++row) {
+            timingTree->GetEntry(row);
+            if (!scanName || !selectionName || *scanName != "cutflow" ||
+                *selectionName != "none") continue;
+            foundBaselineNoTime = foundBaselineNoTime ||
+                (categoryName && *categoryName == "no_time_compatible_s1" && noTime > 0);
+            foundBaselinePass = foundBaselinePass ||
+                (categoryName && *categoryName == "s1_track_pass" && pass > 0);
+        }
+        CHECK(foundBaselineNoTime && foundBaselinePass);
+        timingTree->ResetBranchAddresses();
+        delete scanName;
+        delete selectionName;
+        delete categoryName;
+    }
+    timingRoot.Close();
 
     // Zero-failure population: no fabricated composition points.
     selectionOptions = SelectionOptions{};
