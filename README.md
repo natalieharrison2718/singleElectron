@@ -196,6 +196,36 @@ cuts. A merged component's S1 time window spans all its member hits, whereas a
 tuple's window spans that tuple only; response differences can therefore also
 reflect those different windows.
 
+The normalized S234 PE analysis also writes explicit policy families:
+
+| Prefix | Counting and selection policy |
+| --- | --- |
+| `S234_noTrkQual` | Time-compatible merged components, including ambiguous components; no geometry, fit, or quality requirement |
+| `S234_allCombinations_noTrkQual` | Every time-compatible tuple, independently counted; no geometry, fit, or quality requirement |
+| `S234_trkQual` | Geometrically valid, unambiguous merged components passing the configured cuts |
+| `S234_allCombinations_trkQual` | Geometrically valid tuples passing the same cuts independently per tuple; no component-ambiguity rejection |
+
+For example, run `efficiencyMTMulti --distance-mm 300 --free-rms 1.5` to apply
+both inclusive requirements (`distance <= 300 mm` AND `free-slope RMS <= 1.5`)
+to the `trkQual` families. Specifying any quality cut uses exactly the enabled
+cuts; it does not also impose the legacy 100 mm distance threshold. With no
+quality cuts specified, `trkQual` explicitly defaults to valid geometry and
+distance `<=100 mm` (timing and weighted-fit cuts off). A weighted chi2/ndof cut
+requires all three explicit long-axis options and a valid converged weighted fit.
+The noTrkQual families never acquire this default cut. The original `S234`,
+`S234_allCombinations`, and nominal comparison outputs remain available with
+their historical denominators.
+
+Each family writes the same PE-threshold series for combined_OR, side0, and
+side1, including fixed layers, `>=1` layer, and `>=MIN_LAYERS` in one
+coincidence. Its plots show the active cuts, counting/ambiguity policy, 8 PE
+pass/fail/denominator counts, candidate retention relative to that mode's own
+noTrkQual baseline, and how many distinct input events contributed candidates
+out of the total events processed. Candidate denominators need not agree across
+merged-component and tuple counting. `S234_<policy>_uniqueVsAllCombinations`
+comparison plots show the S1 response for merged S2/S3/S4 components versus
+raw S2/S3/S4 tuples; S1 is a response, not an added denominator requirement.
+
 All modes use the same modern response: S23 `|t2-t3|<=25`, S234
 `max(t)-min(t)<=25`, and S1 within **50 of both window endpoints**. A nominal
 pass requires >=3/4 layers on one side of **one** compatible S1 coincidence;

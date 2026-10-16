@@ -32,6 +32,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -190,9 +191,11 @@ static void printUsage(const char* executable)
            "from detector images.\n"
         << "The assumed coincidence-position resolutions are sigmaLong=137 mm and "
            "sigmaTrans=10 mm (not detector calibration).\n"
-        << "The distance, timing, and spatial cuts are optional and combined with AND "
-           "in the staged cutflow and joint scans of the S234 failure-composition diagnostic;\n"
-           "they do not change the nominal S234 selection or S1 association.\n";
+        << "The distance, timing, and spatial cuts are combined with AND in the S234 "
+           "failure-composition diagnostics and in the separately labeled trkQual "
+           "normalized-inefficiency families. With no quality cuts configured, trkQual "
+           "defaults to distance <= 100 mm. Configured cuts replace that default distance "
+           "and do not change legacy S234 selection or S1 association.\n";
 }
 
 static bool parseArguments(int argc, char** argv)
@@ -396,6 +399,11 @@ struct ResponseCounts {
 struct AnalysisMode : ResponseCounts {
     std::string prefix;
     std::string description;
+    std::string provenance;
+    long long retentionBaseline = 0;
+    long long totalInputEvents = 0;
+    long long selectedEvents = 0;
+    long long ambiguousMergedComponents = 0;
     bool aggregateOnly = false;
 
     TH1D* tracksPerEvent = nullptr;
@@ -415,6 +423,32 @@ AnalysisMode modeS23All("S23_allCombinations", "S23 all time-compatible pairs", 
 AnalysisMode modeS234All("S234_allCombinations", "S234 all time-compatible triplets (no quality cuts)", true);
 AnalysisMode modeS234AllNominal("S234_allCombinations_nominal", "S234 all triplets (valid distance <=100 mm)", true);
 AnalysisMode modeS234Merged("S234_mergedTimeOnly", "S234 merged components (no quality cuts)", true);
+AnalysisMode modeS234NoTrkQual("S234_noTrkQual",
+    "S234 merged components; time-compatible, including ambiguous components; no quality cuts", true);
+AnalysisMode modeS234AllNoTrkQual("S234_allCombinations_noTrkQual",
+    "S234 raw time-compatible tuples; no geometry or quality cuts", true);
+AnalysisMode modeS234TrkQual("S234_trkQual",
+    "S234 merged components; valid unambiguous geometry and configured track quality", true);
+AnalysisMode modeS234AllTrkQual("S234_allCombinations_trkQual",
+    "S234 raw tuples; valid geometry and configured track quality per tuple", true);
+
+static long long modeTotalInputEvents(const AnalysisMode& mode)
+{
+    if (!mode.provenance.empty()) return mode.totalInputEvents;
+    return mode.tracksPerEvent
+        ? static_cast<long long>(std::llround(mode.tracksPerEvent->GetEntries())) : -1;
+}
+
+static long long modeSelectedEvents(const AnalysisMode& mode)
+{
+    if (!mode.provenance.empty()) return mode.selectedEvents;
+    if (!mode.tracksPerEvent) return -1;
+    long long selected = 0;
+    for (int bin = 2; bin <= mode.tracksPerEvent->GetNbinsX() + 1; ++bin)
+        selected += static_cast<long long>(std::llround(
+            mode.tracksPerEvent->GetBinContent(bin)));
+    return selected;
+}
 
 // ==========================
 // CANDIDATE BUILDING
@@ -1449,15 +1483,104 @@ struct CandidateDiagnostic {
     // Weighted spatial fit, captured for every valid candidate (diagnostic only).
     SpatialFitStatus weightedStatus = SpatialFitStatus::notConfigured;
     double weightedChi2NDoF = std::numeric_limits<double>::quiet_NaN();
+    bool trackQualityPass = false;
     // Only nominal failures retain hit-level data, and only when requested.
     std::unique_ptr<FailureDetails> failure;
 };
 
 struct SlotDiagnostics {
     std::vector<CandidateDiagnostic> s23, s234;
+    ResponseCounts s234TupleTrkQual;
+    long long noQualityMergedEvents = 0;
+    long long noQualityTupleEvents = 0;
+    long long trackQualityTupleEvents = 0;
 };
 
 std::vector<SlotDiagnostics> slotDiagnostics;
+
+static bool hasExplicitTrackQualityCuts()
+{
+    return selectionOptions.distanceMM || selectionOptions.freeRMS ||
+           selectionOptions.deltaRMS || selectionOptions.spatialChi2NDoF;
+}
+
+static bool passesConfiguredTrackQuality(const CandidateDiagnostic& record)
+{
+    if (!std::isfinite(record.residualMM) || record.residualMM < 0.0) return false;
+    if (selectionOptions.distanceMM) {
+        if (!std::isfinite(record.residualMM) ||
+            record.residualMM > *selectionOptions.distanceMM) return false;
+    } else if (!hasExplicitTrackQualityCuts() &&
+               record.residualMM > NOMINAL_S234_DISTANCE_MM) {
+        return false;
+    }
+    if (selectionOptions.freeRMS &&
+        (!record.time.valid || !std::isfinite(record.time.rms) ||
+         record.time.rms > *selectionOptions.freeRMS)) return false;
+    if (selectionOptions.deltaRMS &&
+        (!record.time.fixedSpeedValid || !std::isfinite(record.time.deltaRMS) ||
+         record.time.deltaRMS > *selectionOptions.deltaRMS)) return false;
+    if (selectionOptions.spatialChi2NDoF &&
+        (record.weightedStatus != SpatialFitStatus::valid ||
+         !std::isfinite(record.weightedChi2NDoF) ||
+         record.weightedChi2NDoF > *selectionOptions.spatialChi2NDoF)) return false;
+    return true;
+}
+
+static bool validS234Geometry(const Candidate& candidate, const Hits& hits,
+                              double& distance)
+{
+    if (candidate.s2Indices.empty() || candidate.s3Indices.empty() ||
+        candidate.s4Indices.empty()) return false;
+    const auto& p2 = hits.at(candidate.s2Indices.front()).pos;
+    const auto& p3 = hits.at(candidate.s3Indices.front()).pos;
+    const auto& p4 = hits.at(candidate.s4Indices.front()).pos;
+    const auto finite = [](const auto& p) {
+        return std::isfinite(p.x()) && std::isfinite(p.y()) && std::isfinite(p.z());
+    };
+    if (!finite(p2) || !finite(p3) || !finite(p4) ||
+        (p2.x() == p4.x() && p2.y() == p4.y() && p2.z() == p4.z())) return false;
+    distance = s234ResidualMM(candidate, hits);
+    return std::isfinite(distance) && distance >= 0.0;
+}
+
+static CandidateDiagnostic configuredTrackQualityRecord(
+    const Candidate& candidate, const Hits& hits, const CandidateResponse& response)
+{
+    CandidateDiagnostic record{};
+    record.response = response;
+    if (!validS234Geometry(candidate, hits, record.residualMM)) return record;
+    if (selectionOptions.freeRMS || selectionOptions.deltaRMS)
+        record.time = s234TimeConsistency(candidate, hits);
+    if (selectionOptions.spatialChi2NDoF) {
+        const auto fit = fitS234WeightedLine(candidate, hits);
+        record.weightedStatus = fit.status;
+        record.weightedChi2NDoF = fit.chi2NDoF;
+    }
+    record.trackQualityPass = passesConfiguredTrackQuality(record);
+    return record;
+}
+
+static std::string trackQualityPolicyDescription()
+{
+    const auto value = [](const std::optional<double>& cut, const char* units = "") {
+        if (!cut) return std::string("off");
+        std::ostringstream text;
+        text << std::setprecision(12) << "<= " << *cut << units;
+        return text.str();
+    };
+    std::ostringstream text;
+    text << "Cuts: distance " <<
+        (selectionOptions.distanceMM ? value(selectionOptions.distanceMM, " mm") :
+         hasExplicitTrackQualityCuts() ? "off" :
+         "<= " + std::to_string(NOMINAL_S234_DISTANCE_MM) + " mm (default)")
+         << ", free-slope RMS " << value(selectionOptions.freeRMS)
+         << ", delta RMS " << value(selectionOptions.deltaRMS)
+         << ", weighted chi2/ndof " << value(selectionOptions.spatialChi2NDoF)
+         << "; all active cuts AND; timing fit "
+         << (selectionOptions.freeRMS || selectionOptions.deltaRMS ? "required" : "off");
+    return text.str();
+}
 
 struct DenominatorStages {
     long long raw = 0, merged = 0, unique = 0, matched = 0;
@@ -1771,24 +1894,20 @@ static std::size_t selectS234(
             record.quality = CandidateQuality::ambiguous;
             continue;
         }
-        const auto& p2 = hits.at(candidate.s2Indices.front()).pos;
-        const auto& p3 = hits.at(candidate.s3Indices.front()).pos;
-        const auto& p4 = hits.at(candidate.s4Indices.front()).pos;
-        const auto finite = [](const auto& p) {
-            return std::isfinite(p.x()) && std::isfinite(p.y()) &&
-                   std::isfinite(p.z());
-        };
-        if (!finite(p2) || !finite(p3) || !finite(p4)) {
-            record.quality = CandidateQuality::invalidCoordinates;
-            continue;
-        }
-        if (p2.x() == p4.x() && p2.y() == p4.y() && p2.z() == p4.z()) {
-            record.quality = CandidateQuality::degenerateEndpoints;
-            continue;
-        }
-        const double distance = s234ResidualMM(candidate, hits);
-        if (!std::isfinite(distance) || distance < 0.0) {
-            record.quality = CandidateQuality::invalidMetric;
+        double distance = std::numeric_limits<double>::quiet_NaN();
+        if (!validS234Geometry(candidate, hits, distance)) {
+            const auto& p2 = hits.at(candidate.s2Indices.front()).pos;
+            const auto& p3 = hits.at(candidate.s3Indices.front()).pos;
+            const auto& p4 = hits.at(candidate.s4Indices.front()).pos;
+            const auto finite = [](const auto& p) {
+                return std::isfinite(p.x()) && std::isfinite(p.y()) &&
+                       std::isfinite(p.z());
+            };
+            record.quality = !finite(p2) || !finite(p3) || !finite(p4)
+                ? CandidateQuality::invalidCoordinates
+                : p2.x() == p4.x() && p2.y() == p4.y() && p2.z() == p4.z()
+                    ? CandidateQuality::degenerateEndpoints
+                    : CandidateQuality::invalidMetric;
             continue;
         }
         // One S1 scan per valid S234 candidate, reused for every selection.
@@ -1800,6 +1919,7 @@ static std::size_t selectS234(
         const auto weighted = fitS234WeightedLine(candidate, hits);
         record.weightedStatus = weighted.status;
         record.weightedChi2NDoF = weighted.chi2NDoF;
+        record.trackQualityPass = passesConfiguredTrackQuality(record);
         if (distance <= NOMINAL_S234_DISTANCE_MM) {
             record.candidateIndex = static_cast<int>(selected++);
             captureFailure(record, candidate, hits);
@@ -1811,11 +1931,42 @@ static std::size_t selectS234(
 static void writeS234TimingComparison();
 static void writeS234TimingRegions();
 static void writeS234FailureComposition();
+static void mergeResponseCounts(ResponseCounts& target, const ResponseCounts& source);
+
+static void aggregateTrackQualityModes()
+{
+    static_cast<ResponseCounts&>(modeS234TrkQual) = ResponseCounts{};
+    static_cast<ResponseCounts&>(modeS234AllTrkQual) = ResponseCounts{};
+    std::set<std::tuple<int, int, int>> qualityMergedEvents;
+    long long mergedEvents = 0, tupleEvents = 0, qualityTupleEvents = 0;
+    long long ambiguousExcluded = 0;
+    for (const auto& slot : slotDiagnostics) {
+        for (const auto& record : slot.s234) {
+            if (record.quality == CandidateQuality::ambiguous) ++ambiguousExcluded;
+            if (!record.trackQualityPass) continue;
+            accumulateResponse(modeS234TrkQual, record.response);
+            qualityMergedEvents.emplace(record.run, record.subrun, record.event);
+        }
+        mergeResponseCounts(modeS234AllTrkQual, slot.s234TupleTrkQual);
+        mergedEvents += slot.noQualityMergedEvents;
+        tupleEvents += slot.noQualityTupleEvents;
+        qualityTupleEvents += slot.trackQualityTupleEvents;
+    }
+    modeS234NoTrkQual.selectedEvents = mergedEvents;
+    modeS234TrkQual.selectedEvents =
+        static_cast<long long>(qualityMergedEvents.size());
+    modeS234AllNoTrkQual.selectedEvents = tupleEvents;
+    modeS234AllTrkQual.selectedEvents = qualityTupleEvents;
+    modeS234TrkQual.ambiguousMergedComponents = ambiguousExcluded;
+    modeS234AllTrkQual.ambiguousMergedComponents = 0;
+    for (auto* mode : {&modeS234NoTrkQual, &modeS234AllNoTrkQual,
+                       &modeS234TrkQual, &modeS234AllTrkQual})
+        mode->totalInputEvents = totalEvents.load(std::memory_order_relaxed);
+}
 
 static void aggregateDiagnostics()
 {
-  
-  
+    aggregateTrackQualityModes();
     // Single-threaded, post-loop: safe to create and fill ROOT histograms.
     auto& stability = s234Stability;
     stability.hTimeRMS = std::make_unique<TH1D>(
@@ -1977,19 +2128,32 @@ static void efficiency(
     if (DO_S234) {
         const auto triplets = enumerateS234(recoHits);
         builtS234 = mergeCoincidences(triplets, MAX_TIME_DIFF_S234);
+        if (!builtS234.empty()) ++records.noQualityMergedEvents;
+        if (!triplets.empty()) ++records.noQualityTupleEvents;
+        bool hasQualifiedTuple = false;
         for (const auto& triplet : triplets) {
             const auto candidate = tupleCandidate(triplet);
             const auto response = evaluateCandidate(candidate, cache);
             accumulateResponse(combinations.responses[1], response);
-            // No ambiguity/fit requirement on raw tuples. Nominal matching only
-            // needs the same finite infinite-line distance as selectS234.
-            const double distance = s234ResidualMM(candidate, recoHits);
-            if (std::isfinite(distance) && distance >= 0.0 &&
+            const auto qualityRecord =
+                configuredTrackQualityRecord(candidate, recoHits, response);
+            const double distance = qualityRecord.residualMM;
+            const bool validGeometry = std::isfinite(distance) && distance >= 0.0;
+            // No component-ambiguity requirement on raw tuples. Legacy nominal
+            // matching retains its finite distance <=100 mm definition.
+            if (validGeometry &&
                 distance <= NOMINAL_S234_DISTANCE_MM) {
                 accumulateResponse(combinations.responses[2], response);
                 ++eventMultiplicity[2];
             }
+            if (validGeometry) {
+                if (qualityRecord.trackQualityPass) {
+                    accumulateResponse(records.s234TupleTrkQual, response);
+                    hasQualifiedTuple = true;
+                }
+            }
         }
+        if (hasQualifiedTuple) ++records.trackQualityTupleEvents;
         for (const auto& candidate : builtS234)
             accumulateResponse(combinations.responses[3], evaluateCandidate(candidate, cache));
         eventMultiplicity[1] = static_cast<long long>(triplets.size());
@@ -2587,7 +2751,7 @@ static std::vector<ResponseSeries> responseSeries(const AnalysisMode& mode)
     const std::string oneType = "at_least_1_of_" + std::to_string(N_LAYERS);
     for (int s = 0; s < 3; ++s) {
         series.push_back({nominalType, MIN_LAYERS, -1, s, nominal[s],
-                          atLeastLabel(MIN_LAYERS) + " (nominal)"});
+                          atLeastLabel(MIN_LAYERS)});
     }
     for (int s = 0; s < 3; ++s) {
         series.push_back({oneType, 1, -1, s, &mode.passAtLeastOne[s],
@@ -2708,7 +2872,7 @@ static void drawInefficiencyPad(
 {
     gPad->SetLogy();
     gPad->SetGridy();
-    gPad->SetTopMargin(0.4);
+    gPad->SetTopMargin(mode.provenance.empty() ? 0.4 : 0.57);
     const double xMin = keyList.front() - STEP_PE;
     const double xMax = keyList.back() + STEP_PE;
     gPad->DrawFrame(xMin, range.first, xMax, range.second, title.c_str());
@@ -2718,10 +2882,12 @@ static void drawInefficiencyPad(
         latex.SetTextSize(0.04);
         latex.DrawLatex(0.15, 0.4, "No candidates: N_{cand} = 0, inefficiency undefined (NA)");
     }
-    auto legend = std::make_unique<TLegend>(0.1, 0.61, 0.96, 0.94);
+    auto legend = std::make_unique<TLegend>(
+        0.1, mode.provenance.empty() ? 0.61 : 0.37, 0.96,
+        mode.provenance.empty() ? 0.94 : 0.68);
     legend->SetBorderSize(0);
     legend->SetFillStyle(0);
-    legend->SetTextSize(0.027);
+    legend->SetTextSize(mode.provenance.empty() ? 0.027 : 0.024);
     for (const auto& [entry, style] : entries) {
         auto measured = std::make_unique<TGraphAsymmErrors>();
         auto limits = std::make_unique<TGraph>();
@@ -2736,7 +2902,19 @@ static void drawInefficiencyPad(
         limits->SetMarkerColor(style.color);
         if (measured->GetN() > 0) measured->Draw("P SAME");
         if (limits->GetN() > 0) limits->Draw("P SAME");
-        const auto label = count8Label(entry->label, *entry->pass, mode.totalCandidates);
+        std::string label;
+        if (mode.provenance.empty()) {
+            label = count8Label(entry->label, *entry->pass, mode.totalCandidates);
+        } else {
+            const int index = annotation8Index();
+            const auto point = inefficiencyPoint(
+                mode.totalCandidates, index >= 0 ? (*entry->pass)[index] : 0);
+            label = entry->label + ": P/F/D = " +
+                (index >= 0 ? std::to_string(point.passes) : "NA") + "/" +
+                (index >= 0 ? std::to_string(point.failures) : "NA") + "/" +
+                std::to_string(mode.totalCandidates) + "; ineff = " +
+                (index >= 0 && mode.totalCandidates > 0 ? format5(point.inefficiency) : "NA");
+        }
         legend->AddEntry(measured.get(), label.c_str(), "lep");
         keep.push_back(std::move(measured));
         keep.push_back(std::move(limits));
@@ -2746,6 +2924,40 @@ static void drawInefficiencyPad(
     limitKey->SetMarkerColor(kGray + 2);
     legend->AddEntry(limitKey.get(), "N_{fail}=0: 68.27% CP upper limit", "p");
     legend->Draw();
+    if (!mode.provenance.empty()) {
+        TLatex annotation;
+        annotation.SetNDC();
+        annotation.SetTextFont(42);
+        annotation.SetTextSize(0.023);
+        std::istringstream words(mode.provenance);
+        std::string line, word;
+        std::vector<std::string> policyLines;
+        while (words >> word) {
+            if (!line.empty() && line.size() + word.size() + 1 > 105) {
+                policyLines.push_back(line);
+                line.clear();
+            }
+            if (!line.empty()) line += ' ';
+            line += word;
+        }
+        if (!line.empty()) policyLines.push_back(line);
+        double y = 0.98;
+        for (const auto& policyLine : policyLines) {
+            annotation.DrawLatex(0.1, y, policyLine.c_str());
+            y -= 0.032;
+        }
+        const double retained = mode.retentionBaseline > 0
+            ? static_cast<double>(mode.totalCandidates) / mode.retentionBaseline
+            : std::numeric_limits<double>::quiet_NaN();
+        const std::string events =
+            "Events with candidates = " + std::to_string(modeSelectedEvents(mode)) + "/" +
+            std::to_string(modeTotalInputEvents(mode)) + " input events";
+        annotation.DrawLatex(0.1, y, events.c_str());
+        const std::string retention =
+            "Candidate retention vs own noTrkQual baseline (" +
+            std::to_string(mode.retentionBaseline) + ") = " + format5(retained);
+        annotation.DrawLatex(0.1, y - 0.032, retention.c_str());
+    }
     keep.push_back(std::move(limitKey));
     keep.push_back(std::move(legend));
 }
@@ -2808,19 +3020,25 @@ static void writeInefficiencyPlots(const AnalysisMode& mode,
         std::vector<std::unique_ptr<TObject>> keep;
         TCanvas canvas(("cIneffMultiplicity_" + mode.prefix + "_" +
                         RESPONSE_SIDE_NAMES[s]).c_str(), "", 1200, 800);
-        const std::vector<std::pair<const ResponseSeries*, SeriesStyle>> entries{
+        std::vector<std::pair<const ResponseSeries*, SeriesStyle>> entries{
             {&findSeries(series, "single_layer", 0, s), {kBlue, 20, 1}},
             {&findSeries(series, "single_layer", 1, s), {kRed, 21, 1}},
             {&findSeries(series, "single_layer", 2, s), {kGreen + 2, 22, 1}},
             {&findSeries(series, "single_layer", 3, s), {kMagenta + 1, 33, 1}},
             {&findSeries(series, nominalType, -1, s), {kBlack, 21, 1}}};
+        if (!mode.provenance.empty())
+            entries.push_back({&findSeries(series, oneType, -1, s), {kOrange + 7, 24, 2}});
         drawInefficiencyPad(mode, head + "single-layer comparison vs " +
                                       atLeastLabel(MIN_LAYERS) +
                                       ", " + RESPONSE_SIDE_LABELS[s] + yAxis,
                             entries, range, keep);
-        canvas.SaveAs(plotPath(mode.prefix + "_inefficiencyVsPE_atLeast1of" +
-			       std::to_string(N_LAYERS) + "_singleLayer_vs_" + nominalTag +
-                               "_" + RESPONSE_SIDE_NAMES[s] + "_logy.pdf").c_str());
+        const std::string comparisonName = mode.provenance.empty()
+            ? "_inefficiencyVsPE_atLeast1of" + std::to_string(N_LAYERS) +
+                  "_singleLayer_vs_" + nominalTag
+            : "_inefficiencyVsPE_singleLayer_vs_atLeast1orAtLeast" +
+                  std::to_string(MIN_LAYERS) + "of" + std::to_string(N_LAYERS);
+        canvas.SaveAs(plotPath(mode.prefix + comparisonName + "_" +
+                               RESPONSE_SIDE_NAMES[s] + "_logy.pdf").c_str());
     }
     gStyle->SetTitleFontSize(titleSize);
 }
@@ -2833,6 +3051,8 @@ static void writeInefficiency(const AnalysisMode& mode)
 
     const auto series = responseSeries(mode);
     const long long total = mode.totalCandidates;
+    const long long inputEventCount = modeTotalInputEvents(mode);
+    const long long selectedEventCount = modeSelectedEvents(mode);
     const std::string stem = plotPath(mode.prefix + "_inefficiencyVsPE");
 
     std::ofstream csv(stem + ".csv");
@@ -2840,7 +3060,9 @@ static void writeInefficiency(const AnalysisMode& mode)
     if (!csv || !notes) throw std::runtime_error("Cannot open " + stem + " outputs");
     csv << "mode,selection_type,required_layers,layer_index,side,pe_threshold,total,passes,"
            "failures,efficiency,inefficiency,inefficiency_cp68_lower,inefficiency_cp68_upper,"
-           "efficiency_cp68_lower,efficiency_cp68_upper,plotted_as,analysis,policy\n"
+           "efficiency_cp68_lower,efficiency_cp68_upper,plotted_as,analysis,policy,provenance,"
+           "command_line,retention_baseline,retention_fraction,total_input_events,"
+           "events_with_candidates,ambiguous_excluded\n"
         << std::setprecision(17);
 
     TFile output((stem + ".root").c_str(), "RECREATE");
@@ -2852,14 +3074,32 @@ static void writeInefficiency(const AnalysisMode& mode)
     tree.SetDirectory(nullptr);
     std::string modeName = mode.prefix, selectionType, side;
     std::string analysis = mode.prefix.substr(0, mode.prefix.find('_')), policy = mode.description;
+    std::string provenance = mode.provenance;
+    std::string commandLine = selectionOptions.commandLine;
     Int_t requiredLayers = 0, layerIndex = -1, sideIndex = 0, peThreshold = 0;
     Long64_t totalCount = total, passes = 0, failures = 0;
     Double_t efficiency = 0, inefficiencyValue = 0, lower = 0, upper = 0;
     Double_t efficiencyLower = 0, efficiencyUpper = 0;
+    Double_t retentionFraction = mode.retentionBaseline > 0
+        ? static_cast<double>(total) / mode.retentionBaseline
+        : std::numeric_limits<double>::quiet_NaN();
+    Long64_t retentionBaseline = mode.provenance.empty() ? -1 : mode.retentionBaseline;
+    Long64_t totalInputEvents = inputEventCount;
+    Long64_t eventsWithCandidates = selectedEventCount;
+    Long64_t ambiguousMergedComponents = mode.provenance.empty()
+        ? -1 : mode.ambiguousMergedComponents;
     Double_t confidence = INEFFICIENCY_CL;
     tree.Branch("mode", &modeName);
     tree.Branch("analysis", &analysis);
     tree.Branch("policy", &policy);
+    tree.Branch("provenance", &provenance);
+    tree.Branch("commandLine", &commandLine);
+    tree.Branch("retentionBaseline", &retentionBaseline, "retentionBaseline/L");
+    tree.Branch("retentionFraction", &retentionFraction, "retentionFraction/D");
+    tree.Branch("totalInputEvents", &totalInputEvents, "totalInputEvents/L");
+    tree.Branch("eventsWithCandidates", &eventsWithCandidates, "eventsWithCandidates/L");
+    tree.Branch("ambiguousMergedComponents", &ambiguousMergedComponents,
+                "ambiguousMergedComponents/L");
     tree.Branch("selectionType", &selectionType);
     tree.Branch("requiredLayers", &requiredLayers, "requiredLayers/I");
     tree.Branch("layerIndex", &layerIndex, "layerIndex/I");
@@ -2905,7 +3145,19 @@ static void writeInefficiency(const AnalysisMode& mode)
             csv << ',' << side << ',' << peThreshold << ',' << total << ',' << passes << ','
                 << failures << ',' << efficiency << ',' << inefficiencyValue << ',' << lower << ','
                 << upper << ',' << efficiencyLower << ',' << efficiencyUpper << ',' << plotted
-                << ',' << analysis << ',' << quotedCSVField(policy) << '\n';
+                << ',' << analysis << ',' << quotedCSVField(policy) << ','
+                << quotedCSVField(provenance) << ',' << quotedCSVField(commandLine) << ',';
+            if (retentionBaseline >= 0) csv << retentionBaseline; else csv << "NA";
+            csv << ',';
+            if (!mode.provenance.empty()) csv << retentionFraction; else csv << "NA";
+            csv << ',';
+            if (totalInputEvents >= 0) csv << totalInputEvents; else csv << "NA";
+            csv << ',';
+            if (eventsWithCandidates >= 0) csv << eventsWithCandidates; else csv << "NA";
+            csv << ',';
+            if (ambiguousMergedComponents >= 0) csv << ambiguousMergedComponents;
+            else csv << "NA";
+            csv << '\n';
 
 	    if (tree.Fill() < 0) {
                 throw std::runtime_error("Cannot fill inefficiency tree");
@@ -2939,6 +3191,23 @@ static void writeInefficiency(const AnalysisMode& mode)
     notes << mode.prefix << " normalized S1 inefficiency vs PE threshold (data only)\n"
           << "Denominator for every series: the " << total << " " << mode.description
           << " candidates used by the existing efficiency (no S1 requirement).\n"
+          << "Selection provenance: " << (mode.provenance.empty() ? "legacy selection" :
+                                            mode.provenance) << '\n'
+          << "Command line: " << selectionOptions.commandLine << '\n'
+          << "Events with selected candidates: "
+          << (selectedEventCount >= 0 ? std::to_string(selectedEventCount) : "NA") << " / "
+          << (inputEventCount >= 0 ? std::to_string(inputEventCount) : "NA")
+          << " input events.\n"
+          << "Ambiguous merged components in the baseline (excluded from trkQual): "
+          << (mode.provenance.empty() ? "NA" :
+              std::to_string(mode.ambiguousMergedComponents))
+          << ".\n"
+          << (mode.provenance.empty()
+                  ? "Candidate retention: NA for the legacy output policy.\n"
+                  : "Candidate retention vs own noTrkQual baseline: " +
+                        std::to_string(mode.totalCandidates) + " / " +
+                        std::to_string(mode.retentionBaseline) + " = " +
+                        format5(retentionFraction) + "\n")
           << "Time compatibility: both candidate-window endpoints within " << MAX_TIME_DIFF_S1
           << " time units of the S1 coincidence time, as in the existing selection.\n"
           << "nominal_at_least_" << MIN_LAYERS << "_of_" << N_LAYERS << ": >= " << MIN_LAYERS
@@ -5383,6 +5652,32 @@ static void aggregateCombinations()
     }
 }
 
+static void copyNoTrackQualityBaselines()
+{
+    static_cast<ResponseCounts&>(modeS234NoTrkQual) = modeS234Merged;
+    static_cast<ResponseCounts&>(modeS234AllNoTrkQual) = modeS234All;
+    modeS234NoTrkQual.provenance =
+        "noTrkQual; merged connected components, including ambiguous components; "
+        "no geometry, fit, or quality requirement; ambiguous retained=" +
+        std::to_string(modeS234TrkQual.ambiguousMergedComponents);
+    modeS234AllNoTrkQual.provenance =
+        "noTrkQual; every time-compatible S2/S3/S4 tuple counted independently; "
+        "no geometry, fit, or quality requirement";
+    const std::string quality = trackQualityPolicyDescription();
+    modeS234TrkQual.provenance =
+        "trkQual; valid finite, nondegenerate, unambiguous merged component; ambiguous "
+        "excluded=" + std::to_string(modeS234TrkQual.ambiguousMergedComponents) + "; " + quality;
+    modeS234AllTrkQual.provenance =
+        "trkQual; valid finite, nondegenerate geometry evaluated per time-compatible tuple; " +
+        quality;
+    modeS234NoTrkQual.ambiguousMergedComponents =
+        modeS234TrkQual.ambiguousMergedComponents;
+    modeS234NoTrkQual.retentionBaseline = modeS234NoTrkQual.totalCandidates;
+    modeS234AllNoTrkQual.retentionBaseline = modeS234AllNoTrkQual.totalCandidates;
+    modeS234TrkQual.retentionBaseline = modeS234NoTrkQual.totalCandidates;
+    modeS234AllTrkQual.retentionBaseline = modeS234AllNoTrkQual.totalCandidates;
+}
+
 static void writeDenominatorComparison()
 {
     const std::string stem = plotPath("combinationComparison");
@@ -5545,13 +5840,15 @@ static void writeCombinationOverlay(const AnalysisMode& unique, const AnalysisMo
     TFile output((stem + ".root").c_str(), "RECREATE");
     std::ofstream csv(stem + ".csv");
     if (output.IsZombie() || !csv) throw std::runtime_error("Cannot open " + stem);
-    csv << "mode,policy,side,pe_threshold,total,passes,failures,efficiency,efficiency_lower,efficiency_upper\n"
+    csv << "mode,policy,side,pe_threshold,total,passes,failures,efficiency,efficiency_lower,"
+           "efficiency_upper,total_input_events,events_with_candidates\n"
         << std::setprecision(17);
     TTree counts("comparisonResponse", "Plotted integer counts and pointwise CP efficiency intervals");
     counts.SetDirectory(nullptr);
     std::string modeName, policyName = policy, sideName;
     Int_t threshold = 0;
     Long64_t denominator = 0, passes = 0, failures = 0;
+    Long64_t totalInputEvents = 0, eventsWithCandidates = 0;
     Double_t efficiencyValue = 0, lower = 0, upper = 0;
     counts.Branch("mode", &modeName);
     counts.Branch("policy", &policyName);
@@ -5560,6 +5857,8 @@ static void writeCombinationOverlay(const AnalysisMode& unique, const AnalysisMo
     counts.Branch("total", &denominator);
     counts.Branch("passes", &passes);
     counts.Branch("failures", &failures);
+    counts.Branch("totalInputEvents", &totalInputEvents, "totalInputEvents/L");
+    counts.Branch("eventsWithCandidates", &eventsWithCandidates, "eventsWithCandidates/L");
     counts.Branch("efficiency", &efficiencyValue);
     counts.Branch("efficiencyLower", &lower);
     counts.Branch("efficiencyUpper", &upper);
@@ -5570,7 +5869,8 @@ static void writeCombinationOverlay(const AnalysisMode& unique, const AnalysisMo
         TCanvas canvas((tag + "_comparison_" + RESPONSE_SIDE_NAMES[side]).c_str(),
                        "", 1200, 800);
         auto& frame = *gPad->DrawFrame(MIN_PE_THRESHOLD, 0, MAX_PE_THRESHOLD, 1.05);
-        frame.SetTitle((tag + ": " + RESPONSE_SIDE_NAMES[side] +
+        frame.SetTitle((tag + ": S1 response for S2/S3/S4 candidates, " +
+                        RESPONSE_SIDE_NAMES[side] +
                         ";S1 PE threshold (PE);Efficiency (" +
                         atLeastLabel(MIN_LAYERS) + ")").c_str());
         legend.SetX1NDC(0.12); legend.SetX2NDC(0.89);
@@ -5583,6 +5883,8 @@ static void writeCombinationOverlay(const AnalysisMode& unique, const AnalysisMo
             auto& graph = graphs[side][m];
             modeName = mode.prefix;
             sideName = RESPONSE_SIDE_NAMES[side];
+            totalInputEvents = modeTotalInputEvents(mode);
+            eventsWithCandidates = modeSelectedEvents(mode);
             for (int i = 0; i < N_KEYS; ++i) {
                 const auto point = inefficiencyPoint(mode.totalCandidates, pass[i]);
                 threshold = keyList[i]; denominator = mode.totalCandidates;
@@ -5593,7 +5895,8 @@ static void writeCombinationOverlay(const AnalysisMode& unique, const AnalysisMo
                 csv << mode.prefix << ',' << policy << ',' << RESPONSE_SIDE_NAMES[side]
                     << ',' << keyList[i] << ',' << mode.totalCandidates << ',' << point.passes
                     << ',' << point.failures << ',' << point.efficiency << ','
-                    << 1.0 - point.upper << ',' << 1.0 - point.lower << '\n';
+                    << 1.0 - point.upper << ',' << 1.0 - point.lower << ','
+                    << totalInputEvents << ',' << eventsWithCandidates << '\n';
                 if (mode.totalCandidates <= 0) continue;
                 const int p = graph.GetN();
                 graph.SetPoint(p, keyList[i], point.efficiency);
@@ -5605,7 +5908,16 @@ static void writeCombinationOverlay(const AnalysisMode& unique, const AnalysisMo
             graph.SetMarkerColor(m == 0 ? kBlue : kRed);
             graph.SetMarkerStyle(m == 0 ? 20 : 24);
             graph.Draw("LP SAME");
-            const auto label = count8Label(mode.prefix, pass, mode.totalCandidates);
+            std::string label;
+            if (mode.provenance.empty()) {
+                label = count8Label(mode.prefix, pass, mode.totalCandidates);
+            } else {
+                const int at8 = annotation8Index();
+                label = mode.prefix + ": P/F/D = " +
+                    (at8 >= 0 ? std::to_string(pass[at8]) : "NA") + "/" +
+                    (at8 >= 0 ? std::to_string(mode.totalCandidates - pass[at8]) : "NA") +
+                    "/" + std::to_string(mode.totalCandidates);
+            }
             legend.AddEntry(&graph, label.c_str(), "lep");
             output.cd();
             if (graph.Write() <= 0) throw std::runtime_error("Cannot write comparison graph");
@@ -5613,9 +5925,42 @@ static void writeCombinationOverlay(const AnalysisMode& unique, const AnalysisMo
         legend.Draw();
         TLatex text;
         text.SetNDC(); text.SetTextSize(0.025);
-        text.DrawLatex(0.12, 0.67, policy.c_str());
-        text.DrawLatex(0.12, 0.63, ("#DeltaD (all - components) = " +
+        std::istringstream policyWords(policy);
+        std::string policyLine, policyWord;
+        double policyY = 0.67;
+        while (policyWords >> policyWord) {
+            if (!policyLine.empty() && policyLine.size() + policyWord.size() + 1 > 100) {
+                text.DrawLatex(0.12, policyY, policyLine.c_str());
+                policyY -= 0.035;
+                policyLine.clear();
+            }
+            if (!policyLine.empty()) policyLine += ' ';
+            policyLine += policyWord;
+        }
+        if (!policyLine.empty()) text.DrawLatex(0.12, policyY, policyLine.c_str());
+        const double eventY = policyY - 0.04;
+        text.DrawLatex(0.12, eventY, ("unique components: " +
+                       std::to_string(unique.totalCandidates) + " candidates in " +
+                       std::to_string(modeSelectedEvents(unique)) + "/" +
+                       std::to_string(modeTotalInputEvents(unique)) + " events").c_str());
+        text.DrawLatex(0.12, eventY - 0.04, ("all tuples: " +
+                       std::to_string(all.totalCandidates) + " candidates in " +
+                       std::to_string(modeSelectedEvents(all)) + "/" +
+                       std::to_string(modeTotalInputEvents(all)) + " events").c_str());
+        text.DrawLatex(0.12, eventY - 0.08, ("#DeltaD (all - components) = " +
                        std::to_string(all.totalCandidates - unique.totalCandidates)).c_str());
+        const double uniqueRetention = unique.retentionBaseline > 0
+            ? static_cast<double>(unique.totalCandidates) / unique.retentionBaseline
+            : std::numeric_limits<double>::quiet_NaN();
+        const double allRetention = all.retentionBaseline > 0
+            ? static_cast<double>(all.totalCandidates) / all.retentionBaseline
+            : std::numeric_limits<double>::quiet_NaN();
+        text.DrawLatex(0.12, eventY - 0.12,
+                       ("unique retention vs noTrkQual = " +
+                       format5(uniqueRetention)).c_str());
+        text.DrawLatex(0.12, eventY - 0.16,
+                       ("all-tuples retention vs noTrkQual = " +
+                       format5(allRetention)).c_str());
         canvas.SaveAs((stem + "_" + RESPONSE_SIDE_NAMES[side] + ".pdf").c_str());
     }
     output.cd();
@@ -5710,6 +6055,7 @@ int main(int argc, char** argv)
         const auto diagnosticsStart = std::chrono::steady_clock::now();
         aggregateDiagnostics();
         aggregateCombinations();
+        copyNoTrackQualityBaselines();
         writeDenominatorComparison();
         const double diagnosticsSeconds =
             std::chrono::duration<double>(
@@ -5732,6 +6078,19 @@ int main(int argc, char** argv)
             writeCombinationOverlay(modeS234Merged, modeS234All, "S234_timeOnly", "Time only; no quality cuts");
             writeCombinationOverlay(modeS234, modeS234AllNominal, "S234_nominal",
                                     "Valid d#leq100; components also unambiguous");
+            writeInefficiency(modeS234NoTrkQual);
+            writeInefficiency(modeS234AllNoTrkQual);
+            writeInefficiency(modeS234TrkQual);
+            writeInefficiency(modeS234AllTrkQual);
+            writeCombinationOverlay(
+                modeS234NoTrkQual, modeS234AllNoTrkQual,
+                "S234_noTrkQual_uniqueVsAllCombinations",
+                "noTrkQual: merged unique components vs all raw tuples; S1 response");
+            writeCombinationOverlay(
+                modeS234TrkQual, modeS234AllTrkQual,
+                "S234_trkQual_uniqueVsAllCombinations",
+                "trkQual: merged unique components vs all raw tuples; S1 response; " +
+                    trackQualityPolicyDescription());
         }
         if (DO_S234) {
             writeS234Stability();
