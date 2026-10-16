@@ -152,6 +152,40 @@ g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
 The test includes the analysis source with `EFFICIENCY_V5_NO_MAIN` defined and
 writes its outputs under a temporary directory.
 
+### S234 populations in `efficiencyMTMulti.cc`
+
+`src/efficiencyMTMulti.cc` writes three distinct S234 output sets:
+
+| Prefix | Candidate population |
+| --- | --- |
+| `S234` (default) | Valid, unambiguous S2/S3/S4 triplets, no distance cut |
+| `S234_distanceLE100mm` (legacy nominal) | Same reference, residual **d <= 100 mm** |
+| `S234_distanceLT100mm` | Same reference, residual **d < 100 mm** (strict) |
+
+The residual is the S3 distance from the infinite S2/S4 line. None of these
+samples applies a line-fit Q or timing-fit cut, or requires an S1 match in the
+denominator. Candidate time windows and S1 matching are unchanged, as is S23.
+In particular, the default `S234_inefficiencyVsPE.*` now uses the no-cut sample.
+Each ROOT inefficiency file includes a `candidatePopulation` metadata object;
+the text notes and plot titles also identify the population. Plot legends report
+the **efficiency** at 8 PE for the corresponding sample/response, not its
+inefficiency (NA for an empty denominator).
+
+Legacy residual/S1, track-quality and timing diagnostics keep their `S234_*`
+names and inclusive nominal checks; they do not compare their nominal counts
+against the new default no-cut output. `S234_vetoEfficiencyVsQ.*` continues to
+use finite-Q bands of the no-distance-cut reference (including overflow in CSV),
+not the nominal distance population. Debug `candidateIndex` remains the legacy
+nominal index, or -1 outside that population.
+
+Run the boundary/population regression with ROOT and CLHEP available:
+
+```sh
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_distanceSamples_test.cc \
+    $(root-config --libs) -o /tmp/efficiency_distance_test && /tmp/efficiency_distance_test
+```
+
 ## Running the main program: truthPDGEventWide_all
 
 Binary location (after compile):
