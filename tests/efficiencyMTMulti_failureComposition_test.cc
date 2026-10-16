@@ -249,7 +249,21 @@ void testConfiguredCutflowAndWeighted()
     CHECK(chi2le1);
     if (chi2le1) expectCounts(chi2le1->counts[0][0], 2, 0, {1, 0, 1}, __LINE__); // a1, d1
 
+    // Timing-only configuration: definitions list only configured clauses.
+    selectionOptions = SelectionOptions{};
+    selectionOptions.freeRMS = 2;
+    selectionOptions.deltaRMS = 1;
+    const auto timingOnly = compute(population());
+    const auto* freeOnly = find(timingOnly, "cutflow", "spatial_plus_free_rms");
+    const auto* deltaOnly = find(timingOnly, "cutflow", "spatial_plus_timing_delta");
+    CHECK(freeOnly && freeOnly->selection.definition == "free-slope timing RMS <= 2");
+    CHECK(deltaOnly && deltaOnly->selection.definition ==
+          "free-slope timing RMS <= 2 AND fixed-speed best RMS - free RMS <= 1");
+
     // Weighted fit is captured in selectS234 only when axes are configured.
+    selectionOptions.s2LongAxis = Axis{0, 1, 0};
+    selectionOptions.s3LongAxis = Axis{0, 1, 0};
+    selectionOptions.s4LongAxis = Axis{0, 1, 0};
     Candidate candidate{{0}, {1}, {2}, 0, 2};
     Hits hits(3);
     for (int i = 0; i < 3; ++i) {

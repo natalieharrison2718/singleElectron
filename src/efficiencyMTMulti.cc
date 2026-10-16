@@ -3965,22 +3965,26 @@ static std::vector<CompositionSelection> failureCompositionSelections(
         if (!spatialText.empty()) spatialText += " AND ";
         spatialText += "legacy S3 residual <= " + cutText(*distanceCut) + " mm";
     }
-    if (spatialText.empty()) spatialText = "no spatial cut configured";
+    const auto joinClause = [](std::string text, const std::string& clause) {
+        return text.empty() ? clause : text + " AND " + clause;
+    };
     std::string freeText = freeCut
         ? "free-slope timing RMS <= " + cutText(*freeCut) : "";
     scans.push_back({"cutflow", "Staged combined cutflow (configured cuts)", true,
         "Stages: none -> configured spatial -> + configured free RMS -> + configured "
         "delta RMS; unconfigured stages are NA and not plotted"});
     selections.push_back(none("cutflow"));
-    selections.push_back({"cutflow", "spatial", "spatial", spatialText, "",
+    selections.push_back({"cutflow", "spatial", "spatial",
+        spatialConfigured ? spatialText : "no spatial cut configured", "",
         std::numeric_limits<double>::quiet_NaN(), spatialConfigured, spatial});
     selections.push_back({"cutflow", "spatial_plus_free_rms", "+free RMS",
-        freeCut ? spatialText + " AND " + freeText : "free-slope RMS cut not configured", "",
+        freeCut ? joinClause(spatialText, freeText) : "free-slope RMS cut not configured", "",
         freeCut ? *freeCut : std::numeric_limits<double>::quiet_NaN(), bool(freeCut),
         [spatial, freeOK](const CandidateDiagnostic& r) { return spatial(r) && freeOK(r); }});
     std::string deltaText = spatialText;
-    if (freeCut) deltaText += " AND " + freeText;
-    if (deltaCut) deltaText += " AND fixed-speed best RMS - free RMS <= " + cutText(*deltaCut);
+    if (freeCut) deltaText = joinClause(deltaText, freeText);
+    if (deltaCut)
+        deltaText = joinClause(deltaText, "fixed-speed best RMS - free RMS <= " + cutText(*deltaCut));
     selections.push_back({"cutflow", "spatial_plus_timing_delta", "+#DeltaRMS",
         deltaCut ? deltaText : "delta RMS cut not configured", "",
         deltaCut ? *deltaCut : std::numeric_limits<double>::quiet_NaN(), bool(deltaCut),
@@ -4124,6 +4128,7 @@ static FailureCompositionResult computeS234FailureComposition(
                     if (!keep[index]) continue;
                     const auto& response = reference[index]->response;
                     any = true;
+                    // s1Coincidences is the event's S1 count (same for every candidate).
                     s1Exists = s1Exists || response.s1Coincidences > 0;
                     timeCompatible = timeCompatible || response.timeCompatibleS1 > 0;
                     for (int side = 0; side < 3; ++side) {
