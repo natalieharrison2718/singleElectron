@@ -152,6 +152,21 @@ g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
 The test includes the analysis source with `EFFICIENCY_V5_NO_MAIN` defined and
 writes its outputs under a temporary directory.
 
+The main `efficiencyMTMulti.cc` shutdown regression exercises batch S1 and
+normalized-inefficiency plotting, debug-tree persistence, and explicit debug-file
+destruction (including a missing-tree case), without an input dataset:
+
+```
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_shutdown_test.cc \
+    $(root-config --libs) -o /tmp/efficiency_shutdown_test && /tmp/efficiency_shutdown_test
+```
+
+It treats ROOT warnings/errors as failures and writes to a temporary directory.
+Compile the main analysis with `-DEFFICIENCY_DEBUG_CLEANUP` to print markers
+before mode finalization, before final S1 plotting, and after its canvases have
+been destroyed. Normal builds do not print these markers.
+
 ## Running the main program: truthPDGEventWide_all
 
 Binary location (after compile):
