@@ -176,6 +176,32 @@ g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
     -o /tmp/efficiency_timing_quality_test && /tmp/efficiency_timing_quality_test
 ```
 
+`efficiencyMTMulti.cc` writes the post-loop diagnostic family
+`S234_timingQualityByTrkQual.{root,csv,txt}` to the configured output directory.
+It uses valid, unambiguous merged S234 candidates **before** nominal distance
+or configured trkQual cuts, without changing any efficiency denominator.
+Selections include a no-cut reference and inclusive cuts from
+`S234_WEIGHTED_CHI2NDOF_SCAN` (weighted spatial chi-square/ndof) and
+`S234_DISTANCE_SCAN_MM` (legacy S3 residual distance). These are distinct
+families: weighted cuts require all three `--s2/--s3/--s4-long-axis` options;
+otherwise their availability is false and their counts are `-1`, not legacy
+substitutes. The no-cut reference and legacy family remain available.
+
+Each selection is split by `response.timeCompatibleS1 > 0` versus `== 0`,
+independent of PE. The latter includes missing S1, counted separately.
+The four S234-only timing metrics are free-slope RMS, best fixed-speed RMS,
+delta RMS, and signed effective inverse beta. ROOT histograms retain flows;
+CSV, ROOT count trees, and notes report candidates, distinct `(run,subrun,event)`
+counts, timing/metric validity, underflow/overflow, and explicit normalization
+denominators. Normalization divides by finite valid metric entries **including
+flows**, so the visible bins alone need not integrate to one; empty groups stay
+empty. Multiple candidates per event and cumulative slices are correlated.
+
+PDFs named `S234_timingQuality_<family>_...` include per-selection raw/normalized
+S1-group comparisons, `_raw_multipanel` and `_unitArea_multipanel` overviews,
+`_allSelections_raw` and `_allSelections_unitArea` overlays, and
+`_medianVsCut` summaries for each metric.
+
 The main `efficiencyMTMulti.cc` shutdown regression exercises batch S1 and
 normalized-inefficiency plotting, debug-tree persistence, and explicit debug-file
 destruction (including a missing-tree case), without an input dataset:
