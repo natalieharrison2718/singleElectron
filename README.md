@@ -310,6 +310,10 @@ sorted by run/subrun/event/analysis, including zero-versus-nonzero counts,
 regardless of S1 response or `WRITE_DEBUG_FAILS`. Per-slot aggregate response
 counters and multiplicities avoid storing all-threshold candidate records for
 new modes; only mismatching event summaries are retained.
+The same per-event mismatch lines are saved in `combinationComparison.txt`,
+including raw all-combination, pre-quality merged, final unique, and
+nominal-matched all-combination counts. Thus the event IDs and denominator
+differences remain available without capturing console output.
 For S23 there is no additional quality stage: `final_unique` duplicates
 `merged_components`, and `matched_all` duplicates `raw_all`.
 
@@ -595,11 +599,45 @@ Focused synthetic tests (ROOT/CLHEP development environment, no input data requi
 ```bash
 g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
     tests/efficiencyMTMulti_s1234_test.cc $(root-config --libs) \
-    -lROOTDataFrame -o run_dir/efficiency_s1234_test
-./run_dir/efficiency_s1234_test
+    -lROOTDataFrame -o /tmp/efficiency_s1234_test
+/tmp/efficiency_s1234_test
 
 g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
     tests/efficiencyMTMulti_veto_test.cc $(root-config --libs) \
-    -lROOTDataFrame -o run_dir/efficiency_veto_test
-./run_dir/efficiency_veto_test
+    -lROOTDataFrame -o /tmp/efficiency_veto_test
+/tmp/efficiency_veto_test
+```
+
+## Failed-event candidate report
+
+`efficiencyMTMulti` always writes `failedEvents.txt` in `--output-dir` (or the
+default plot directory), independently of `WRITE_DEBUG_FAILS`. Sections cover
+S23/S234 nominal unique candidates, raw all combinations, nominal-quality raw
+S234 tuples, merged-time-only S234, and both unique/all-combinations
+`noTrkQual`/`trkQual` families, including the legacy aliases.
+
+Each listed `run/subrun/event` **contains at least one failed candidate** in
+side0, side1, or combined response; this is **not a whole-event veto**. Columns
+give the case's candidate denominator and side0/side1/combined failed-candidate
+counts. Combined means side0 **OR** side1: one side can fail while combined
+passes. No-S1 candidates remain in their case's denominator; zero-denominator
+events are never labeled failures. Rows are sorted by run/subrun/event within
+each case, including when ROOT uses multiple slots.
+
+This report covers the baseline `MIN_LAYERS` response at `MIN_PE_THRESHOLD`
+(currently at least three layers on one side of one time-compatible S1
+coincidence, each at least 8 PE). Existing individual-layer, at-least-one-layer,
+and per-PE outputs remain available separately. `trkQual` uses the configured
+cuts, not an additional hidden nominal-distance cut. S1234 multiplicities have
+no S1 pass/fail assessment and are **not veto denominators**; consult their
+multiplicity event tables instead.
+
+Focused synthetic regression test (also run after setting `WRITE_DEBUG_FAILS`
+to `false` to check that reporting is independent of detailed debug dumps):
+
+```bash
+g++ -std=c++20 -O1 $(root-config --cflags) -Isrc \
+    tests/efficiencyMTMulti_failedEvents_test.cc $(root-config --libs) \
+    -lROOTDataFrame -o /tmp/efficiency_failedEvents_test
+/tmp/efficiency_failedEvents_test
 ```

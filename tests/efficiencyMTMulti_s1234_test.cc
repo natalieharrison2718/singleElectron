@@ -164,8 +164,8 @@ void testEventLoopAndOutputs()
         separate.push_back(hit(4, t + 2, 300));
     }
     efficiency(1, 10, 4, 5, separate);
-    const auto directory = std::filesystem::absolute(
-        ".s1234_test_output_" + std::to_string(getpid()));
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("efficiency_s1234_test_" + std::to_string(getpid()));
     struct Cleanup {
         std::filesystem::path path;
         ~Cleanup()

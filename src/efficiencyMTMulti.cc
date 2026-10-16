@@ -1660,6 +1660,36 @@ struct S1234Multiplicity {
     std::vector<S1234Event> events;
 };
 
+enum class FailedResponseCase : std::size_t {
+    s23, s23All, s234, s234All, s234AllNominal, s234Merged,
+    s234TrkQual, s234AllTrkQual, count
+};
+
+struct FailedCandidateCounts {
+    long long denominator = 0;
+    long long side0 = 0, side1 = 0, combined = 0;
+
+    void add(const CandidateResponse& response)
+    {
+        ++denominator;
+        const bool pass0 = response.side0 >= MIN_PE_THRESHOLD;
+        const bool pass1 = response.side1 >= MIN_PE_THRESHOLD;
+        side0 += !pass0;
+        side1 += !pass1;
+        combined += !(pass0 || pass1);
+    }
+    bool hasFailure() const { return side0 || side1 || combined; }
+};
+
+using EventFailureCounts =
+    std::array<FailedCandidateCounts, static_cast<std::size_t>(FailedResponseCase::count)>;
+
+struct FailedResponseEvent {
+    int run, subrun, event;
+    FailedResponseCase analysis;
+    FailedCandidateCounts counts;
+};
+
 struct CombinationSlot {
     // S23 raw, S234 raw, S234 nominal all, S234 merged before quality.
     std::array<ResponseCounts, 4> responses{};
@@ -1669,9 +1699,94 @@ struct CombinationSlot {
     std::array<long long, 2> events{}, mismatches{}, rawMergedMismatches{}, matchedUniqueMismatches{};
     std::vector<DenominatorEvent> differences;
     S1234Multiplicity s1234;
+    std::vector<FailedResponseEvent> failedEvents;
 };
 
 std::vector<CombinationSlot> combinationSlots;
+
+static void recordFailedEvents(CombinationSlot& slot, int run, int subrun, int event,
+                               const EventFailureCounts& counts)
+{
+    for (std::size_t i = 0; i < counts.size(); ++i)
+        if (counts[i].hasFailure())
+            slot.failedEvents.push_back(
+                {run, subrun, event, static_cast<FailedResponseCase>(i), counts[i]});
+}
+
+static void writeFailedEvents()
+{
+    const auto path = plotPath("failedEvents.txt");
+    std::ofstream text(path);
+    if (!text) throw std::runtime_error("Cannot write " + path);
+    text << "Failed-event candidate accounting\n"
+         << "An event is listed when the event contains at least one failed candidate "
+            "in any response channel; this is not a whole-event veto.\n"
+         << "Baseline response: at least " << MIN_LAYERS
+         << " layers on one side of one time-compatible S1 coincidence at >= "
+         << MIN_PE_THRESHOLD << " PE. Combined = side0 OR side1.\n"
+         << "Side0/side1 failures can occur even when combined passes; they are "
+            "not interchangeable with combined failures.\n"
+         << "Each case uses its own candidate denominator; no S1 requirement "
+            "excludes candidates from that denominator. Zero-denominator events "
+            "are not failures.\n"
+         << "Raw all combinations count each time-compatible hit-index tuple; "
+            "unique candidates are merged connected components with the case's "
+            "stated selection, not independent physical-track truth.\n"
+         << "This table covers baseline MIN_LAYERS responses only, not individual "
+            "layers, atLeastOne, or other PE thresholds; existing per-PE/per-layer "
+            "outputs are retained.\n"
+         << "S1234 has no S1 pass/fail assessment and is not a veto denominator; "
+            "see the S1234 multiplicity event tables instead.\n"
+         << trackQualityPolicyDescription() << "\n";
+
+    std::vector<FailedResponseEvent> rows;
+    for (const auto& slot : combinationSlots)
+        rows.insert(rows.end(), slot.failedEvents.begin(), slot.failedEvents.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.analysis, a.run, a.subrun, a.event) <
+               std::tie(b.analysis, b.run, b.subrun, b.event);
+    });
+    const auto section = [&](const AnalysisMode& mode, FailedResponseCase analysis,
+                             const char* policy) {
+        text << "\n[" << mode.prefix << "] " << mode.description << "\n"
+             << policy << "\n"
+             << "run subrun event candidate_denominator side0_failed_candidates "
+                "side1_failed_candidates combined_failed_candidates\n";
+        bool any = false;
+        for (const auto& row : rows) {
+            if (row.analysis != analysis) continue;
+            any = true;
+            text << row.run << ' ' << row.subrun << ' ' << row.event << ' '
+                 << row.counts.denominator << ' ' << row.counts.side0 << ' '
+                 << row.counts.side1 << ' ' << row.counts.combined << '\n';
+        }
+        if (!any) text << "(none)\n";
+    };
+    if (DO_S23) {
+        section(modeS23, FailedResponseCase::s23, "Merged time-compatible S2/S3 components.");
+        section(modeS23All, FailedResponseCase::s23All, "Every time-compatible S2/S3 pair.");
+    }
+    if (DO_S234) {
+        section(modeS234, FailedResponseCase::s234,
+                "Unambiguous merged components; valid geometry, nominal distance <=100 mm.");
+        section(modeS234All, FailedResponseCase::s234All,
+                "Legacy alias of S234_allCombinations_noTrkQual.");
+        section(modeS234AllNominal, FailedResponseCase::s234AllNominal,
+                "Every time-compatible tuple with valid geometry and nominal distance <=100 mm.");
+        section(modeS234Merged, FailedResponseCase::s234Merged,
+                "Legacy alias of S234_noTrkQual.");
+        section(modeS234NoTrkQual, FailedResponseCase::s234Merged,
+                "Merged time-compatible components, including ambiguous components; no quality cuts.");
+        section(modeS234AllNoTrkQual, FailedResponseCase::s234All,
+                "Every time-compatible tuple; no geometry or quality cuts.");
+        section(modeS234TrkQual, FailedResponseCase::s234TrkQual,
+                "Valid unambiguous merged components passing configured track quality.");
+        section(modeS234AllTrkQual, FailedResponseCase::s234AllTrkQual,
+                "Every valid-geometry tuple passing configured track quality.");
+    }
+    text.close();
+    if (!text) throw std::runtime_error("Cannot finish writing " + path);
+}
 
 static void recordS1234(
     S1234Multiplicity& output, int run, int subrun, int event, const Hits& hits,
@@ -2190,12 +2305,19 @@ static void efficiency(
     const auto cache = buildS1Cache(recoHits);
     auto& combinations = combinationSlots.at(slot);
     std::array<long long, 4> eventMultiplicity{};
+    EventFailureCounts eventFailures{};
+    const auto failedResponse = [&](FailedResponseCase analysis,
+                                    const CandidateResponse& response) {
+        eventFailures[static_cast<std::size_t>(analysis)].add(response);
+    };
     if (DO_S23) {
         const auto pairs = enumerateS23(recoHits);
         candidatesS23 = mergeCoincidences(pairs, MAX_TIME_DIFF_S2S3);
-        for (const auto& pair : pairs)
-            accumulateResponse(combinations.responses[0],
-                               evaluateCandidate(tupleCandidate(pair), cache));
+        for (const auto& pair : pairs) {
+            const auto response = evaluateCandidate(tupleCandidate(pair), cache);
+            accumulateResponse(combinations.responses[0], response);
+            failedResponse(FailedResponseCase::s23All, response);
+        }
         eventMultiplicity[0] = static_cast<long long>(pairs.size());
         const auto merged = static_cast<long long>(candidatesS23.size());
         recordDenominators(combinations, run, subrun, event, 0,
@@ -2212,6 +2334,7 @@ static void efficiency(
             const auto candidate = tupleCandidate(triplet);
             const auto response = evaluateCandidate(candidate, cache);
             accumulateResponse(combinations.responses[1], response);
+            failedResponse(FailedResponseCase::s234All, response);
             const auto qualityRecord =
                 configuredTrackQualityRecord(candidate, recoHits, response);
             const double distance = qualityRecord.residualMM;
@@ -2221,12 +2344,14 @@ static void efficiency(
             if (validGeometry &&
                 distance <= NOMINAL_S234_DISTANCE_MM) {
                 accumulateResponse(combinations.responses[2], response);
+                failedResponse(FailedResponseCase::s234AllNominal, response);
                 ++eventMultiplicity[2];
             }
             if (validGeometry) {
                 if (qualityRecord.trackQualityPass) {
                     qualifiedTriplets.push_back(triplet);
                     accumulateResponse(records.s234TupleTrkQual, response);
+                    failedResponse(FailedResponseCase::s234AllTrkQual, response);
                     hasQualifiedTuple = true;
                 }
             }
@@ -2234,12 +2359,23 @@ static void efficiency(
         recordS1234(combinations.s1234, run, subrun, event, recoHits,
                     triplets, qualifiedTriplets);
         if (hasQualifiedTuple) ++records.trackQualityTupleEvents;
-        for (const auto& candidate : builtS234)
-            accumulateResponse(combinations.responses[3], evaluateCandidate(candidate, cache));
+        for (const auto& candidate : builtS234) {
+            const auto response = evaluateCandidate(candidate, cache);
+            accumulateResponse(combinations.responses[3], response);
+            failedResponse(FailedResponseCase::s234Merged, response);
+        }
         eventMultiplicity[1] = static_cast<long long>(triplets.size());
         eventMultiplicity[3] = static_cast<long long>(builtS234.size());
+        const auto firstRecord = records.s234.size();
         selectedS234 = selectS234(builtS234, recoHits, cache, run, subrun, event,
                                  records.s234);
+        for (std::size_t i = firstRecord; i < records.s234.size(); ++i) {
+            const auto& record = records.s234[i];
+            if (record.candidateIndex >= 0)
+                failedResponse(FailedResponseCase::s234, record.response);
+            if (record.trackQualityPass)
+                failedResponse(FailedResponseCase::s234TrkQual, record.response);
+        }
         recordDenominators(combinations, run, subrun, event, 1,
                            {eventMultiplicity[1], eventMultiplicity[3],
                             static_cast<long long>(selectedS234), eventMultiplicity[2]});
@@ -2266,9 +2402,11 @@ static void efficiency(
             records.s23.push_back({run, subrun, event, static_cast<int>(i)});
             auto& record = records.s23.back();
             record.response = evaluateCandidate(candidate, cache);
+            failedResponse(FailedResponseCase::s23, record.response);
             captureFailure(record, candidate, recoHits);
         }
     }
+    recordFailedEvents(combinations, run, subrun, event, eventFailures);
 }
 
 // ==========================
@@ -6018,8 +6156,8 @@ static void writeS234TimingQualitySlices()
              "RMS and deltaRMS require fixedSpeedValid; signed effective 1/beta requires "
              "time.valid. RMS/delta units are ns and inverse beta is dimensionless (assuming "
              "input time ns and positions mm).\n"
-          << "Weighted family: " << weighted.note << '\n'
-          << "Legacy family: " << legacy.note << '\n'
+          << "Weighted family: " << result.families[0].note << '\n'
+          << "Legacy family: " << result.families[1].note << '\n'
           << "Histogram ranges: free/fixed RMS [0,15] ns; delta RMS [-5,15] ns; "
              "signed effective 1/beta [-10,10]. Values outside ranges are preserved in "
              "ROOT under/overflow and reported in CSV/counts tree. Normalized histograms "
@@ -6036,7 +6174,7 @@ static void writeS234TimingQualitySlices()
 
     gROOT->cd();
     for (std::size_t f = 0; f < result.families.size(); ++f) {
-        const auto& family = result.families[f];
+        auto& family = result.families[f];
         familyName = family.name;
         familyAvailable = family.available;
         familyNote = family.note;
@@ -6045,7 +6183,7 @@ static void writeS234TimingQualitySlices()
         if (availability.Fill() < 0)
             throw std::runtime_error("Cannot fill S234 timing-quality availability tree");
         for (std::size_t s = 0; s < family.selections.size(); ++s) {
-            const auto& selection = family.selections[s];
+            auto& selection = family.selections[s];
             for (std::size_t g = 0; g < groupNames.size(); ++g) {
                 auto& group = selection.groups[g];
                 for (std::size_t m = 0; m < metrics.size(); ++m) {
@@ -6623,6 +6761,7 @@ static void writeDenominatorComparison()
                << unique << ',' << matched << ',' << rawMinusMerged << ','
                << mergedMinusUnique << ',' << matchedMinusUnique;
     };
+    std::ostringstream mismatchEvents;
     for (const auto& row : rows) {
         run = row.run; subrun = row.subrun; event = row.event;
         load(row.analysis, row.counts);
@@ -6633,10 +6772,13 @@ static void writeDenominatorComparison()
         deltaSums[row.analysis].raw += rawMinusMerged;
         deltaSums[row.analysis].merged += mergedMinusUnique;
         deltaSums[row.analysis].matched += matchedMinusUnique;
-        std::cout << "Denominator mismatch RUN " << run << ", SUBRUN " << subrun
-                  << ", EVENT " << event << " [" << analysis << "]: all=" << raw
-                  << ", merged=" << merged << ", final unique=" << unique
-                  << ", matched all=" << matched << '\n';
+        std::ostringstream text;
+        text << "Denominator mismatch RUN " << run << ", SUBRUN " << subrun
+             << ", EVENT " << event << " [" << analysis << "]: all=" << raw
+             << ", merged=" << merged << ", final unique=" << unique
+             << ", matched all=" << matched << '\n';
+        std::cout << text.str();
+        mismatchEvents << text.str();
     }
     TTree sums("denominatorTotals", "All-event sums, including omitted equal-count events");
     sums.SetDirectory(nullptr);
@@ -6668,6 +6810,10 @@ static void writeDenominatorComparison()
                "ambiguity rejection applies only to merged components. Thus nominal differences "
                "are not solely deduplication. Raw all never requires geometry/fit validity.\n"
                "S1 never defines a denominator. Counts below require running the input analysis.\n";
+    summary << "\nPer-event denominator mismatches (run/subrun/event sorted; "
+               "any construction or selection stage differs):\n"
+            << (rows.empty() ? "None.\n" : mismatchEvents.str())
+            << "\nAll-event totals:\n";
     std::cout << "Denominator policies: time-only all tuples versus connected merged components; "
                  "S23 final unique=merged and matched all=raw (no extra quality cuts). "
                  "S234 final unique also requires unambiguity "
@@ -6940,6 +7086,7 @@ int main(int argc, char** argv)
         aggregateCombinations();
         copyNoTrackQualityBaselines();
         if (DO_S234) writeS1234Multiplicity();
+        writeFailedEvents();
         writeDenominatorComparison();
         const double diagnosticsSeconds =
             std::chrono::duration<double>(

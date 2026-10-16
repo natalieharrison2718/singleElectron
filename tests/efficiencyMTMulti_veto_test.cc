@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 namespace {
+namespace fs = std::filesystem;
 int failures = 0;
 #define CHECK(condition) \
     do { if (!(condition)) { ++failures; \

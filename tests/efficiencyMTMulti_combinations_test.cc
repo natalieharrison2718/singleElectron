@@ -471,6 +471,10 @@ void testDenominatorOutputs()
     std::getline(csv, row);
     CHECK(row == "run,subrun,event,analysis,policy,raw_all,merged_components,final_unique,"
                  "matched_all,raw_minus_merged,merged_minus_unique,matched_minus_unique");
+    std::ifstream summaryInput(plotPath("combinationComparison.txt"));
+    const std::string summary{std::istreambuf_iterator<char>(summaryInput),
+                              std::istreambuf_iterator<char>()};
+    CHECK(summary.find("Per-event denominator mismatches") != std::string::npos);
     std::tuple<int, int, int, std::string> last{};
     std::array<std::array<long long, 3>, 2> deltas{};
     int rows = 0;
@@ -494,6 +498,9 @@ void testDenominatorOutputs()
             c[1] + ", EVENT " + c[2] + " [" + c[3] + "]";
         const auto position = printed.str().find(marker);
         CHECK(position != std::string::npos);
+        CHECK(summary.find(marker + ": all=" + c[5] + ", merged=" + c[6] +
+                           ", final unique=" + c[7] + ", matched all=" + c[8]) !=
+              std::string::npos);
         if (rows) CHECK(position > previousPrint);
         previousPrint = position;
         // Invalid/no-S1 events must still be reported.
@@ -526,6 +533,8 @@ void testDenominatorOutputs()
     }
     CHECK(printed.str().find("EVENT 30 [") == std::string::npos);
     CHECK(printed.str().find("EVENT 9 [") == std::string::npos);
+    CHECK(summary.find("EVENT 30 [") == std::string::npos);
+    CHECK(summary.find("EVENT 9 [") == std::string::npos);
 }
 
 void testResponseOutputs(const AnalysisMode& mode)
