@@ -21,6 +21,7 @@ CandidateDiagnostic diagnostic(int event, double residual, double chi2, bool wei
     record.run = 1;
     record.subrun = 1;
     record.event = event;
+    record.candidateIndex = -1;
     record.quality = CandidateQuality::valid;
     record.residualMM = residual;
     record.weightedStatus = weightedValid ? SpatialFitStatus::valid :
@@ -103,6 +104,9 @@ void testSelectionsAndPartitions(const std::vector<CandidateDiagnostic>& records
         CHECK(noCut->groups[0].values[1].size() == 2);
         CHECK(noCut->groups[0].values[2].size() == 2);
         CHECK(noCut->groups[0].values[3].size() == 2);
+        CHECK(noCut->groups[0].values[3][1] == -12);
+        CHECK(noCut->groups[1].values[1].empty());
+        CHECK(noCut->groups[1].values[2].empty());
     }
 
     const auto* distanceBoundary = selection(legacy, "residual_le_10_mm");
@@ -123,14 +127,36 @@ void testSelectionsAndPartitions(const std::vector<CandidateDiagnostic>& records
     CHECK(selection(unavailable.families[1], "residual_le_10_mm")->available);
 }
 
-void testOutputs(std::vector<CandidateDiagnostic>& records)
+void testInvalidMetrics()
+{
+    auto record = diagnostic(1, 10, 0.5, true, 2, 3, true, true, 1, 1);
+    record.time.rms = std::numeric_limits<double>::quiet_NaN();
+    record.time.fixedSpeedBestRMS = std::numeric_limits<double>::infinity();
+    record.time.deltaRMS = std::numeric_limits<double>::quiet_NaN();
+    record.time.slowness = std::numeric_limits<double>::infinity();
+    const auto result = computeS234TimingQualityDiagnostics({nullptr, &record}, true);
+    const auto* noCut = selection(result.families[0], "no_trkqual_cut");
+    CHECK(result.referenceCandidates == 1 && result.referenceEvents == 1);
+    CHECK(noCut && noCut->groups[0].candidates == 1 && noCut->groups[1].candidates == 0);
+    if (noCut) {
+        for (const auto& values : noCut->groups[0].values) CHECK(values.empty());
+    }
+}
+
+void testOutputs(std::vector<CandidateDiagnostic>& records, bool weightedConfigured)
 {
     namespace fs = std::filesystem;
     const fs::path directory = fs::temp_directory_path() /
-        ("s234_timing_quality_" + std::to_string(getpid()));
+        ("s234_timing_quality_" + std::to_string(getpid()) +
+         (weightedConfigured ? "_weighted" : "_legacy"));
     fs::create_directories(directory);
     selectionOptions = SelectionOptions{};
     selectionOptions.outputDir = directory.string();
+    if (weightedConfigured) {
+        selectionOptions.s2LongAxis = Axis{1, 0, 0};
+        selectionOptions.s3LongAxis = Axis{1, 0, 0};
+        selectionOptions.s4LongAxis = Axis{1, 0, 0};
+    }
     slotDiagnostics.clear();
     slotDiagnostics.resize(1);
     slotDiagnostics[0].s234 = std::move(records);
@@ -144,8 +170,31 @@ void testOutputs(std::vector<CandidateDiagnostic>& records)
     CHECK(counts && counts->GetEntries() == 176);
     CHECK(availability && availability->GetEntries() == 2);
     CHECK(empty && empty->GetEntries() == 0);
+    auto* normalizedEmpty = root.Get<TH1D>(
+        "h_legacy_s3_residual_mm_1_no_time_compatible_s1_free_rms_unitArea");
+    CHECK(normalizedEmpty && normalizedEmpty->Integral(0, normalizedEmpty->GetNbinsX() + 1) == 0);
+    for (const std::string family : {"legacy_s3_residual_mm", "weighted_spatial_chi2_ndof"}) {
+        for (const auto& metric : s234TimingQualityMetrics()) {
+            for (const std::string group : {"has_time_compatible_s1", "no_time_compatible_s1"}) {
+                const std::string name = "h_" + family + "_0_" + group + "_" + metric.name;
+                auto* raw = root.Get<TH1D>(name.c_str());
+                auto* normalized = root.Get<TH1D>((name + "_unitArea").c_str());
+                CHECK(raw && normalized);
+                if (!raw || !normalized) continue;
+                const double denominator = raw->GetEntries();
+                CHECK(std::abs(normalized->Integral(0, normalized->GetNbinsX() + 1) -
+                               (denominator ? 1.0 : 0.0)) < 1e-12);
+                for (int bin = 0; bin <= raw->GetNbinsX() + 1; ++bin)
+                    CHECK(std::abs(normalized->GetBinContent(bin) -
+                        (denominator ? raw->GetBinContent(bin) / denominator : 0.0)) < 1e-12);
+            }
+        }
+    }
+    CHECK((root.Get<TH1D>(
+        "h_weighted_spatial_chi2_ndof_1_has_time_compatible_s1_free_rms") != nullptr) ==
+        weightedConfigured);
     if (counts) {
-        Long64_t candidates = 0, entries = 0, underflow = 0, overflow = 0;
+        Long64_t candidates = 0, entries = 0, underflow = 0, overflow = 0, denominator = 0;
         std::string family, selectionName, group, metric;
         auto* familyPtr = &family;
         auto* selectionPtr = &selectionName;
@@ -159,16 +208,23 @@ void testOutputs(std::vector<CandidateDiagnostic>& records)
         counts->SetBranchAddress("entries", &entries);
         counts->SetBranchAddress("underflow", &underflow);
         counts->SetBranchAddress("overflow", &overflow);
-        bool foundFlows = false;
+        counts->SetBranchAddress("normalizationDenominator", &denominator);
+        bool foundFlows = false, foundSignedFlow = false;
         for (Long64_t row = 0; row < counts->GetEntries(); ++row) {
             counts->GetEntry(row);
+            CHECK(denominator == entries);
             if (family == "legacy_s3_residual_mm" && selectionName == "no_trkqual_cut" &&
                 group == "has_time_compatible_s1" && metric == "free_rms") {
                 CHECK(candidates == 2 && entries == 2 && overflow == 1 && underflow == 0);
                 foundFlows = true;
             }
+            if (family == "legacy_s3_residual_mm" && selectionName == "no_trkqual_cut" &&
+                group == "has_time_compatible_s1" && metric == "inverse_beta_eff") {
+                CHECK(entries == 2 && underflow == 1 && overflow == 0);
+                foundSignedFlow = true;
+            }
         }
-        CHECK(foundFlows);
+        CHECK(foundFlows && foundSignedFlow);
         counts->ResetBranchAddresses();
     }
     root.Close();
@@ -176,15 +232,19 @@ void testOutputs(std::vector<CandidateDiagnostic>& records)
     std::ifstream csv(plotPath("S234_timingQualityByTrkQual.csv"));
     std::string row;
     std::getline(csv, row);
-    bool foundNoS1 = false, foundUnavailable = false;
+    bool foundNoS1 = false, foundWeightedCut = false;
     while (std::getline(csv, row)) {
         const auto columns = csvColumns(row);
-        CHECK(columns.size() == 20);
-        if (columns.size() != 20) continue;
+        CHECK(columns.size() == 21);
+        if (columns.size() != 21) continue;
+        CHECK(columns[20] == columns[13]);
         if (columns[0] == "weighted_spatial_chi2_ndof" &&
-            columns[1] == "chi2ndof_le_0.5" && columns[7] == "free_rms") {
-            CHECK(columns[4] == "0" && columns[5] == "0" && columns[8] == "-1");
-            foundUnavailable = true;
+            columns[1] == "chi2ndof_le_0.5" && columns[7] == "free_rms" &&
+            columns[6] == "has_time_compatible_s1") {
+            const std::string available = weightedConfigured ? "1" : "0";
+            CHECK(columns[4] == available && columns[5] == available);
+            CHECK(columns[8] == (weightedConfigured ? "1" : "-1"));
+            foundWeightedCut = true;
         }
         if (columns[0] == "legacy_s3_residual_mm" &&
             columns[1] == "no_trkqual_cut" &&
@@ -195,13 +255,25 @@ void testOutputs(std::vector<CandidateDiagnostic>& records)
             foundNoS1 = true;
         }
     }
-    CHECK(foundUnavailable && foundNoS1);
+    CHECK(foundWeightedCut && foundNoS1);
     std::ifstream notes(plotPath("S234_timingQualityByTrkQual.txt"));
     const std::string noteText((std::istreambuf_iterator<char>(notes)),
                                std::istreambuf_iterator<char>());
-    CHECK(noteText.find("UNAVAILABLE") != std::string::npos);
+    CHECK((noteText.find("UNAVAILABLE") != std::string::npos) == !weightedConfigured);
     CHECK(noteText.find("Counts are candidates") != std::string::npos);
+    CHECK(noteText.find("candidates=2 distinct_events=2 no_reconstructed_s1=0 valid_timing=2 "
+        "invalid_timing=0 entries=2 invalid_metric=0 underflow=0 overflow=1 "
+        "normalization_denominator=2") != std::string::npos);
     CHECK(fs::file_size(plotPath("S234_timingQuality_legacy_s3_residual_mm_no_trkqual_cut_free_rms.pdf")) > 0);
+    for (const std::string family : {"legacy_s3_residual_mm", "weighted_spatial_chi2_ndof"}) {
+        for (const auto& metric : s234TimingQualityMetrics()) {
+            for (const std::string suffix : {"_raw_multipanel", "_unitArea_multipanel",
+                                             "_allSelections_raw", "_allSelections_unitArea"}) {
+                CHECK(fs::file_size(plotPath("S234_timingQuality_" + family + "_" +
+                                            metric.name + suffix + ".pdf")) > 0);
+            }
+        }
+    }
     slotDiagnostics.clear();
     fs::remove_all(directory);
 }
@@ -214,7 +286,10 @@ int main()
     initializeThresholds();
     auto records = population();
     testSelectionsAndPartitions(records);
-    testOutputs(records);
+    testInvalidMetrics();
+    testOutputs(records, false);
+    records = population();
+    testOutputs(records, true);
     if (failures) return 1;
     std::cout << "All S234 timing-quality checks passed\n";
 }
