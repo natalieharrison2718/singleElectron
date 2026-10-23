@@ -35,7 +35,7 @@ int main(int argc, char* argv[])
   int crvCuts_index = -1;
 
   float p_min = 85.;
-  float p_max = 1000.;
+  float p_max = 1000;
   
     // identify CRV timing cut algorithm                                                     
   std::string sectorDepdtCut = "sector";
@@ -104,6 +104,7 @@ int main(int argc, char* argv[])
   TTreeReaderValue<int> my_event_num(myReader,"event_num");
   TTreeReaderValue<int> my_event_subrun(myReader,"event_subrun");
   TTreeReaderValue<std::vector<mu2e::CrvHitInfoReco>> my_crvcoincs(myReader,"crvcoincs_reco");
+  TTreeReaderValue<std::vector<mu2e::CrvHitInfoMC>> my_crvcoincsmc(myReader,"crvcoincs_mc");
   //TTreeReaderValue<int> my_crv_pass(myReader,"crv_pass");
   TTreeReaderValue<int> my_sector_number(myReader,"sector_number");
  
@@ -256,6 +257,7 @@ int main(int argc, char* argv[])
     int event_num = *my_event_num;
     int event_subrun = *my_event_subrun;
     std::vector<mu2e::CrvHitInfoReco> crvcoincs = *my_crvcoincs;
+    std::vector<mu2e::CrvHitInfoMC> crvcoincsmc = *my_crvcoincsmc;
     //int crv_pass = *my_crv_pass;
     int sector_number = *my_sector_number;
     
@@ -283,15 +285,18 @@ int main(int argc, char* argv[])
           passCoincCuts = true;
 	  //          passTimeCuts = coinc_pass_crv_start_end_time_cut(crvcoinc);
 
+	  
 	  passTimeCuts = true;
+
 	  for (int i = 0; i < crvcoincs.size(); i++)
 	    {
-	      if (crvcoincs.at(i).timeStart > cutoff)
+	      if (crvcoincs.at(i).timeStart >= cutoff)
 		{
 		  passTimeCuts = false;
 		}
 	    }
 	  
+	  //passTimeCuts = coinc_pass_crv_start_end_time_cut(crvcoinc);
 
 	}
       else if (crvCuts_index == 3)
@@ -460,7 +465,7 @@ int main(int argc, char* argv[])
 
 		if (crvTimeAlgo_index == 1)
 		  {
-		    passCRV =  pass_sector_crv_time_cut(crvcoincs, trkfit_time);
+		    passCRV =  pass_sector_crv_time_cut(crvcoincs, crvcoincsmc, trkfit_time);
 		  }
 		else
 		  {
@@ -486,190 +491,7 @@ int main(int argc, char* argv[])
 		      }
 		  }
 			
-
-
-			/*
-
-		if (crvcoinc.sectorType == 3)
-		   {
-		     if (crvcoinc.angle < 0)
-		       {
-			 if (crvcoinc.pos.Z() < -5727.1)
-			   {
-			     if (min_dT > 15 && min_dT < 96)
-			       {
-				 passCRV = false;
-				 
-			       }
-			   }
-			 else if (crvcoinc.pos.Z() >= - 5727.1 && crvcoinc.pos.Z() < 1500)
-			   {
-			     if (min_dT > 6 && min_dT < 133)
-			       {
-				 passCRV = false;
-			       }
-			   }
-			 else if (crvcoinc.pos.Z() > 1500)
-			   {
-			     if(min_dT > 6 && min_dT < 196)
-			       {
-				 passCRV = false;
-			       }
-			   }
-		       }
-		     
-		     else
-		       {
-			 if (crvcoinc.pos.Z() < -5727.1)
-			   {
-			     if (min_dT > 22 && min_dT < 70)
-			       {
-				 passCRV = false;
-			       }
-			   }
-			 else if (crvcoinc.pos.Z() >= - 5727.1 && crvcoinc.pos.Z() < 1500)
-			   {
-			     if (min_dT > 8 && min_dT < 134)
-			       {
-				 passCRV = false;
-			       }
-			   }
-			 else if (crvcoinc.pos.Z() > 1500)
-			   {
-			     if (min_dT > 6 && min_dT < 220)
-			       {
-				 passCRV = false;
-			       }
-			   }
-			 
-		       }
-		     
-		   }
-		 else if (crvcoinc.sectorType == 1)
-		   {
-		     if (crvcoinc.angle > 0)
-		       {
-			 if (crvcoinc.pos.Z() < -6300)
-			   {
-			     if (min_dT > 20 && min_dT < 94)
-			       {
-				 passCRV = false;
-			       }
-			   }
-			 else if (crvcoinc.pos.Z() > -6300 && crvcoinc.pos.Z() < 1500)
-			   {
-			     if (min_dT > 5 && min_dT < 110)
-			       {
-				 passCRV = false;
-			       }
-			   }
-			 else if (crvcoinc.pos.Z() > 1500)
-			   {
-			     if (min_dT > 5 && min_dT < 150)
-			       {
-				 passCRV = false;
-			       }
-			   }
-		       }
-		     
-		     else
-		       {
-			 if (crvcoinc.pos.Z() < -6300)
-			   {
-			     if (min_dT > 14 && min_dT < 90)
-			       {
-				 passCRV = false;
-			       }
-			   }
-			 else if (crvcoinc.pos.Z() >= -6300 && crvcoinc.pos.Z() < 1500)
-			   {
-			     if (min_dT > -5 && min_dT < 131)
-			       {
-				 passCRV = false;
-			       }
-			   }
-			 else if (crvcoinc.pos.Z() >= 1500)
-			   {
-			     if (min_dT > -5 && min_dT < 150)
-			       {
-				 passCRV = false;
-			       }
-			   }
-			 
-		       }
-		   }
-		 else if (crvcoinc.sectorType == 2)
-		   if (crvcoinc.angle < 0)
-		     {
-		       if (crvcoinc.pos.Z() < -6300)
-			 {
-			   if (min_dT > 20 && min_dT < 75)
-			     {
-			       passCRV = false;
-			     }
-			 }
-		       
-		       
-		       else if (crvcoinc.pos.Z() >= -6300 && crvcoinc.pos.Z() < 1500)
-			 {
-			   if (min_dT > 8 && min_dT < 110)
-			     {
-			       passCRV = false;
-			     }
-			 }
-		       else if (crvcoinc.pos.Z() > 1500)
-			 {
-			   if (min_dT > 8 && min_dT < 146)
-			     {
-			       passCRV = false;
-			     }
-			 }
-		     }
-
-		 else
-		   {
-		     if (crvcoinc.pos.Z() < -6300)
-		       {
-			 if (min_dT > 35 && min_dT < 65)
-			   {
-			     passCRV = false;
-			   }
-		       }
-		     else
-		       {
-			 if (min_dT > 18 && min_dT < 122)
-			   {
-			     passCRV = false;
-			   }
-		       }
-		   }
-		 
-		 else if (crvcoinc.sectorType ==4 || crvcoinc.sectorType == 5)
-		   {
-		     if (crvcoinc.angle > 0)
-		       {
-			 if (min_dT > 5 && min_dT < 90)
-			   {
-			     passCRV = false;
-			   }
-		       }
-		     else
-		       {
-			 if (min_dT > -5 && min_dT < 122)
-			   {
-			     passCRV = false;
-			   }
-		       }
-		   }
-		 else if (crvcoinc.sectorType > 5)
-		   {
-		     if (min_dT > -5 && min_dT < 150)
-		       {
-			 passCRV = false;
-		       }
-		   }
-		*/
-
+		
 		std::map<std::array<float, 4>, std::array<float, 4>> PEsInSides = find_PEsPerLayer(crvcoinc);
 
 		// Get the single entry via the first iterator
@@ -681,9 +503,6 @@ int main(int argc, char* argv[])
 		std::sort(PEsInSide0.begin(), PEsInSide0.end());
 		std::sort(PEsInSide1.begin(), PEsInSide1.end());
 
-		
-		
-		
 		float z = crvcoinc.pos.Z();
 		float y = crvcoinc.pos.Y();
 		float x = crvcoinc.pos.X();
@@ -695,41 +514,41 @@ int main(int argc, char* argv[])
                     {
                       coincSectorType.push_back(1);
 	    
-	    
+		      hasCoinc = true;
 		      if (crvcoinc.sectorType == 1 && x > SectorBoundary::S0_xmin() && x < SectorBoundary::S0_xmax() && y > SectorBoundary::S0_ymin() && y < SectorBoundary::S0_ymax() && z > SectorBoundary::S0_zmin() && z < SectorBoundary::S0_zmax())
 			{
 			  hasCoinc_w_R1 = true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		      if (crvcoinc.sectorType == 1 && x > SectorBoundary::S1_xmin() && x < SectorBoundary::S1_xmax() && y > SectorBoundary::S1_ymin() && y < SectorBoundary::S1_ymax() && z > SectorBoundary::S1_zmin() && z < SectorBoundary::S1_zmax())
 			{
 			  hasCoinc_w_R2 = true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		      if (crvcoinc.sectorType == 1 && x > SectorBoundary::S2_xmin() && x < SectorBoundary::S2_xmax() && y > SectorBoundary::S2_ymin() && y < SectorBoundary::S2_ymax() && z > SectorBoundary::S2_zmin() && z < SectorBoundary::S2_zmax())
 			{
 			  hasCoinc_w_R3	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		      if (crvcoinc.sectorType == 1 && x > SectorBoundary::S3_xmin() && x < SectorBoundary::S3_xmax() && y > SectorBoundary::S3_ymin() && y < SectorBoundary::S3_ymax() && z > SectorBoundary::S3_zmin() && z < SectorBoundary::S3_zmax())
 			{
 			  hasCoinc_w_R4	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		      if (crvcoinc.sectorType == 1 && x > SectorBoundary::S4_xmin() && x < SectorBoundary::S4_xmax() && y > SectorBoundary::S4_ymin() && y < SectorBoundary::S4_ymax() && z > SectorBoundary::S4_zmin() && z < SectorBoundary::S4_zmax())
 			{
 			  hasCoinc_w_R5	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		      if (crvcoinc.sectorType == 1 && x > SectorBoundary::S5_xmin() && x < SectorBoundary::S5_xmax() && y > SectorBoundary::S5_ymin() && y < SectorBoundary::S5_ymax() && z > SectorBoundary::S5_zmin() && z < SectorBoundary::S5_zmax())
 			{
 			  hasCoinc_w_R6	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		    }
@@ -739,36 +558,43 @@ int main(int argc, char* argv[])
                 {
 		  if ((PEsInSide0[1] > threshold || PEsInSide1[1] > threshold))
                     {
+		      hasCoinc = true;
                       coincSectorType.push_back(2);
 		      if (crvcoinc.sectorType == 2 && x > SectorBoundary::S6_xmin() && x < SectorBoundary::S6_xmax() && y > SectorBoundary::S6_ymin() && y < SectorBoundary::S6_ymax() && z > SectorBoundary::S6_zmin() && z < SectorBoundary::S6_zmax())
 			{
 			  hasCoinc_w_L1	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		      if (crvcoinc.sectorType == 2 && x > SectorBoundary::S7_xmin() && x < SectorBoundary::S7_xmax() && y > SectorBoundary::S7_ymin() && y < SectorBoundary::S7_ymax() && z > SectorBoundary::S7_zmin() && z < SectorBoundary::S7_zmax())
 			{
 			  hasCoinc_w_L2	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		      if (crvcoinc.sectorType == 2 && x > SectorBoundary::S8_xmin() && x < SectorBoundary::S8_xmax() && y > SectorBoundary::S8_ymin() && y < SectorBoundary::S8_ymax() && z > SectorBoundary::S8_zmin() && z < SectorBoundary::S8_zmax())
 			{
 			  hasCoinc_w_L3	= true;
-			  hasCoinc = true;
+			  // hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		    }
 		}
 	     else if (crvcoinc.sectorType == 3)
                 {
+		  if ((PEsInSide0[0] > threshold || PEsInSide1[0] > threshold))
+                        {
+			  hasCoinc = true;
+			}
+		  
+		  
 		  if (x > SectorBoundary::S9_xmin() && x < SectorBoundary::S9_xmax() && y > SectorBoundary::S9_ymin() && y < SectorBoundary::S9_ymax() && z > SectorBoundary::S9_zmin() && z < SectorBoundary::S9_zmax())
 		    {
 		      if ((PEsInSide0[0] > threshold || PEsInSide1[0] > threshold))
                         {
 		      
 			  hasCoinc_w_T1	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			  coincSectorType.push_back(3);
 			}
@@ -777,29 +603,30 @@ int main(int argc, char* argv[])
 		    {
 		      if ((PEsInSide0[1] > threshold || PEsInSide1[1] > threshold))
                         {
+			  hasCoinc = true;
 			  coincSectorType.push_back(3);
 			  if (crvcoinc.sectorType == 3 && x > SectorBoundary::S10_xmin() && x < SectorBoundary::S10_xmax() && y > SectorBoundary::S10_ymin() && y < SectorBoundary::S10_ymax() && z > SectorBoundary::S10_zmin() && z < SectorBoundary::S10_zmax())
 			    {
 			      hasCoinc_w_T2	= true;
-			      hasCoinc = true;
+			      //hasCoinc = true;
 			      total_coincidence_pass++;
 			    }
 			  if (crvcoinc.sectorType == 3 && x > SectorBoundary::S11_xmin() && x < SectorBoundary::S11_xmax() && y > SectorBoundary::S11_ymin() && y < SectorBoundary::S11_ymax() && z > SectorBoundary::S11_zmin() && z < SectorBoundary::S11_zmax())
 			    {
 			      hasCoinc_w_T3	= true;
-			      hasCoinc = true;
+			      //hasCoinc = true;
 			      total_coincidence_pass++;
 			    }
 			  if (crvcoinc.sectorType == 3 && x > SectorBoundary::S12_xmin() && x < SectorBoundary::S12_xmax() && y > SectorBoundary::S12_ymin() && y < SectorBoundary::S12_ymax() && z > SectorBoundary::S12_zmin() && z < SectorBoundary::S12_zmax())
 			    {
 			      hasCoinc_w_T4	= true;
-			      hasCoinc = true;
+			      //hasCoinc = true;
 			      total_coincidence_pass++;
 			    }
 			  if (crvcoinc.sectorType == 3 && x > SectorBoundary::S13_xmin() && x < SectorBoundary::S13_xmax() && y > SectorBoundary::S13_ymin() && y < SectorBoundary::S13_ymax() && z > SectorBoundary::S13_zmin() && z < SectorBoundary::S13_zmax())
 			    {
 			      total_coincidence_pass++;
-			      hasCoinc = true;
+			      //hasCoinc = true;
 			      hasCoinc_w_T5	= true;
 			    }
 			}
@@ -811,17 +638,17 @@ int main(int argc, char* argv[])
 		  if ((PEsInSide0[0] > threshold || PEsInSide1[0] > threshold))
                     {
                       coincSectorType.push_back(4);
-		      
+		      hasCoinc = true;
 		      if (crvcoinc.sectorType == 4 && x > SectorBoundary::S14_xmin() && x < SectorBoundary::S14_xmax() && y > SectorBoundary::S14_ymin() && y < SectorBoundary::S14_ymax() && z > SectorBoundary::S14_zmin() && z < SectorBoundary::S14_zmax())
 			{
 			  hasCoinc_w_E1	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		      if (crvcoinc.sectorType == 4 && x > SectorBoundary::S15_xmin() && x < SectorBoundary::S15_xmax() && y > SectorBoundary::S15_ymin() && y < SectorBoundary::S15_ymax() && z > SectorBoundary::S15_zmin() && z < SectorBoundary::S15_zmax())
 			{
 			  hasCoinc_w_E2	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		    }
@@ -834,12 +661,12 @@ int main(int argc, char* argv[])
                   if ((PEsInSide0[0] > threshold || PEsInSide1[0] > threshold))
                     {
 		      coincSectorType.push_back(5);
-		 
+		      hasCoinc = true;
 	    
 		      if (crvcoinc.sectorType == 5 && x > SectorBoundary::S16_xmin() && x < SectorBoundary::S16_xmax() && y > SectorBoundary::S16_ymin() && y < SectorBoundary::S16_ymax() && z > SectorBoundary::S16_zmin() && z < SectorBoundary::S16_zmax())
 			{
 			  hasCoinc_w_U1	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		    }
@@ -848,30 +675,30 @@ int main(int argc, char* argv[])
                 {
                   if ((PEsInSide0[0] > threshold || PEsInSide1[0] > threshold))
                     {
-
+		      hasCoinc = true;
                       coincSectorType.push_back(6);
 		      if (crvcoinc.sectorType == 6 && x > SectorBoundary::S17_xmin() && x < SectorBoundary::S17_xmax() && y > SectorBoundary::S17_ymin() && y < SectorBoundary::S17_ymax() && z > SectorBoundary::S17_zmin() && z < SectorBoundary::S17_zmax())
 			{
 			  hasCoinc_w_D1	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		      if (crvcoinc.sectorType == 6 && x > SectorBoundary::S18_xmin() && x < SectorBoundary::S18_xmax() && y > SectorBoundary::S18_ymin() && y < SectorBoundary::S18_ymax() && z > SectorBoundary::S18_zmin() && z < SectorBoundary::S18_zmax())
 			{
 			  hasCoinc_w_D2	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		      if (crvcoinc.sectorType == 6 && x > SectorBoundary::S19_xmin() && x < SectorBoundary::S19_xmax() && y > SectorBoundary::S19_ymin() && y < SectorBoundary::S19_ymax() && z > SectorBoundary::S19_zmin() && z < SectorBoundary::S19_zmax())
 			{
 			  hasCoinc_w_D3	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		      if (crvcoinc.sectorType == 6 && x > SectorBoundary::S20_xmin() && x < SectorBoundary::S20_xmax() && y > SectorBoundary::S20_ymin() && y < SectorBoundary::S20_ymax() && z > SectorBoundary::S20_zmin() && z < SectorBoundary::S20_zmax())
 			{
 			  hasCoinc_w_D4	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		    }
@@ -880,29 +707,30 @@ int main(int argc, char* argv[])
                 {
                   if ((PEsInSide0[1] > threshold || PEsInSide1[1] > threshold))
                     {
+		      hasCoinc = true;
                       coincSectorType.push_back(9);
 		      if (crvcoinc.sectorType == 9 && x > SectorBoundary::S21_xmin() && x < SectorBoundary::S21_xmax() && y > SectorBoundary::S21_ymin() && y < SectorBoundary::S21_ymax() && z > SectorBoundary::S21_zmin() && z < SectorBoundary::S21_zmax())
 			{
 			  hasCoinc_w_C1	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		      if (crvcoinc.sectorType == 9 && x > SectorBoundary::S22_xmin() && x < SectorBoundary::S22_xmax() && y > SectorBoundary::S22_ymin() && y < SectorBoundary::S22_ymax() && z > SectorBoundary::S22_zmin() && z < SectorBoundary::S22_zmax())
 			{
 			  hasCoinc_w_C2	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		      if (crvcoinc.sectorType == 9 && x > SectorBoundary::S23_xmin() && x < SectorBoundary::S23_xmax() && y > SectorBoundary::S23_ymin() && y < SectorBoundary::S23_ymax() && z > SectorBoundary::S23_zmin() && z < SectorBoundary::S23_zmax())
 			{
 			  hasCoinc_w_C3	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		      if (crvcoinc.sectorType == 9 && x > SectorBoundary::S24_xmin() && x < SectorBoundary::S24_xmax() && y > SectorBoundary::S24_ymin() && y < SectorBoundary::S24_ymax() && z > SectorBoundary::S24_zmin() && z < SectorBoundary::S24_zmax())
 			{
 			  hasCoinc_w_C4	= true;
-			  hasCoinc = true;
+			  //hasCoinc = true;
 			  total_coincidence_pass++;
 			}
 		    }
@@ -911,13 +739,13 @@ int main(int argc, char* argv[])
 
 
 
-	    if (passQuality && hasCoinc == true && considerEvent == true && passCRV == false)
+	    if (hasCoinc == true && considerEvent == true && passCRV == false)
 	      {
 		total_nevents_all_no_mom_cut_veto->Fill(threshold);
 	      }
 	    else if ((hasCoinc == false && considerEvent == true) || (passCRV == true && considerEvent == true))
 	      {
-		if (passQuality && hasCoinc == false && considerEvent == true && passCRV == false)
+		if (hasCoinc == false && considerEvent == true && passCRV == false)
 		  {
 		    total_nevents_all_below_thresh->Fill(threshold);
 		  }
