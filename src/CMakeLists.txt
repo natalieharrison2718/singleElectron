@@ -75,6 +75,14 @@ TARGET_SOURCES(truthPDGEventWide_all_2025 PRIVATE truthPDGEventWide_all_2025.cc)
 TARGET_LINK_LIBRARIES(truthPDGEventWide_all_2025 cosmicRate ${ROOT_LIBRARIES} ROOT::ROOTDataFrame)
 TARGET_INCLUDE_DIRECTORIES(truthPDGEventWide_all_2025 PRIVATE ${ROOT_INCLUDE_DIRS})
 
+#efficiencyMTMulti.cc
+ADD_EXECUTABLE(efficiencyMTMulti)
+TARGET_SOURCES(efficiencyMTMulti PRIVATE efficiencyMTMulti.cc)
+TARGET_LINK_LIBRARIES(efficiencyMTMulti cosmicRate ${ROOT_LIBRARIES} ROOT::ROOTDataFrame)
+TARGET_INCLUDE_DIRECTORIES(efficiencyMTMulti PRIVATE ${ROOT_INCLUDE_DIRS})
+
+
+
 #ADD_EXECUTABLE(truthPDGtruthEventWide_all_2025)
 #TARGET_SOURCES(truthPDGtruthEventWide_all_2025 PRIVATE truthPDGtruthEventWide_all_2025.cc)
 #TARGET_LINK_LIBRARIES(truthPDGtruthEventWide_all_2025 cosmicRate ${ROOT_LIBRARIES} ROOT::ROOTDataFrame)
