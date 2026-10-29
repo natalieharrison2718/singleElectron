@@ -55,4 +55,11 @@ If you are not using Spack, ensure required dependencies (ROOT, CLHEP, VDT, nloh
 ./truthPDGEventWide_all_2025 ../trkana_files/MDC2025au_best_v1_1/CeMLeadingLogMix1BB_MDC2025au_best_v1_1.txt CeMLeadingLogMix1BB_MDC2025au_best_v1_1_test.txt selections_cutflow_style_cut75_old none
 ```
 
-will produce a cutflow file in run_dir and a TTree in a root file if you've made a directory called output_dir. 
+will produce a cutflow file in run_dir and a TTree in a root file if you've made a directory called output_dir.
+
+The cutflow is in a file in run_dir called:
+```
+rdf_report_truth_PDG_selections_cutflow_style_cut75_oldCeMLeadingLogMix1BB_MDC2025au_best_v1_1_test.txt
+```
+
+The output tree contains the input tree with all filters applied up to the CRV veto (so no veto applied). You have to apply that yourself with the min_dT information and t0 from the track entrance. 
