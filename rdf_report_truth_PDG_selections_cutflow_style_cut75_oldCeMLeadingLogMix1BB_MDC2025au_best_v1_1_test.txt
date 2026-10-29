@@ -1,0 +1,27 @@
+passConstruction: pass=3830946    all=4141125    -- eff=92.51 % cumulative eff=92.51 %
+pass_goodfit_and_status: pass=3830816    all=3830946    -- eff=100.00 % cumulative eff=92.51 %
+pass_entrance: pass=3830816    all=3830816    -- eff=100.00 % cumulative eff=92.51 %
+pass_is_electron: pass=3816699    all=3830816    -- eff=99.63 % cumulative eff=92.17 %
+pass_is_downstream: pass=3797972    all=3816699    -- eff=99.51 % cumulative eff=91.71 %
+pass_charge: pass=3792615    all=3797972    -- eff=99.86 % cumulative eff=91.58 %
+pass trigger bits: pass=3541563    all=3792615    -- eff=93.38 % cumulative eff=85.52 %
+pass_upstream_veto: pass=3536523    all=3541563    -- eff=99.86 % cumulative eff=85.40 %
+pass_multitrk_veto: pass=3468988    all=3536523    -- eff=98.09 % cumulative eff=83.77 %
+pass_trkpid: pass=3010444    all=3468988    -- eff=86.78 % cumulative eff=72.70 %
+pass_tandip: pass=2179309    all=3010444    -- eff=72.39 % cumulative eff=52.63 %
+pass_st_boundary: pass=2140826    all=2179309    -- eff=98.23 % cumulative eff=51.70 %
+pass_NST  : pass=2092740    all=2140826    -- eff=97.75 % cumulative eff=50.54 %
+pass_NOPA : pass=2092067    all=2092740    -- eff=99.97 % cumulative eff=50.52 %
+pass_TSDA : pass=2090107    all=2092067    -- eff=99.91 % cumulative eff=50.47 %
+pass_trkqual: pass=2022833    all=2090107    -- eff=96.78 % cumulative eff=48.85 %
+pass_nactive: pass=1999666    all=2022833    -- eff=98.85 % cumulative eff=48.29 %
+pass_t0err: pass=1999666    all=1999666    -- eff=100.00 % cumulative eff=48.29 %
+pass_d0   : pass=1999666    all=1999666    -- eff=100.00 % cumulative eff=48.29 %
+pass_maxr : pass=1999666    all=1999666    -- eff=100.00 % cumulative eff=48.29 %
+pass_crv_timing: pass=1997108    all=1999666    -- eff=99.87 % cumulative eff=48.23 %
+pass_ext_sig_mom: pass=1815939    all=1997108    -- eff=90.93 % cumulative eff=43.85 %
+pass_475_t0_1650: pass=1693924    all=1815939    -- eff=93.28 % cumulative eff=40.90 %
+pass_540_t0_1650: pass=1533019    all=1693924    -- eff=90.50 % cumulative eff=37.02 %
+pass_640_t0_1650: pass=1306651    all=1533019    -- eff=85.23 % cumulative eff=31.55 %
+pass_signal_mom: pass=943046     all=1306651    -- eff=72.17 % cumulative eff=22.77 %
+exactly_one_track_after_all_cuts: pass=942994     all=943046     -- eff=99.99 % cumulative eff=22.77 %
