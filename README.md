@@ -51,3 +51,8 @@ If you are not using Spack, ensure required dependencies (ROOT, CLHEP, VDT, nloh
 
 # Documentation for running analysis not completed yet
 
+```
+./truthPDGEventWide_all_2025 ../trkana_files/MDC2025au_best_v1_1/CeMLeadingLogMix1BB_MDC2025au_best_v1_1.txt CeMLeadingLogMix1BB_MDC2025au_best_v1_1_test.txt selections_cutflow_style_cut75_old none
+```
+
+will produce a cutflow file in run_dir and a TTree in a root file if you've made a directory called output_dir. 
