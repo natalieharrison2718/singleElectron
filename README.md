@@ -62,4 +62,8 @@ The cutflow is in a file in run_dir called:
 rdf_report_truth_PDG_selections_cutflow_style_cut75_oldCeMLeadingLogMix1BB_MDC2025au_best_v1_1_test.txt
 ```
 
-The output tree contains the input tree with all filters applied up to the CRV veto (so no veto applied). You have to apply that yourself with the min_dT information and t0 from the track entrance. 
+The output tree contains the input tree with all filters applied up to the CRV veto (so no veto applied). You have to apply that yourself with the min_dT information and t0 from the track entrance.
+
+
+# Cuts
+SU2020b was the standard cutset we used for Run 2, but the new format of cuts is shown in selections_cutflow_style_cut75_old.json, so you will need to adopt the cuts to that format. 
