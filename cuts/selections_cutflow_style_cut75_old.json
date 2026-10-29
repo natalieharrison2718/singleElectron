@@ -1,5 +1,5 @@
 {
-  "selection": "selections_cutflow_style_cut75",
+  "selection": "selections_cutflow_style_cut75_old",
   "in_tree": "EventNtuple/ntuple",
   "out_tree": "outTree",
 
