@@ -3,6 +3,12 @@
 
   Event-level RDataFrame analysis pipeline.
 
+  EventWide2025 is constructed by the analysis executable with an input
+  RDataFrame node, a track type, and a selection name. The selection name
+  selects ../cuts/<selection>.json relative to the process working directory.
+  The public nodes declared in EventWide2025.hh let callers choose a cutflow
+  endpoint or the final flattened analysis columns.
+
   Pipeline:
     1. Build all valid front/PFront candidates with makeTrackEvent().
     2. Keep one canonical std::vector<TrackEvent>.
@@ -47,6 +53,8 @@ using TrackVector = std::vector<Track>;
 using TrackIndices = mu2e::TrackEventIndices;
 using TrackPredicate = std::function<bool(const Track&)>;
 
+// Map the variable names accepted by trk_cuts entries to TrackEvent values.
+// Keep this list in sync with the JSON cut configurations.
 float getTrackCutVariable(
     const Track& track,
     const std::string& variable)
@@ -118,6 +126,7 @@ float getTrackCutVariable(
     throw std::runtime_error("Unknown TrackEvent cut variable '" + variable + "'");
 }
 
+// Apply one of the scalar comparison operators supported by trk_cuts.
 bool compareCutValues(
     float lhs,
     const std::string& op,
@@ -132,6 +141,9 @@ bool compareCutValues(
     throw std::runtime_error("Unsupported track cut operator '" + op + "'");
 }
 
+// Convert one JSON track-cut specification into a predicate evaluated per
+// candidate. A cut may use a literal or configured cut name; "between" uses
+// strict bounds, and raw C++ expressions are intentionally unsupported here.
 TrackPredicate buildJsonPredicate(
     const std::string& cutName,
     const json& spec,
@@ -214,6 +226,8 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
     gErrorIgnoreLevel = kError;
     df_root = rootdf;
 
+    // Sentinel values preserve the historical built-in cut behavior when a
+    // selection file omits a setting. Several negative values mean "disabled".
     float nactive_cut = -1.0f;
     float demfit_t0_min_cut = -999.0f;
     float demfit_t0_max_cut = -999.0f;
@@ -239,6 +253,9 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
     std::unordered_map<std::string, json> trk_cut_specs;
     std::vector<std::string> trk_cut_order = {"trkqual", "trkpid_score", "nactive", "t0err", "NST", "st_boundary", "NOPA", "TSDA","trkfit_time", "lh_tandip", "lh_d0", "lh_maxr"};
 
+    // Cut files are resolved from the caller's working directory, not from
+    // this source file's location. Files may contain a selection-named object
+    // or define the settings directly at the top level.
     const std::string jsonName = "../cuts/" + selection + ".json";
     std::ifstream input(jsonName);
 
@@ -272,6 +289,8 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
             d0_cut = config.value("cut_d0", d0_cut);
             coincidence_cut = config.value("cut_coincidence", coincidence_cut);
 
+            // JSON predicates override built-in predicates by cut name;
+            // trk_cut_order controls their evaluation order and Report labels.
             if (config.contains("trk_cuts") && config["trk_cuts"].is_object()) {
                 for (auto it = config["trk_cuts"].begin(); it != config["trk_cuts"].end(); ++it) {
                     if (!it.value().is_object()) {
@@ -302,6 +321,8 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
     if (track_Type == "electron") requestedTrackPid = 11;
     else if (track_Type == "muon") requestedTrackPid = 13;
 
+    // Expose the loaded settings as constant columns so downstream RDataFrame
+    // expressions can use the same configured values.
     df_cuts = std::make_shared<ROOT::RDF::RNode>(( *df_root )
         .Define("nactive_cut", [nactive_cut]{ return nactive_cut; })
         .Define("demfit_t0_min_cut", [demfit_t0_min_cut]{ return demfit_t0_min_cut; })
@@ -327,6 +348,8 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         .Define("coincidence_cut", [coincidence_cut]{ return coincidence_cut; }));
 
 
+    // This raw-branch sanity node is available to callers, while df_event
+    // independently builds the richer TrackEvent candidate collection.
     df_has_track =
     std::make_shared<ROOT::RDF::RNode>(
         (*df_cuts)
@@ -337,6 +360,9 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
                 {"trk.status"},
                 {"has_raw_track"}));
     
+    // Build candidates once per event. Subsequent cuts carry indices into this
+    // vector, avoiding repeated TrackEvent copies while retaining cutflow rows.
+    // makeTrackEvent builds a vector of valid per-track TrackEvent records for one event, combining reconstructed and Monte Carlo data while skipping candidates with missing or invalid inputs.
     df_event = std::make_shared<ROOT::RDF::RNode>(( *df_cuts )
         .Define("w", []{ return 1.0f; })
         .Define("event_number", [](int event){ return event; }, {"event"})
@@ -385,6 +411,10 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         .Define("tracksEvent_indices", [](const TrackVector& tracks){ return make_track_event_indices(tracks); }, {"tracksEvent"})
         .Filter([](const TrackVector& tracks){ return !tracks.empty(); }, {"tracksEvent"}, {"passConstruction"}));
 
+    // Fixed event/track preselection. Each stage filters the surviving index
+    // list and adds a named Filter so RDataFrame::Report() shows the cutflow.
+
+    // requires track have a good fit status
     df_pass_goodfit_status = std::make_shared<ROOT::RDF::RNode>(( *df_event )
         .Define("tracksEvent_pass_goodfit_status", [](const TrackVector& allTracks, const TrackIndices& indices) {
             return filter_track_event_indices(allTracks, indices, [](const Track& t) {
@@ -393,30 +423,36 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         }, {"tracksEvent", "tracksEvent_indices"})
         .Filter([](const TrackIndices& indices){ return !indices.empty(); }, {"tracksEvent_pass_goodfit_status"}, {"pass_goodfit_and_status"}));
 
+    // requires track fit passes through the entrance of the tracker
     df_pass_entrance = std::make_shared<ROOT::RDF::RNode>(( *df_pass_goodfit_status )
         .Define("tracksEvent_pass_entrance", [](const TrackVector& allTracks, const TrackIndices& indices) {
             return filter_track_event_indices(allTracks, indices, [](const Track& t){ return t.get_pass_entrance() > 0; });
         }, {"tracksEvent", "tracksEvent_pass_goodfit_status"})
         .Filter([](const TrackIndices& indices){ return !indices.empty(); }, {"tracksEvent_pass_entrance"}, {"pass_entrance"}));
 
+    // requires the track fit hypothesis is an e-, this can be changed for e+ or another analysis
     df_is_electron = std::make_shared<ROOT::RDF::RNode>(( *df_pass_entrance )
         .Define("tracksEvent_is_electron", [](const TrackVector& allTracks, const TrackIndices& indices) {
             return filter_track_event_indices(allTracks, indices, [](const Track& t){ return std::abs(t.get_track_pdg()) == 11; });
         }, {"tracksEvent", "tracksEvent_pass_entrance"})
         .Filter([](const TrackIndices& indices){ return !indices.empty(); }, {"tracksEvent_is_electron"}, {"pass_is_electron"}));
 
+    //  It keeps only candidates with get_upstream() == 0, set when the front-segment momentum has pz > 0; pz <= 0 candidates fail (negative is upstream, zero is unknown). The event is retained only if at least one candidate remains.
+    // df_pass_downstream uses the direction flag derived from the front segment’s pz only; it doesn’t inspect the middle or exit segment momentum for this criterion.
     df_pass_downstream = std::make_shared<ROOT::RDF::RNode>(( *df_is_electron )
         .Define("tracksEvent_pass_downstream", [](const TrackVector& allTracks, const TrackIndices& indices) {
             return filter_track_event_indices(allTracks, indices, [](const Track& t){ return t.get_upstream() == 0; });
         }, {"tracksEvent", "tracksEvent_is_electron"})
         .Filter([](const TrackIndices& indices){ return !indices.empty(); }, {"tracksEvent_pass_downstream"}, {"pass_is_downstream"}));
 
+    //  the prior node requires an electron (|PDG| == 11), this selects negatively charged electrons; the event continues only if at least one candidate remains.
     df_pass_charge = std::make_shared<ROOT::RDF::RNode>(( *df_pass_downstream )
         .Define("tracksEvent_pass_charge", [](const TrackVector& allTracks, const TrackIndices& indices) {
             return filter_track_event_indices(allTracks, indices, [](const Track& t){ return t.get_charge() < 0; });
         }, {"tracksEvent", "tracksEvent_pass_downstream"})
         .Filter([](const TrackIndices& indices){ return !indices.empty(); }, {"tracksEvent_pass_charge"}, {"pass_charge"}));
 
+    // trig_cpr_TrkDe_80m70p and trig_apr_TrkDe_80m70p are trigger bits indicating if the trigger was passed or not. cpt and apr indicate the algorithm used and De indicates this was for Downstream e-. 80 MeV/c was the threshold used for the muon and 70 MeV/c was used for p (?). The requirement is an OR of the two triggers. 
     df_pass_trigger_bits = std::make_shared<ROOT::RDF::RNode>(
 							      (*df_pass_charge)
 							      .Filter(
@@ -428,12 +464,18 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
 								      )
 							      );
 
+    // The upstream veto is track-level. In Defines.cc, compute_upstream_veto_per_track marks a downstream target track as vetoed if it finds a different good-quality, upstream-going track with a valid front-segment time such that:
+    // target front time - upstream partner front time is between 40 and 110 ns, inclusive.
+    // Direction comes from front-segment pz (positive = downstream, negative = upstream). The veto is computed across all tracks in the event; the upstream partner doesn’t have to pass the later electron/charge selections. df_pass_upstream_veto keeps the charge-selected candidates whose veto flag is positive, and drops the event if none remain. If the event lacks complete track-status/good-fit inputs, the helper currently defaults all candidates to passing.
     df_pass_upstream_veto = std::make_shared<ROOT::RDF::RNode>(( *df_pass_trigger_bits )
         .Define("tracksEvent_pass_upstream_veto", [](const TrackVector& allTracks, const TrackIndices& indices) {
             return filter_track_event_indices(allTracks, indices, [](const Track& t){ return t.get_upstream_veto() > 0; });
         }, {"tracksEvent", "tracksEvent_pass_charge"})
         .Filter([](const TrackIndices& indices){ return !indices.empty(); }, {"tracksEvent_pass_upstream_veto"}, {"pass_upstream_veto"}));
 
+
+    // The multitrack veto is computed per candidate in compute_no_multi_trk_veto_per_track. In this pipeline it’s enabled with a 150 ns threshold. A candidate is vetoed if there is another track in the same event that is a good-fit, downstream electron with a valid front-segment time, and the absolute time difference between their front segments is 150 ns or less. The partner search includes all tracks in the event, not just candidates that reached the veto node.
+    //df_pass_multitrk_veto then keeps the candidates that pass the upstream-veto node and have this multitrack-veto flag set. An event is dropped if no candidates remain.
     df_pass_multitrk_veto = std::make_shared<ROOT::RDF::RNode>(( *df_pass_upstream_veto )
         .Define("tracksEvent_pass_multitrk_veto", [](const TrackVector& allTracks, const TrackIndices& indices) {
             return filter_track_event_indices(allTracks, indices, [](const Track& t){ return t.get_no_multi_trk_veto() == 1; });
@@ -441,6 +483,8 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         .Filter([](const TrackIndices& indices){ return !indices.empty(); }, {"tracksEvent_pass_multitrk_veto"}, {"pass_multitrk_veto"}));
 
 
+  // Resolve named JSON operands (for example "trkqual_cut") against the same
+  // values defined as columns above.
   const std::unordered_map<std::string, float> configuredCuts = {
         {"nactive_cut", nactive_cut}, {"demfit_t0_min_cut", demfit_t0_min_cut}, {"demfit_t0_max_cut", demfit_t0_max_cut},
         {"tandip_min_cut", tandip_min_cut}, {"tandip_max_cut", tandip_max_cut}, {"trkqual_cut", trkqual_cut},
@@ -451,6 +495,8 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         {"d0_cut", d0_cut}, {"coincidence_cut", coincidence_cut}
     };
 
+  // makeDefaultPredicate(cutName) returns the built-in test function for a named track cut, using the thresholds loaded from the selection’s JSON file. The cut loop uses it only when that cut name has no custom entry in trk_cuts; otherwise, it builds the predicate from the JSON specification.
+  // The defaults include lower bounds for track quality, PID score, active hits, and NST; upper bounds for t0err; and configured ranges for fit time, loop-helix tandip, d0, and maxr. NOPA and TSDA compare against configured values unless their cut is disabled by a negative sentinel. The predicate is applied to individual TrackEvents, while the surrounding RDataFrame stage carries forward only indices of candidates that pass.
     auto makeDefaultPredicate = [&](const std::string& cutName) -> TrackPredicate {
         if (cutName == "trkqual") return [trkqual_cut](const Track& t){ return t.get_trkqual() > trkqual_cut; };
         if (cutName == "trkpid_score") return [trkpid_cut](const Track& t){ return t.get_trkpid_score() > trkpid_cut; };
@@ -478,15 +524,29 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         throw std::runtime_error("Unknown default cut: " + cutName);
     };
 
+
+    // makeTrackPredicate(cutName) selects how a named configurable cut is implemented: it returns a predicate built from the cut’s JSON entry in trk_cuts when one exists, otherwise it falls back to makeDefaultPredicate(cutName). The returned function tests one TrackEvent; the cut loop applies it to the current surviving candidates.
     auto makeTrackPredicate = [&](const std::string& cutName) -> TrackPredicate {
         const auto it = trk_cut_specs.find(cutName);
         if (it != trk_cut_specs.end()) return buildJsonPredicate(cutName, it->second, configuredCuts);
         return makeDefaultPredicate(cutName);
     };
 
+    // Apply configurable candidate-level cuts in configured order. Each node
+    // starts from the prior stage's surviving indices, preserving cumulative
+    // selection and a separate Report() entry for every configured cut.
     ROOT::RDF::RNode cutNode = *df_pass_multitrk_veto;
     std::string currentColumn = "tracksEvent_pass_multitrk_veto";
 
+
+
+
+    // This loop builds a sequential cutflow from the names in trk_cut_order. For each cut, it:
+    // 1. Creates an output column name and a cutflow label, using the JSON label if provided.
+    // 2. Gets that cut’s predicate via makeTrackPredicate (JSON-defined if present, otherwise the built-in default).
+    // 3. Defines a new index column containing only the previously surviving tracks that pass the predicate.
+    // 4. Filters out events whose surviving-index list is empty, then makes this new column the input to the next iteration.
+    //The underlying TrackEvent vector stays unchanged; the loop carries forward indices into it. Because the stages are chained, each cut only sees candidates that passed all earlier cuts in the configured order.
     for (const auto& cutName : trk_cut_order) {
         const std::string outColumn = "tracksEvent_pass_" + cutName;
         std::string label = "pass_" + cutName;
@@ -503,14 +563,20 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         currentColumn = outColumn;
     }
 
+    // df_pass_trk_cuts is the RDataFrame node at the end of that configurable-cut loop. It contains only events with at least one candidate remaining after every cut in trk_cut_order, with the surviving candidate indices stored in the last tracksEvent_pass_<cutName> column. Events are also counted through each named filter in Report()’s cutflow. It does not yet apply the CRV timing stage or later fixed momentum/time windows.
     df_pass_trk_cuts = std::make_shared<ROOT::RDF::RNode>(cutNode);
+
+    // this is a part of the track cuts, but it appears at the end so that if there are multiple tracks, we can ID the e-. A filter on only one track present is not yet applied.
     df_pass_trkpid = std::make_shared<ROOT::RDF::RNode>(*df_pass_trk_cuts);
 
+    // Apply the standard CRV timing veto to each candidate; events without
+    // reconstructed CRV coincidences keep their current candidate indices.
     df_pass_crv = std::make_shared<ROOT::RDF::RNode>((*df_pass_trk_cuts).Define("tracksEvent_pass_crv", [](const TrackVector& allTracks, const TrackIndices& indices, const std::vector<mu2e::CrvHitInfoReco>& crvcoincs) {
         if (crvcoincs.empty()) return indices;
         return filter_track_event_indices(allTracks, indices, [&crvcoincs](const Track& t){ return pass_sector_crv_time_cut_standard(crvcoincs, t.get_trkfit_time()); });
     }, {"tracksEvent", currentColumn, "crvcoincs"}).Filter([](const TrackIndices& indices){ return !indices.empty(); }, {"tracksEvent_pass_crv"}, {"pass_crv_timing"}));
 
+    // can ignore this, run with "none". This is if you want to cut on the crvcoinc.timeStart or place quality cuts on things like crvcoinc.PEs or crvcoinc.nHits or crvcoincs.PEs/crvcoinc.nHits, etc. 
     df_pass_trk_cuts_coinc_cuts = std::make_shared<ROOT::RDF::RNode>(*df_pass_crv);
 
     /*
@@ -521,6 +587,8 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
     }, {"tracksEvent_pass_crv", "crvcoincs", "coincidence_cut"}).Filter([](const TrackIndices& indices){ return !indices.empty(); }, {"tracksEvent_pass_crv_start_end_time"}, {"pass_crv_start_end_time"}));
     */
     
+    // These fixed time and momentum windows follow the configurable cuts for
+    // every selection; their strict bounds and order are part of the cutflow.
     ROOT::RDF::RNode finalNode = *df_pass_crv;
     std::string finalColumn = "tracksEvent_pass_crv";
     auto addFinalStage = [&](const std::string& outColumn, const std::string& label, const TrackPredicate& predicate) {
@@ -530,13 +598,16 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         finalColumn = outColumn;
     };
 
-    //    addFinalStage("tracksEvent_pass_wide_momentum", "pass_widest_mom", [](const Track& t){ return t.get_trkfit_mom().R() > 85.0f; });
+    // the first was when we considered a wider range of 85 - 200 MeV/c or 85 + MeV/c
+    //    addFinalStage("tracksEvent_pass_wide_momentum", "pass_widest_mom", [](const Track& t){ return t.get_trkfit_mom().R() > 85.0f; }); 
     addFinalStage("tracksEvent_pass_extended_momentum", "pass_ext_sig_mom", [](const Track& t){ const float p = t.get_trkfit_mom().R(); return p > 100.0f && p < 110.0f; });
     addFinalStage("tracksEvent_pass_t475", "pass_475_t0_1650", [](const Track& t){ return t.get_trkfit_time() > 475.0f && t.get_trkfit_time() < 1650.0f; });
     addFinalStage("tracksEvent_pass_t540", "pass_540_t0_1650", [](const Track& t){ return t.get_trkfit_time() > 540.0f && t.get_trkfit_time() < 1650.0f; });
     addFinalStage("tracksEvent_pass_t640", "pass_640_t0_1650", [](const Track& t){ return t.get_trkfit_time() > 640.0f && t.get_trkfit_time() < 1650.0f; });
     addFinalStage("tracksEvent_pass_signal_momentum", "pass_signal_mom", [](const Track& t){ const float p = t.get_trkfit_mom().R(); return p > 103.34f && p < 104.74f; });
 
+    // Do not impose uniqueness earlier: overlapping candidates remain visible
+    // to the preceding cutflow. Downstream trackEvent0 is safe only afterward.
     finalNode = finalNode.Filter([](const TrackIndices& indices){ return indices.size() == 1; }, {finalColumn}, {"exactly_one_track_after_all_cuts"});
 
     df_pass_one_track = std::make_shared<ROOT::RDF::RNode>(finalNode);
@@ -544,13 +615,14 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
     //df_pass_momR = std::make_shared<ROOT::RDF::RNode>(*df_pass_all_cuts);
     //df_pass_signal_momR = std::make_shared<ROOT::RDF::RNode>(*df_pass_all_cuts);
 
+    // Flatten the unique surviving candidate into scalar/derived columns for
+    // Snapshot and downstream analysis. Ratios use -1 for a missing denominator;
+    // min_dT and absolute_min_dT use -9999 when there are no CRV hits.
     df_var_defn = std::make_shared<ROOT::RDF::RNode>((*df_pass_all_cuts).Define("trackEvent0", [](const TrackVector& tracks, const TrackIndices& indices){ return tracks.at(indices.at(0)); }, {"tracksEvent", finalColumn})
         .Define("trkfit_mom_R", [](Track t){ return t.get_trkfit_mom().R(); }, {"trackEvent0"})
         .Define("trkfit_momerr", [](Track t){ return t.get_trkfit_momerr(); }, {"trackEvent0"})
         .Define("trkfit_time", [](Track t){ return t.get_trkfit_time(); }, {"trackEvent0"})
-        .Define("mc_trkfit_mom_R", [](Track t){ return t.get_mc_trkfit_mom().R(); }, {"trackEvent0"})
-	.Define("mc_trkfit_time", [](Track t){ return t.get_mc_trkfit_time(); }, {"trackEvent0"})   
-	.Define("t0err", [](Track t){ return t.get_t0err(); }, {"trackEvent0"})
+        .Define("t0err", [](Track t){ return t.get_t0err(); }, {"trackEvent0"})
         .Define("nactive", [](Track t){ return t.get_nactive0(); }, {"trackEvent0"})
         .Define("nhits", [](Track t){ return t.get_nhits0(); }, {"trackEvent0"})
         .Define("nnullambig", [](Track t){ return t.get_trk_nnullambig0(); }, {"trackEvent0"})
@@ -618,4 +690,3 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
 						     );
     
 }
-
