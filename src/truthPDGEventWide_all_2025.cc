@@ -66,7 +66,7 @@ int main(int argc, char* argv[])
   dataFrameMap["all"] = nullptr;
   dataFrameMap["all2"] = nullptr;
   
-  std::vector<std::string> branchList = {"trkfit_mom_R","trkfit_time","t0err","nactive","nhits","lh_maxr","lh_d0","lh_tandip","trkquality","fitcon","calo_E","calo_dt","calo_E_over_tracker_p","crvcoincs_reco","crvcoincs_mc","pdg_parent","pdg_child","event_num","event_subrun","sector_number","pdg_parent_mom","plane_pos_x","plane_pos_y","plane_pos_z","plane_primary_x","plane_primary_y","plane_primary_z","trigger_crvcoinc","min_dT","absolute_min_dT","vetoed_coincs_standard","vetoed_coincs_sector","trkpid_score"};
+  std::vector<std::string> branchList = {"mc_trkfit_mom_R","mc_trkfit_time","trkfit_mom_R","trkfit_time","t0err","nactive","nhits","lh_maxr","lh_d0","lh_tandip","trkquality","fitcon","calo_E","calo_dt","calo_E_over_tracker_p","crvcoincs_reco","crvcoincs_mc","pdg_parent","pdg_child","event_num","event_subrun","sector_number","pdg_parent_mom","plane_pos_x","plane_pos_y","plane_pos_z","plane_primary_x","plane_primary_y","plane_primary_z","trigger_crvcoinc","min_dT","absolute_min_dT","vetoed_coincs_standard","vetoed_coincs_sector","trkpid_score"};
 
 
   std::string noCut = "none";

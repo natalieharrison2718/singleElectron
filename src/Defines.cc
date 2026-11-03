@@ -135,18 +135,24 @@ void assignOptionalTrackFields(
 void assignFrontTrackFields(
     mu2e::TrackEvent& output,
     const mu2e::TrkSegInfo& frontSegment,
-    const mu2e::LoopHelixInfo& frontLoopHelix)
+    const mu2e::LoopHelixInfo& frontLoopHelix,
+    const mu2e::SurfaceStepInfo& mcSegment
+			    )
 {
     // Reconstructed momentum, position, and time at the entrance.
     output.set_trk_mom_entrance(frontSegment.mom.R());
     output.set_trkfit_mom(frontSegment.mom);
     output.set_trkfit_pos(frontSegment.pos);
+    output.set_mc_trkfit_mom(mcSegment.mom);
+    output.set_mc_trkfit_pos(mcSegment.pos);
     output.set_trkfit_entrance_x(frontSegment.pos.X());
     output.set_trkfit_entrance_y(frontSegment.pos.Y());
     output.set_trkfit_entrance_z(frontSegment.pos.Z());
     output.set_trkfit_time(frontSegment.time);
     output.set_trkfit_momerr(frontSegment.momerr);
-
+    output.set_mc_trkfit_time(mcSegment.time);
+    //output.set_mc_trkfit_momerr(mcSegment.momerr);
+    
     // Fitted loop-helix parameters.
     output.set_loophelix_maxr(frontLoopHelix.maxr);
     output.set_loophelix_rad(frontLoopHelix.rad);
@@ -296,8 +302,9 @@ bool buildTrackEventCandidate(
     }
 
     const auto frontIndex =
-        static_cast<std::size_t>(trackMetadata.front.index);
+      static_cast<std::size_t>(trackMetadata.front.index);
 
+    
     if (frontIndex >= segments.size() ||
         frontIndex >= loopHelices.size()) {
         return false;
@@ -388,8 +395,13 @@ bool buildTrackEventCandidate(
     output.set_sim_parent_y(parent.pos.Y());
     output.set_sim_parent_z(parent.pos.Z());
 
-    assignFrontTrackFields(output, frontSegment, frontLoopHelix);
 
+    for (const auto& mcSegment : trksegsmc[track]) {
+        if (mcSegment.sid == 0) {
+	  assignFrontTrackFields(output, frontSegment, frontLoopHelix, mcSegment);
+	}
+    }
+    
     assignCenterAndExitFields(
         output,
         segments,

@@ -71,6 +71,8 @@ enum class Var : int {
   TSDA,
   nactive,
   pdg_parent,
+  mc_trkfit_mom_R,
+  mc_truth_valid,
   kCount
 };
 
@@ -93,7 +95,8 @@ static const std::unordered_map<std::string, Var>& var_lookup() {
       {"NOPA", Var::NOPA},
       {"TSDA", Var::TSDA},
       {"nactive", Var::nactive},
-      {"vetoed_count", Var::vetoed_count},
+      {"mc_trkfit_mom_R", Var::mc_trkfit_mom_R},
+      {"mc_truth_valid", Var::mc_truth_valid},
       {"pdg_parent", Var::pdg_parent}};
   return table;
 }
@@ -136,11 +139,13 @@ struct OutputRow {
   int event = 0;
 
   float trkfit_mom_R = 0.0f;
+  float mc_trkfit_mom_R = 0.0f;
   float trkquality = 0.0f;
   float trkpid_score = 0.0f;
   float t0err = 0.0f;
   float lh_tandip = 0.0f;
   float trkfit_time = 0.0f;
+  int mc_truth_valid = 0;
   float min_dT = -9999.0f;
   float absolute_min_dT = -9999.0f;
   float lh_d0 = 0.0f;
@@ -303,6 +308,12 @@ static inline void make_output_row(OutputRow& row,
   const float trkTime = track.get_trkfit_time();
   row.trkfit_time = trkTime;
 
+  const float truthMomentum = track.get_mc_mom_entrance();
+
+  row.mc_trkfit_mom_R = truthMomentum;
+  row.mc_truth_valid =
+    std::isfinite(truthMomentum) && truthMomentum > 0.0f;
+  
   if (has(mask, Var::trkfit_mom_R)) row.trkfit_mom_R = track.get_trkfit_mom().R();
   if (has(mask, Var::trkquality))   row.trkquality = track.get_trkqual();
   if (has(mask, Var::trkpid_score)) row.trkpid_score = track.get_trkpid_score();
@@ -335,23 +346,32 @@ static void create_requested_branches(TTree& tree,
 
   for (const Var v : vars) {
     switch (v) {
-      case Var::trkfit_mom_R:    tree.Branch("trkfit_mom_R", &row.trkfit_mom_R, "trkfit_mom_R/F"); break;
-      case Var::trkquality:      tree.Branch("trkquality", &row.trkquality, "trkquality/F"); break;
-      case Var::trkpid_score:    tree.Branch("trkpid_score", &row.trkpid_score, "trkpid_score/F"); break;
-      case Var::t0err:           tree.Branch("t0err", &row.t0err, "t0err/F"); break;
-      case Var::lh_tandip:       tree.Branch("lh_tandip", &row.lh_tandip, "lh_tandip/F"); break;
-      case Var::trkfit_time:     tree.Branch("trkfit_time", &row.trkfit_time, "trkfit_time/F"); break;
-      case Var::min_dT:          tree.Branch("min_dT", &row.min_dT, "min_dT/F"); break;
-      case Var::absolute_min_dT: tree.Branch("absolute_min_dT", &row.absolute_min_dT, "absolute_min_dT/F"); break;
-      case Var::lh_d0:           tree.Branch("lh_d0", &row.lh_d0, "lh_d0/F"); break;
-      case Var::nhits:           tree.Branch("nhits", &row.nhits, "nhits/I"); break;
-      case Var::NST:             tree.Branch("NST", &row.NST, "NST/I"); break;
-      case Var::st_boundary:     tree.Branch("st_boundary", &row.st_boundary, "st_boundary/I"); break;
-      case Var::NOPA:            tree.Branch("NOPA", &row.NOPA, "NOPA/I"); break;
-      case Var::TSDA:            tree.Branch("TSDA", &row.TSDA, "TSDA/I"); break;
-      case Var::nactive:         tree.Branch("nactive", &row.nactive, "nactive/I"); break;
-      case Var::pdg_parent:      tree.Branch("pdg_parent", &row.pdg_parent, "pdg_parent/I"); break;
-      case Var::kCount:          break;
+    case Var::trkfit_mom_R:    tree.Branch("trkfit_mom_R", &row.trkfit_mom_R, "trkfit_mom_R/F"); break;
+    case Var::mc_trkfit_mom_R: tree.Branch("mc_trkfit_mom_R", &row.mc_trkfit_mom_R, "mc_trkfit_mom_R/F"); break;
+    case Var::trkquality:      tree.Branch("trkquality", &row.trkquality, "trkquality/F"); break;
+    case Var::trkpid_score:    tree.Branch("trkpid_score", &row.trkpid_score, "trkpid_score/F"); break;
+    case Var::t0err:           tree.Branch("t0err", &row.t0err, "t0err/F"); break;
+    case Var::lh_tandip:       tree.Branch("lh_tandip", &row.lh_tandip, "lh_tandip/F"); break;
+    case Var::trkfit_time:     tree.Branch("trkfit_time", &row.trkfit_time, "trkfit_time/F"); break;
+
+    case Var::mc_truth_valid:
+    tree.Branch(
+        "mc_truth_valid",
+        &row.mc_truth_valid,
+        "mc_truth_valid/I");
+    break;
+    
+    case Var::min_dT:          tree.Branch("min_dT", &row.min_dT, "min_dT/F"); break;
+    case Var::absolute_min_dT: tree.Branch("absolute_min_dT", &row.absolute_min_dT, "absolute_min_dT/F"); break;
+    case Var::lh_d0:           tree.Branch("lh_d0", &row.lh_d0, "lh_d0/F"); break;
+    case Var::nhits:           tree.Branch("nhits", &row.nhits, "nhits/I"); break;
+    case Var::NST:             tree.Branch("NST", &row.NST, "NST/I"); break;
+    case Var::st_boundary:     tree.Branch("st_boundary", &row.st_boundary, "st_boundary/I"); break;
+    case Var::NOPA:            tree.Branch("NOPA", &row.NOPA, "NOPA/I"); break;
+    case Var::TSDA:            tree.Branch("TSDA", &row.TSDA, "TSDA/I"); break;
+    case Var::nactive:         tree.Branch("nactive", &row.nactive, "nactive/I"); break;
+    case Var::pdg_parent:      tree.Branch("pdg_parent", &row.pdg_parent, "pdg_parent/I"); break;
+    case Var::kCount:          break;
     }
   }
 }
@@ -463,7 +483,7 @@ static void run_one(const Job& job,
           make_output_row(rows.back(), mask, run, subrun, event,
                           track, crvHits, NST, NOPA, TSDA);
 
-	  cutflow.nTracksWritten;
+	  ++cutflow.nTracksWritten;
 	  
 	}
       },

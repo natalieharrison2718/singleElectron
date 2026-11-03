@@ -105,6 +105,20 @@ public:
   void set_trkfit_momerr(float value) { m_trkfit_momerr = value; }       // Momentum uncertainty
   float get_trkfit_momerr() const { return m_trkfit_momerr; }
 
+  void set_mc_trkfit_mom(XYZVectorF value) { m_mc_trkfit_mom = value; }        // Fitted mc momentum vector 
+  XYZVectorF get_mc_trkfit_mom() const { return m_mc_trkfit_mom; }
+
+  void set_mc_trkfit_pos(XYZVectorF value) { m_mc_trkfit_pos = value; }        // Fitted mc_position vector      
+  XYZVectorF get_mc_trkfit_pos() const { return m_mc_trkfit_pos; }
+
+  void set_mc_trkfit_time(float value) { m_mc_trkfit_time = value; }           // Fitted mc_time                 
+  float get_mc_trkfit_time() const { return m_mc_trkfit_time; }
+
+  void set_mc_trkfit_momerr(float value) { m_mc_trkfit_momerr = value; }       // Momentum mc uncertainty       
+  float get_mc_trkfit_momerr() const { return m_mc_trkfit_momerr; }
+
+
+  
   //======================================================================
   // Loop-helix parameterization
   //======================================================================
@@ -359,7 +373,11 @@ private:
   XYZVectorF m_trkfit_pos = XYZVectorF();
   float      m_trkfit_time = -999.f;
   float      m_trkfit_momerr = -999.f;
-
+  XYZVectorF m_mc_trkfit_mom = XYZVectorF();
+  XYZVectorF m_mc_trkfit_pos = XYZVectorF();
+  float      m_mc_trkfit_time = -999.f;
+  float      m_mc_trkfit_momerr = -999.f;
+  
   // Loop-helix parameterization
   float m_loophelix_maxr = -999.f;
   float m_loophelix_rad = -999.f;
