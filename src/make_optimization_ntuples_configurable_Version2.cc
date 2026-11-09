@@ -395,7 +395,7 @@ static void run_one(const Job& job,
   ROOT::RDataFrame dataframe(chain);
   auto rootNode = std::make_shared<ROOT::RDF::RNode>(dataframe);
 
-  EventWide2025 eventWide(rootNode, job.trackType, job.selection);
+  EventWide2025 eventWide(rootNode, job.trackType, job.selection, true);
 
       auto c_df_event               = eventWide.df_event->Count();
   auto c_goodfit_status         = eventWide.df_pass_goodfit_status->Count();

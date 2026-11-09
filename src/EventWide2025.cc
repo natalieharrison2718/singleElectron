@@ -31,6 +31,7 @@
 #include <functional>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -222,9 +223,20 @@ TrackPredicate buildJsonPredicate(
 
 } // namespace
 
-EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::string track_Type, std::string selection) {
+EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::string track_Type, std::string selection, bool hasTriggerBits) {
     gErrorIgnoreLevel = kError;
     df_root = rootdf;
+    const bool hasTrackPid = df_root->HasColumn("trkpid.result");
+    if (!hasTrackPid && !df_root->HasColumn("trkmcsim")) {
+        throw std::runtime_error(
+            "Input lacks both trkpid.result and trkmcsim: truth PID fallback is unavailable");
+    }
+    if (!hasTrackPid) {
+        std::cerr << "Warning: trkpid.result is absent. PID-score cuts will use "
+                  << "|pdg_child| == 11 from findTrackParent(); this is MC truth "
+                  << "selection, not reconstructed PID. Output trkpid_score is NaN."
+                  << std::endl;
+    }
 
     // Sentinel values preserve the historical built-in cut behavior when a
     // selection file omits a setting. Several negative values mean "disabled".
@@ -345,8 +357,21 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         .Define("lh_d0_min_cut", [lh_d0_min_cut]{ return lh_d0_min_cut; })
         .Define("lh_d0_max_cut", [lh_d0_max_cut]{ return lh_d0_max_cut; })
         .Define("d0_cut", [d0_cut]{ return d0_cut; })
+        .Define("trkpid_available", [hasTrackPid]{ return hasTrackPid; })
         .Define("coincidence_cut", [coincidence_cut]{ return coincidence_cut; }));
 
+    // Keep the construction vector aligned with tracks without inventing scores.
+    if (hasTrackPid) {
+        df_cuts = std::make_shared<ROOT::RDF::RNode>(
+            (*df_cuts).Alias("analysis_trkpid", "trkpid.result"));
+    } else {
+        df_cuts = std::make_shared<ROOT::RDF::RNode>(
+            (*df_cuts).Define("analysis_trkpid",
+                [](const ROOT::VecOps::RVec<Int_t>& status) {
+                    return ROOT::VecOps::RVec<Float_t>(
+                        status.size(), std::numeric_limits<Float_t>::quiet_NaN());
+                }, {"trk.status"}));
+    }
 
     // This raw-branch sanity node is available to callers, while df_event
     // independently builds the richer TrackEvent candidate collection.
@@ -396,18 +421,31 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
             const ROOT::VecOps::RVec<Int_t>& trk_nipadown,
             const ROOT::VecOps::RVec<Bool_t>& trk_opainter,
 	    const ROOT::VecOps::RVec<Bool_t>& trk_tsdainter,
-            const ROOT::VecOps::RVec<Float_t>& trkpid) -> TrackVector {
+            const ROOT::VecOps::RVec<Float_t>& trkpid,
+	    const ROOT::VecOps::RVec<Float_t>& plane_pos_x,
+	    const ROOT::VecOps::RVec<Float_t>& plane_pos_y,
+	    const ROOT::VecOps::RVec<Float_t>& plane_pos_z,
+	    const ROOT::VecOps::RVec<Float_t>& plane_primary_x,
+	    const ROOT::VecOps::RVec<Float_t>& plane_primary_y,
+	    const ROOT::VecOps::RVec<Float_t>& plane_primary_z,
+	    const ROOT::VecOps::RVec<Int_t>& plane_primary_pdgId,
+	    const ROOT::VecOps::RVec<Float_t>& plane_primary_primaryE,
+	    const ROOT::VecOps::RVec<Float_t>& plane_primary_KE
+				  ) -> TrackVector {
                 return makeTrackEvent(trkmcsim, trksegsmc, trkSegsInfo, loopHelixInfo,
                     nhits, nactive, trkqual, trk_status, event_num, event_run, event_subrun,
                     track_pdg, sectorNumber, track_fitcon, track_goodfit, track_nmatactive,
                     track_nnullambig, calo_edep, calo_dt, trkmc_nstup, trkmc_nstdown,
                     trkmc_nipaup, trkmc_nipadown, trk_nstup, trk_nstdown, trk_nipaup,
-				      trk_nipadown, trk_opainter, trk_tsdainter, trkpid);
+				      trk_nipadown, trk_opainter, trk_tsdainter, trkpid,
+				      plane_primary_x, plane_primary_y, plane_primary_z, plane_pos_x, plane_pos_y, plane_pos_z,
+				      plane_primary_pdgId, plane_primary_primaryE, plane_primary_KE
+				      );
             },
             {"trkmcsim", "trksegsmc", "trksegs", "trksegpars_lh", "trk.nhits", "trk.nactive", "trkqual.result", "trk.status",
              "event", "run", "subrun", "trk.pdg", "crvsummarymc.sectorNumber", "trk.fitcon", "trk.goodfit",
              "trk.nmatactive", "trk.nnullambig", "trkcalohit.edep", "trkcalohit.dt", "trkmc.nstup", "trkmc.nstdown",
-             "trkmc.nipaup", "trkmc.nipadown", "trk.nstup", "trk.nstdown", "trk.nipaup", "trk.nipadown", "trk.opainter",  "trk.tsdainter","trkpid.result"})
+             "trkmc.nipaup", "trkmc.nipadown", "trk.nstup", "trk.nstdown", "trk.nipaup", "trk.nipadown", "trk.opainter",  "trk.tsdainter","analysis_trkpid","crvcoincsmcplane.primary.fCoordinates.fX","crvcoincsmcplane.primary.fCoordinates.fY","crvcoincsmcplane.primary.fCoordinates.fZ","crvcoincsmcplane.pos.fCoordinates.fX","crvcoincsmcplane.pos.fCoordinates.fY","crvcoincsmcplane.primary.fCoordinates.fZ","crvcoincsmcplane.primaryE","crvcoincsmcplane.primaryPdgId","crvcoincsmcplane.kineticEnergy"})
         .Define("tracksEvent_indices", [](const TrackVector& tracks){ return make_track_event_indices(tracks); }, {"tracksEvent"})
         .Filter([](const TrackVector& tracks){ return !tracks.empty(); }, {"tracksEvent"}, {"passConstruction"}));
 
@@ -453,17 +491,25 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         .Filter([](const TrackIndices& indices){ return !indices.empty(); }, {"tracksEvent_pass_charge"}, {"pass_charge"}));
 
     // trig_cpr_TrkDe_80m70p and trig_apr_TrkDe_80m70p are trigger bits indicating if the trigger was passed or not. cpt and apr indicate the algorithm used and De indicates this was for Downstream e-. 80 MeV/c was the threshold used for the muon and 70 MeV/c was used for p (?). The requirement is an OR of the two triggers. 
-    df_pass_trigger_bits = std::make_shared<ROOT::RDF::RNode>(
-							      (*df_pass_charge)
-							      .Filter(
-								      [](bool trig_cpr_TrkDe_80m70p, bool trig_apr_TrkDe_80m70p) -> bool {
-									return trig_cpr_TrkDe_80m70p || trig_apr_TrkDe_80m70p;
-								      },
-								      {"trig_cpr_TrkDe_80m70p", "trig_apr_TrkDe_80m70p"},
-								      {"pass trigger bits"}
-								      )
-							      );
 
+    if (hasTriggerBits) {
+      df_pass_trigger_bits = std::make_shared<ROOT::RDF::RNode>(
+								(*df_pass_charge)
+								.Filter(
+									[](bool trig_cpr_TrkDe_80m70p, bool trig_apr_TrkDe_80m70p) -> bool {
+									  return trig_cpr_TrkDe_80m70p || trig_apr_TrkDe_80m70p;
+									},
+									{"trig_cpr_TrkDe_80m70p", "trig_apr_TrkDe_80m70p"},
+									{"pass trigger bits"}
+									)
+								);
+    }
+    else
+      {
+	df_pass_trigger_bits = std::make_shared<ROOT::RDF::RNode>(*df_pass_charge);
+      }
+
+    
     // The upstream veto is track-level. In Defines.cc, compute_upstream_veto_per_track marks a downstream target track as vetoed if it finds a different good-quality, upstream-going track with a valid front-segment time such that:
     // target front time - upstream partner front time is between 40 and 110 ns, inclusive.
     // Direction comes from front-segment pz (positive = downstream, negative = upstream). The veto is computed across all tracks in the event; the upstream partner doesn’t have to pass the later electron/charge selections. df_pass_upstream_veto keeps the charge-selected candidates whose veto flag is positive, and drops the event if none remain. If the event lacks complete track-status/good-fit inputs, the helper currently defaults all candidates to passing.
@@ -525,8 +571,24 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
     };
 
 
-    // makeTrackPredicate(cutName) selects how a named configurable cut is implemented: it returns a predicate built from the cut’s JSON entry in trk_cuts when one exists, otherwise it falls back to makeDefaultPredicate(cutName). The returned function tests one TrackEvent; the cut loop applies it to the current surviving candidates.
+    // Missing scores replace both the standard PID stage and custom score cuts
+    // with truth-electron selection, irrespective of the score threshold.
+    auto usesTruthPid = [&](const std::string& cutName) {
+        if (hasTrackPid) return false;
+        if (cutName == "trkpid_score") return true;
+        const auto it = trk_cut_specs.find(cutName);
+        return it != trk_cut_specs.end() &&
+               it->second.contains("var") &&
+               it->second["var"].is_string() &&
+               it->second["var"].get<std::string>() == "trkpid_score";
+    };
+
     auto makeTrackPredicate = [&](const std::string& cutName) -> TrackPredicate {
+        if (usesTruthPid(cutName)) {
+            return [](const Track& t) {
+                return std::abs(t.get_sim_pdg_child()) == 11;
+            };
+        }
         const auto it = trk_cut_specs.find(cutName);
         if (it != trk_cut_specs.end()) return buildJsonPredicate(cutName, it->second, configuredCuts);
         return makeDefaultPredicate(cutName);
@@ -553,6 +615,9 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         const auto jsonIt = trk_cut_specs.find(cutName);
         if (jsonIt != trk_cut_specs.end() && jsonIt->second.contains("label") && jsonIt->second["label"].is_string()) {
             label = jsonIt->second["label"].get<std::string>();
+        }
+        if (usesTruthPid(cutName)) {
+            label = "pass_truth_electron_instead_of_" + cutName;
         }
         const TrackPredicate predicate = makeTrackPredicate(cutName);
 
@@ -683,7 +748,10 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         .Define("plane_primary_x", [](Track t){ return t.get_plane_primary_x(); }, {"trackEvent0"})
         .Define("plane_primary_y", [](Track t){ return t.get_plane_primary_y(); }, {"trackEvent0"})
         .Define("plane_primary_z", [](Track t){ return t.get_plane_primary_z(); }, {"trackEvent0"})
-        .Define("vetoed_coincs_sector", [](const std::vector<mu2e::CrvHitInfoReco>& c, float time){ return vetoed_coincidences_sector(c, time); }, {"crvcoincs", "trkfit_time"})
+        .Define("plane_primary_pdgId", [](Track t){ return t.get_plane_pdgId(); }, {"trackEvent0"})
+        .Define("plane_primary_primaryE", [](Track t){ return t.get_plane_primaryE(); }, {"trackEvent0"})
+        .Define("plane_primary_KE", [](Track t){ return t.get_plane_KE(); }, {"trackEvent0"})
+	.Define("vetoed_coincs_sector", [](const std::vector<mu2e::CrvHitInfoReco>& c, float time){ return vetoed_coincidences_sector(c, time); }, {"crvcoincs", "trkfit_time"})
         .Define("vetoed_coincs_standard", [](const std::vector<mu2e::CrvHitInfoReco>& c, float time){ return vetoed_coincidences_standard(c, time); }, {"crvcoincs", "trkfit_time"})
 						     .Define("size_vetoed",[](const std::vector<mu2e::CrvHitInfoReco>& c, float time){ return vetoed_coincidences_standard(c, time).size(); }, {"crvcoincs", "trkfit_time"})					     
         .Define("TSDA", [](Track t){ return t.get_trk_tsdainter(); }, {"trackEvent0"})

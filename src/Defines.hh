@@ -390,6 +390,8 @@ std::vector<bool> compute_no_multi_trk_veto_per_track(
 // Candidate construction declarations
 //==============================================================================
 
+// trkpid must have an entry per track. EventWide2025 supplies NaN entries when
+// the score branch is absent and applies a separately labeled truth PID cut.
 std::vector<mu2e::TrackEvent> makeTrackEvent(
     const std::vector<std::vector<mu2e::SimInfo>>& trkmcsim,
     const std::vector<std::vector<mu2e::SurfaceStepInfo>>& trksegsmc,
@@ -420,9 +422,18 @@ std::vector<mu2e::TrackEvent> makeTrackEvent(
     const ROOT::VecOps::RVec<Int_t>& trk_nipadown,
     const ROOT::VecOps::RVec<Bool_t>& trk_opainter,
     const ROOT::VecOps::RVec<Bool_t>& trk_tsdainter,
-    const ROOT::VecOps::RVec<Float_t>& trkpid);
-
-std::vector<mu2e::TrackEvent> makeTruthTrackEvent(
+    const ROOT::VecOps::RVec<Float_t>& trkpid,
+    const ROOT::VecOps::RVec<Float_t>& plane_pos_x,
+    const ROOT::VecOps::RVec<Float_t>& plane_pos_y,
+    const ROOT::VecOps::RVec<Float_t>& plane_pos_z,
+    const ROOT::VecOps::RVec<Float_t>& plane_primary_x,
+    const ROOT::VecOps::RVec<Float_t>& plane_primary_y,
+    const ROOT::VecOps::RVec<Float_t>& plane_primary_z,
+    const ROOT::VecOps::RVec<Int_t>& plane_primary_pdgId,
+    const ROOT::VecOps::RVec<Float_t>& plane_primary_primaryE,
+    const ROOT::VecOps::RVec<Float_t>& plane_primary_KE);
+  
+  std::vector<mu2e::TrackEvent> makeTruthTrackEvent(
     const std::vector<std::vector<mu2e::SimInfo>>& trkmcsim,
     const std::vector<std::vector<mu2e::SurfaceStepInfo>>& trksegsmc,
     const std::vector<std::vector<mu2e::TrkSegInfo>>& trkSegsInfo,
@@ -451,7 +462,17 @@ std::vector<mu2e::TrackEvent> makeTruthTrackEvent(
     const ROOT::VecOps::RVec<Int_t>& trk_nipaup,
     const ROOT::VecOps::RVec<Int_t>& trk_nipadown,
     const ROOT::VecOps::RVec<Bool_t>& trk_tsdainter,
-    const ROOT::VecOps::RVec<Bool_t>& trk_opainter);
+    const ROOT::VecOps::RVec<Bool_t>& trk_opainter,
+    const ROOT::VecOps::RVec<Float_t>& plane_pos_x,
+    const ROOT::VecOps::RVec<Float_t>& plane_pos_y,
+    const ROOT::VecOps::RVec<Float_t>& plane_pos_z,
+    const ROOT::VecOps::RVec<Float_t>& plane_primary_x,
+    const ROOT::VecOps::RVec<Float_t>& plane_primary_y,
+    const ROOT::VecOps::RVec<Float_t>& plane_primary_z,
+    const ROOT::VecOps::RVec<Int_t>& plane_primary_pdgId,
+    const ROOT::VecOps::RVec<Float_t>& plane_primary_primaryE,
+    const ROOT::VecOps::RVec<Float_t>& plane_primary_KE
+						  );
 
 //==============================================================================
 // CRV ordering/timing utilities

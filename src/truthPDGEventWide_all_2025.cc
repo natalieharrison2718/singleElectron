@@ -12,6 +12,7 @@
 #include <ROOT/RDataFrame.hxx>
 #include "EventWide2025.hh"
 #include "TChain.h"
+#include "TChainElement.h"
 #include <map>
 #include <cstdlib>
 #include <ctime>
@@ -24,8 +25,8 @@ int main(int argc, char* argv[])
 {
 
   // Basic argument check to avoid argv out-of-range crashes
-  if (argc < 4) {
-    std::cerr << "Usage: " << argv[0] << " <input_list> <output_name> <selection>\n";
+  if (argc < 5) {
+    std::cerr << "Usage: " << argv[0] << " <input_list> <output_name> <selection> <cuts>\n";
     return 1;
   }
 
@@ -66,7 +67,8 @@ int main(int argc, char* argv[])
   dataFrameMap["all"] = nullptr;
   dataFrameMap["all2"] = nullptr;
   
-  std::vector<std::string> branchList = {"mc_trkfit_mom_R","mc_trkfit_time","trkfit_mom_R","trkfit_time","t0err","nactive","nhits","lh_maxr","lh_d0","lh_tandip","trkquality","fitcon","calo_E","calo_dt","calo_E_over_tracker_p","crvcoincs_reco","crvcoincs_mc","pdg_parent","pdg_child","event_num","event_subrun","sector_number","pdg_parent_mom","plane_pos_x","plane_pos_y","plane_pos_z","plane_primary_x","plane_primary_y","plane_primary_z","trigger_crvcoinc","min_dT","absolute_min_dT","vetoed_coincs_standard","vetoed_coincs_sector","trkpid_score"};
+  std::vector<std::string> branchList = {"trkfit_mom_R","trkfit_time","t0err","nactive","nhits","lh_maxr","lh_d0","lh_tandip","trkquality","fitcon","calo_E","calo_dt","calo_E_over_tracker_p","crvcoincs_reco","crvcoincs_mc","pdg_parent","pdg_child","event_num","event_subrun","sector_number","pdg_parent_mom","plane_pos_x","plane_pos_y","plane_pos_z","plane_primary_x","plane_primary_y","plane_primary_z","plane_primary_pdgId","plane_primary_primaryE","plane_primary_KE","trigger_crvcoinc","min_dT","absolute_min_dT","vetoed_coincs_standard","vetoed_coincs_sector","trkpid_score"};
+  branchList.push_back("trkpid_available");
 
 
   std::string noCut = "none";
@@ -120,6 +122,50 @@ int main(int argc, char* argv[])
     std::cerr << "Error: TChain has no files. Check input list contents." << std::endl;
     return 3;
   }
+
+  if (chain.LoadTree(0) < 0) {
+    std::cerr << "Error: could not load the first input tree.\n";
+    return 3;
+  }
+
+  const bool hasTrackPid = chain.GetBranch("trkpid.result") != nullptr;
+  // A single graph cannot safely switch PID modes between files in a TChain.
+  const auto* chainFiles = chain.GetListOfFiles();
+  for (int i = 0; i < chainFiles->GetEntries(); ++i) {
+    const auto* element = static_cast<const TChainElement*>(chainFiles->At(i));
+    std::unique_ptr<TFile> file(TFile::Open(element->GetTitle(), "READ"));
+    if (!file || file->IsZombie()) {
+      std::cerr << "Error: cannot open input file " << element->GetTitle() << "\n";
+      return 3;
+    }
+    TTree* tree = nullptr;
+    file->GetObject(element->GetName(), tree);
+    if (!tree) {
+      std::cerr << "Error: missing input tree in " << element->GetTitle() << "\n";
+      return 3;
+    }
+    if ((tree->GetBranch("trkpid.result") != nullptr) != hasTrackPid) {
+      std::cerr << "Error: input list mixes files with and without trkpid.result. "
+                << "Run these groups separately; mismatch in "
+                << element->GetTitle() << "\n";
+      return 3;
+    }
+    if (!hasTrackPid && !tree->GetBranch("trkmcsim")) {
+      std::cerr << "Error: truth PID fallback requires trkmcsim in "
+                << element->GetTitle() << "\n";
+      return 3;
+    }
+  }
+
+  const bool hasCpr = chain.GetBranch("trig_cpr_TrkDe_80m70p") != nullptr;
+  const bool hasApr = chain.GetBranch("trig_apr_TrkDe_80m70p") != nullptr;
+  
+  if (hasCpr != hasApr) {
+    std::cerr << "Error: input has only one of the two trigger branches.\n";
+    return 3;
+  }
+  
+  const bool hasTriggerBits = hasCpr;
   
   ROOT::RDataFrame d(chain);
   //auto dRange = d.Range(100000); // only if you want to run a subset of events. Must turn off multithreading to use this. 
@@ -163,7 +209,7 @@ int main(int argc, char* argv[])
   
   std::string cut = "";
   // created as a heap variable... should be deleted automatically
-  EventWide2025 a(df, track_Type, selection);
+  EventWide2025 a(df, track_Type, selection, hasTriggerBits);
 
   std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
 

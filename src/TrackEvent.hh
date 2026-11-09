@@ -223,6 +223,14 @@ public:
   void set_plane_pos_z(float value) { m_plane_pos_z = value; }         // Plane position z             
   float get_plane_pos_z() const { return m_plane_pos_z; }
 
+  void set_plane_pdgId(float value) { m_plane_pdgId = value; }         // Plane primary PDG ID             
+  float get_plane_pdgId() const { return m_plane_pdgId; }
+
+  void set_plane_primaryE(float value) { m_plane_primaryE = value; }   // Plane primary E
+  float get_plane_primaryE() const { return m_plane_primaryE; }
+
+  void set_plane_KE(float value) { m_plane_KE = value; }               // Plane KE
+  float get_plane_KE() const { return m_plane_KE; } 
 
   
   //======================================================================
@@ -446,7 +454,10 @@ private:
   float m_plane_pos_x = -999.f;
   float m_plane_pos_y = -999.f;
   float m_plane_pos_z = -999.f;
-
+  int m_plane_pdgId = -9999;
+  float m_plane_primaryE = -999.f;
+  float m_plane_KE = -999.f;
+  
   // Legacy / compatibility fields
   int m_anyPosZ = -1;
   int m_UpstreamRecoZ = -1;
