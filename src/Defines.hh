@@ -38,10 +38,16 @@ Design notes:
 
 #include <ROOT/RVec.hxx>
 
-#include "MCRelationship.hh"
-#include "RootVectors.hh"
 #include "SectorModuleBoundaries_2.hh"
 #include "TrackEvent.hh"
+
+#include "EventNtuple/inc/CrvHitInfoMC.hh"
+#include "EventNtuple/inc/CrvHitInfoReco.hh"
+#include "EventNtuple/inc/LoopHelixInfo.hh"
+#include "EventNtuple/inc/SimInfo.hh"
+#include "EventNtuple/inc/SurfaceStepInfo.hh"
+#include "EventNtuple/inc/TrkSegInfo.hh"
+#include "Offline/DataProducts/inc/SurfaceId.hh"
 
 namespace mu2e {
 
@@ -56,16 +62,22 @@ enum class TrackDirection {
 };
 
 // ConvAna/TT_Front-like surface semantics.
-inline constexpr int kSurfaceTTFront = 0;
-inline constexpr int kSurfaceTTMid   = 1;
-inline constexpr int kSurfaceTTBack  = 2;
+inline constexpr int kSurfaceTTFront =
+    static_cast<int>(mu2e::SurfaceIdDetail::TT_Front);
+inline constexpr int kSurfaceTTMid =
+    static_cast<int>(mu2e::SurfaceIdDetail::TT_Mid);
+inline constexpr int kSurfaceTTBack =
+    static_cast<int>(mu2e::SurfaceIdDetail::TT_Back);
 
 // Stopping-target (ST) surface IDs.
-// NOTE: verify these match local ntuple/Offline SurfaceId enum values.
-inline constexpr int kSurfaceSTFront = 3;
-inline constexpr int kSurfaceSTBack  = 4;
-inline constexpr int kSurfaceSTOuter = 5;
-inline constexpr int kSurfaceSTInner = 6;
+inline constexpr int kSurfaceSTFront =
+    static_cast<int>(mu2e::SurfaceIdDetail::ST_Front);
+inline constexpr int kSurfaceSTBack =
+    static_cast<int>(mu2e::SurfaceIdDetail::ST_Back);
+inline constexpr int kSurfaceSTOuter =
+    static_cast<int>(mu2e::SurfaceIdDetail::ST_Outer);
+inline constexpr int kSurfaceSTInner =
+    static_cast<int>(mu2e::SurfaceIdDetail::ST_Inner);
 
 //==============================================================================
 // Track segment compatibility helpers

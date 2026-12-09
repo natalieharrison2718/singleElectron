@@ -21,10 +21,7 @@
 #include <string>
 #include <vector>
 
-#include "mu2e_namespace.hh"
-
-// Include your project's header defining mu2e::CrvHitInfoReco here,
-// or load the header and its ROOT dictionary before compiling.
+#include "EventNtuple/inc/CrvHitInfoReco.hh"
 
 namespace UpperLowerPlane {
 

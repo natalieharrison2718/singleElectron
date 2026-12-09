@@ -1,69 +1,31 @@
 # singleElectron
 
-This repository contains tools to process mu2e event ntuples using ROOT RDataFrame. The top-level build helper is `compile_mu2e.sh`. The main analysis program included here is `truthPDGEventWide_all`, which creates an `EventWide` object to define RDataFrame transformations, create per-event `TrackEvent` objects, apply cuts, and write out trees/histograms. 
+ROOT RDataFrame tools for Mu2e EventNtuple data. The analysis retains its
+`mu2e::TrackEvent` representation and uses the EventNtuple and Offline data
+types. `Mu2eEvtAna::Track_t` accessors provide derived track quantities such
+as front-surface D0 and tan dip.
 
-This README explains how to set up the environment, build, and run the main program, and describes how `EventWide` and the cuts system work.
+## Build
 
----
+Build from a muse work directory containing `Mu2eEvtAna`, `EventNtuple`, and
+this repository as sibling directories:
 
-## Prerequisites
-
-- mu2e environment tools available (commands `mu2einit` and `muse setup HEAD`).
-- CMake and a C++ compiler supporting C++20.
-- Dependencies managed via Spack (optional). The compile script tries to detect Spack package prefixes; if you do not use Spack, ensure required libraries (ROOT, CLHEP, VDT, nlohmann-json, etc.) are available in your environment.
-- Standard build tools (make, ninja, etc.), depending on your preferred CMake generator.
-
----
-
-## Quick setup & compile
-
-1. Clone the repository and enter it:
-   ```
-   git clone https://github.com/natalieharrison2718/singleElectron.git
-   cd singleElectron
-   ```
-
-2. Prepare the Mu2e environment (from repo top-level):
-   ```
-   mu2einit
-   muse setup HEAD
-   ```
-
-3. Make the compile script executable (if not already) and run it:
-   ```
-   chmod +x compile_mu2e.sh
-   ./compile_mu2e.sh
-   ```
-   - The script creates an out-of-source build directory `run_dir`.
-   - All build artifacts and resulting binaries are placed in `run_dir`.
-
-4. Subsequent rebuilds (after editing source):
-   ```
-   cd run_dir
-   make -j 8                 # or: cmake --build . -- -j 8
-   ```
-
----
-
-If you are not using Spack, ensure required dependencies (ROOT, CLHEP, VDT, nlohmann-json, etc.) are available in your environment or set `CMAKE_PREFIX_PATH` manually before running the script.
-
----
-
-# Documentation for running analysis not completed yet
-
-```
-./truthPDGEventWide_all_2025 ../trkana_files/MDC2025au_best_v1_1/CeMLeadingLogMix1BB_MDC2025au_best_v1_1.txt CeMLeadingLogMix1BB_MDC2025au_best_v1_1_test.txt selections_cutflow_style_cut75_old none
+```bash
+mu2einit
+muse setup
+muse build -j8
 ```
 
-will produce a cutflow file in run_dir and a TTree in a root file if you've made a directory called output_dir.
+The `src/SConscript` builds the analysis library, its ROOT dictionary, and the
+three executables. Build products are managed by muse; rerun `muse build -j8`
+after source changes. The selected Mu2e release must provide ROOT with
+RDataFrame, EventNtuple, Offline, CLHEP, and TBB.
 
-The cutflow is in a file in run_dir called:
-```
-rdf_report_truth_PDG_selections_cutflow_style_cut75_oldCeMLeadingLogMix1BB_MDC2025au_best_v1_1_test.txt
-```
+## Run
 
-The output tree contains the input tree with all filters applied up to the CRV veto (so no veto applied). You have to apply that yourself with the min_dT information and t0 from the track entrance.
-
-
-# Cuts
-SU2020b was the standard cutset we used for Run 2, but the new format of cuts is shown in selections_cutflow_style_cut75_old.json, so you will need to adopt the cuts to that format. 
+From the muse work directory, run the executables under
+`build/<build-stub>/singleElectron/bin`. The main analysis accepts an input
+file list, output name, selection, and cut configuration, for example:
+`truthPDGEventWide_all_2025 <input-list> <output-name> <selection> <cuts>`.
+It writes cutflow output in the current directory and expects `output_dir` to
+exist for ROOT output.
