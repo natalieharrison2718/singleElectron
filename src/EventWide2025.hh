@@ -5,7 +5,6 @@
 #include <vector>
 #include <ROOT/RDataFrame.hxx>
 #include "Defines.hh"
-//#include "mu2e_namespace.hh"
 
 using namespace mu2e;
 

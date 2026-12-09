@@ -13,6 +13,7 @@
 #include "EventWide2025.hh"
 #include "TChain.h"
 #include "TChainElement.h"
+#include "TSystem.h"
 #include <map>
 #include <cstdlib>
 #include <ctime>
@@ -27,6 +28,12 @@ int main(int argc, char* argv[])
   // Basic argument check to avoid argv out-of-range crashes
   if (argc < 5) {
     std::cerr << "Usage: " << argv[0] << " <input_list> <output_name> <selection> <cuts>\n";
+    return 1;
+  }
+
+  if (gSystem->Load("libeventntuple_dict") < 0 ||
+      gSystem->Load("libsingleelectron_dict") < 0) {
+    std::cerr << "Error: could not load EventNtuple or singleElectron ROOT dictionaries.\n";
     return 1;
   }
 

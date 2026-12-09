@@ -1,0 +1,4 @@
+<lcgdict>
+  <class name="mu2e::TrackEvent" />
+  <class name="std::vector&lt;mu2e::TrackEvent&gt;" />
+</lcgdict>

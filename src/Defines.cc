@@ -33,15 +33,44 @@
 #include "TH1F.h"
 
 #include <ROOT/RDataFrame.hxx>
+#include "EventNtuple/rooutil/inc/Track.hh"
+#include "Mu2eEvtAna/inc/Track_t.hh"
 
 // Event-level helpers used by EventWide2025.cc to construct TrackEvent
 // candidates, compute per-track veto flags, and derive CRV coincidence
-// quantities. The declarations and shared track/CRV data types are in
-// Defines.hh and mu2e_namespace.hh; TrackEvent's stored fields are in
-// TrackEvent.hh.
+// quantities. EventNtuple provides the ntuple data types; TrackEvent's
+// stored analysis fields are in TrackEvent.hh.
 namespace mu2e {
 
 namespace {
+
+struct FrontTrackValues {
+    float momentum;
+    float time;
+    float d0;
+    float tanDip;
+};
+
+FrontTrackValues calculateFrontTrackValues(
+    const mu2e::TrkSegInfo& frontSegment,
+    const mu2e::LoopHelixInfo& frontLoopHelix)
+{
+    std::vector<mu2e::TrkSegInfo> segments{frontSegment};
+    std::vector<mu2e::LoopHelixInfo> loopHelices{frontLoopHelix};
+    mu2e::TrkInfo trkInfo;
+    mu2e::TrkCaloHitInfo caloHit;
+    rooutil::Track ntupleTrack(&trkInfo, &segments, &caloHit);
+    ntupleTrack.trksegpars_lh = &loopHelices;
+
+    Mu2eEvtAna::Track_t track;
+    track.track_ = &ntupleTrack;
+    return {
+        track.PFront(),
+        track.TFront(),
+        track.D0Front(),
+        track.TanDipFront()
+    };
+}
 
 // The nested inputs below are indexed by reconstructed track. Reject an event
 // if the corresponding outer collections disagree, before using shared indices.
@@ -93,7 +122,9 @@ void assignFrontTrackFields(
     const mu2e::SurfaceStepInfo& mcSegment
 			    )
 {
-    output.set_trk_mom_entrance(frontSegment.mom.R());
+    const FrontTrackValues trackValues =
+        calculateFrontTrackValues(frontSegment, frontLoopHelix);
+    output.set_trk_mom_entrance(trackValues.momentum);
     output.set_trkfit_mom(frontSegment.mom);
     output.set_trkfit_pos(frontSegment.pos);
     output.set_mc_trkfit_mom(mcSegment.mom);
@@ -101,7 +132,7 @@ void assignFrontTrackFields(
     output.set_trkfit_entrance_x(frontSegment.pos.X());
     output.set_trkfit_entrance_y(frontSegment.pos.Y());
     output.set_trkfit_entrance_z(frontSegment.pos.Z());
-    output.set_trkfit_time(frontSegment.time);
+    output.set_trkfit_time(trackValues.time);
     output.set_trkfit_momerr(frontSegment.momerr);
     output.set_mc_trkfit_time(mcSegment.time);
 
@@ -112,11 +143,11 @@ void assignFrontTrackFields(
     output.set_loophelix_cy(frontLoopHelix.cy);
     output.set_loophelix_phi0(frontLoopHelix.phi0);
     output.set_loophelix_t0(frontLoopHelix.t0);
-    output.set_loophelix_d0(frontLoopHelix.d0);
+    output.set_loophelix_d0(trackValues.d0);
     output.set_t0err(frontLoopHelix.t0err);
 
     // Match ConvAna::Track_t::TanDipFront(): use the fitted loop-helix value.
-    output.set_loophelix_tanDip(frontLoopHelix.tanDip);
+    output.set_loophelix_tanDip(trackValues.tanDip);
 
     output.set_loophelix_raderr(frontLoopHelix.raderr);
     output.set_loophelix_lamerr(frontLoopHelix.lamerr);

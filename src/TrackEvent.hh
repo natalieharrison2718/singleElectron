@@ -12,7 +12,7 @@
 #include <vector>
 #include <cmath>
 
-#include "mu2e_namespace.hh"
+#include "EventNtuple/inc/RootVectors.hh"
 
 namespace mu2e {
 

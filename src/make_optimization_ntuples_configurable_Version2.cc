@@ -4,6 +4,7 @@
 #include <TChain.h>
 #include <TFile.h>
 #include <TTree.h>
+#include <TSystem.h>
 
 #include <nlohmann/json.hpp>
 
@@ -538,6 +539,11 @@ static void run_one(const Job& job,
 // main
 // -----------------------------------------------------------------------------
 int main(int argc, char* argv[]) {
+  if (gSystem->Load("libeventntuple_dict") < 0 ||
+      gSystem->Load("libsingleelectron_dict") < 0) {
+    std::cerr << "Error: could not load EventNtuple or singleElectron ROOT dictionaries.\n";
+    return 1;
+  }
   StageTimer timer;
 
   // Threads: default 4, override with MU2E_IMT_THREADS (0 disables).
