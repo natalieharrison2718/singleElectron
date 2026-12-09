@@ -7,6 +7,7 @@
 #include <TLatex.h>
 #include <TNamed.h>
 #include <TStyle.h>
+#include <TSystem.h>
 #include <TTree.h>
 #include <TTreeReader.h>
 #include <TTreeReaderValue.h>
@@ -64,6 +65,11 @@ int main(int argc, char* argv[])
         std::cerr
             << "Usage: " << argv[0]
             << " INPUT.root [OUTPUT_PREFIX]\n";
+        return 1;
+    }
+
+    if (gSystem->Load("libeventntuple_dict") < 0) {
+        std::cerr << "Error: could not load the EventNtuple ROOT dictionary.\n";
         return 1;
     }
 

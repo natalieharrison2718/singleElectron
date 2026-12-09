@@ -20,12 +20,29 @@ The `src/SConscript` builds the analysis library, its ROOT dictionary, and the
 three executables. Build products are managed by muse; rerun `muse build -j8`
 after source changes. The selected Mu2e release must provide ROOT with
 RDataFrame, EventNtuple, Offline, CLHEP, and TBB.
+The executables load the EventNtuple and singleElectron ROOT dictionaries from
+the muse environment.
 
 ## Run
 
-From the muse work directory, run the executables under
-`build/<build-stub>/singleElectron/bin`. The main analysis accepts an input
-file list, output name, selection, and cut configuration, for example:
-`truthPDGEventWide_all_2025 <input-list> <output-name> <selection> <cuts>`.
-It writes cutflow output in the current directory and expects `output_dir` to
-exist for ROOT output.
+After `muse setup`, the build's `bin` directories are on `PATH`. Run the
+analysis from `singleElectron/run_dir`, because it looks for selections in
+`../cuts` and writes ROOT output to `../output_dir`:
+
+```bash
+mkdir -p singleElectron/run_dir singleElectron/output_dir
+cd singleElectron/run_dir
+truthPDGEventWide_all_2025 \
+  ../trkana_files/MDC2025au_best_v1_1/CeMLeadingLogMix1BB_MDC2025au_best_v1_1.txt \
+  CeMLeadingLogMix1BB_MDC2025au_best_v1_1_test.txt \
+  selections_cutflow_style_cut75_old none
+```
+
+The output tree has filters applied up to the CRV veto; apply the veto using
+`min_dT` and the track entrance time. The cutflow is written in `run_dir`.
+Cut configurations use the format of
+`cuts/selections_cutflow_style_cut75_old.json`.
+
+`lh_d0` now uses `Track_t::D0Front()`: for loop-helix fits it is signed
+(`maxr - 2*abs(rad)`), rather than the previous unsigned `LoopHelixInfo::d0`.
+Selections using `lh_d0` may therefore change.

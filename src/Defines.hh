@@ -30,6 +30,7 @@ Design notes:
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <stdexcept>
