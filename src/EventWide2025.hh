@@ -12,7 +12,7 @@ using namespace mu2e;
 class EventWide2025
 {
 public:
-  EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::string event_Type, std::string selection);
+  EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::string event_Type, std::string selection, bool passTriggerBits);
 
   
   // Different nodes

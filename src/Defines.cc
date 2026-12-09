@@ -359,16 +359,32 @@ bool buildTrackEventCandidate(
     output.set_trk_nnullambig0(track_nnullambig[track]);
     output.set_nhits0(nhits[track]);
 
-    output.set_plane_pos_x(plane_pos_x[track]);
-    output.set_plane_pos_y(plane_pos_y[track]);
-    output.set_plane_pos_z(plane_pos_z[track]);
-    output.set_plane_primary_x(plane_primary_x[track]);
-    output.set_plane_primary_y(plane_primary_y[track]);
-    output.set_plane_primary_z(plane_primary_z[track]);
-    output.set_plane_pdgId(plane_primary_pdgId[track]);
-    output.set_plane_primaryE(plane_primary_primaryE[track]);
-    output.set_plane_KE(plane_primary_KE[track]);
 
+    const auto planeFloat =
+    [track](const ROOT::VecOps::RVec<Float_t>& values) -> Float_t {
+        if (track < values.size() && std::isfinite(values[track]))
+            return values[track];
+
+        return std::numeric_limits<Float_t>::quiet_NaN();
+    };
+
+    output.set_plane_pos_x(planeFloat(plane_pos_x));
+    output.set_plane_pos_y(planeFloat(plane_pos_y));
+    output.set_plane_pos_z(planeFloat(plane_pos_z));
+    
+    output.set_plane_primary_x(planeFloat(plane_primary_x));
+    output.set_plane_primary_y(planeFloat(plane_primary_y));
+    output.set_plane_primary_z(planeFloat(plane_primary_z));
+    
+    // Integer PDG IDs cannot store NaN; zero means unavailable.
+    output.set_plane_pdgId(
+			   track < plane_primary_pdgId.size()
+			   ? plane_primary_pdgId[track]
+			   : 0);
+    
+    output.set_plane_primaryE(planeFloat(plane_primary_primaryE));
+    output.set_plane_KE(planeFloat(plane_primary_KE));
+    
     // Copy the selected front segment's fit and loop-helix parameters into the candidate.
     for (const auto& mcSegment : trksegsmc[track]) {
       if (mcSegment.sid == 0) {

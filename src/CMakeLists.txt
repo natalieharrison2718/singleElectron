@@ -75,6 +75,14 @@ TARGET_SOURCES(truthPDGEventWide_all_2025 PRIVATE truthPDGEventWide_all_2025.cc)
 TARGET_LINK_LIBRARIES(truthPDGEventWide_all_2025 cosmicRate ${ROOT_LIBRARIES} ROOT::ROOTDataFrame)
 TARGET_INCLUDE_DIRECTORIES(truthPDGEventWide_all_2025 PRIVATE ${ROOT_INCLUDE_DIRS})
 
+
+#plot_upper_and_lower_plane
+ADD_EXECUTABLE(plot_upper_and_lower_plane)
+TARGET_SOURCES(plot_upper_and_lower_plane PRIVATE plot_upper_and_lower_plane.cc)
+TARGET_LINK_LIBRARIES(plot_upper_and_lower_plane cosmicRate ${ROOT_LIBRARIES} ROOT::ROOTDataFrame)
+TARGET_INCLUDE_DIRECTORIES(plot_upper_and_lower_plane PRIVATE ${ROOT_INCLUDE_DIRS})
+
+
 #efficiencyMTMulti.cc
 #ADD_EXECUTABLE(efficiencyMTMulti)
 #TARGET_SOURCES(efficiencyMTMulti PRIVATE efficiencyMTMulti.cc)

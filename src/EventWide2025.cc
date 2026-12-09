@@ -438,14 +438,14 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
                     track_nnullambig, calo_edep, calo_dt, trkmc_nstup, trkmc_nstdown,
                     trkmc_nipaup, trkmc_nipadown, trk_nstup, trk_nstdown, trk_nipaup,
 				      trk_nipadown, trk_opainter, trk_tsdainter, trkpid,
-				      plane_primary_x, plane_primary_y, plane_primary_z, plane_pos_x, plane_pos_y, plane_pos_z,
+				      plane_pos_x, plane_pos_y, plane_pos_z, plane_primary_x, plane_primary_y, plane_primary_z,
 				      plane_primary_pdgId, plane_primary_primaryE, plane_primary_KE
 				      );
             },
             {"trkmcsim", "trksegsmc", "trksegs", "trksegpars_lh", "trk.nhits", "trk.nactive", "trkqual.result", "trk.status",
              "event", "run", "subrun", "trk.pdg", "crvsummarymc.sectorNumber", "trk.fitcon", "trk.goodfit",
              "trk.nmatactive", "trk.nnullambig", "trkcalohit.edep", "trkcalohit.dt", "trkmc.nstup", "trkmc.nstdown",
-             "trkmc.nipaup", "trkmc.nipadown", "trk.nstup", "trk.nstdown", "trk.nipaup", "trk.nipadown", "trk.opainter",  "trk.tsdainter","analysis_trkpid","crvcoincsmcplane.primary.fCoordinates.fX","crvcoincsmcplane.primary.fCoordinates.fY","crvcoincsmcplane.primary.fCoordinates.fZ","crvcoincsmcplane.pos.fCoordinates.fX","crvcoincsmcplane.pos.fCoordinates.fY","crvcoincsmcplane.primary.fCoordinates.fZ","crvcoincsmcplane.primaryE","crvcoincsmcplane.primaryPdgId","crvcoincsmcplane.kineticEnergy"})
+             "trkmc.nipaup", "trkmc.nipadown", "trk.nstup", "trk.nstdown", "trk.nipaup", "trk.nipadown", "trk.opainter",  "trk.tsdainter","analysis_trkpid","crvcoincsmcplane.pos.fCoordinates.fX","crvcoincsmcplane.pos.fCoordinates.fY","crvcoincsmcplane.pos.fCoordinates.fZ","crvcoincsmcplane.primary.fCoordinates.fX","crvcoincsmcplane.primary.fCoordinates.fY","crvcoincsmcplane.primary.fCoordinates.fZ","crvcoincsmcplane.primaryE","crvcoincsmcplane.primaryPdgId","crvcoincsmcplane.kineticEnergy"})
         .Define("tracksEvent_indices", [](const TrackVector& tracks){ return make_track_event_indices(tracks); }, {"tracksEvent"})
         .Filter([](const TrackVector& tracks){ return !tracks.empty(); }, {"tracksEvent"}, {"passConstruction"}));
 
@@ -654,8 +654,8 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
     
     // These fixed time and momentum windows follow the configurable cuts for
     // every selection; their strict bounds and order are part of the cutflow.
-    ROOT::RDF::RNode finalNode = *df_pass_crv;
-    std::string finalColumn = "tracksEvent_pass_crv";
+    ROOT::RDF::RNode finalNode = *df_pass_trk_cuts; // pass_crv
+    std::string finalColumn = currentColumn; // pass_crv
     auto addFinalStage = [&](const std::string& outColumn, const std::string& label, const TrackPredicate& predicate) {
         finalNode = finalNode.Define(outColumn, [predicate](const TrackVector& allTracks, const TrackIndices& indices) {
             return filter_track_event_indices(allTracks, indices, predicate);
@@ -664,12 +664,12 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
     };
 
     // the first was when we considered a wider range of 85 - 200 MeV/c or 85 + MeV/c
-    //    addFinalStage("tracksEvent_pass_wide_momentum", "pass_widest_mom", [](const Track& t){ return t.get_trkfit_mom().R() > 85.0f; }); 
-    addFinalStage("tracksEvent_pass_extended_momentum", "pass_ext_sig_mom", [](const Track& t){ const float p = t.get_trkfit_mom().R(); return p > 100.0f && p < 110.0f; });
+    addFinalStage("tracksEvent_pass_wide_momentum", "pass_widest_mom", [](const Track& t){ return t.get_trkfit_mom().R() > 85.0f; }); 
+    //addFinalStage("tracksEvent_pass_extended_momentum", "pass_ext_sig_mom", [](const Track& t){ const float p = t.get_trkfit_mom().R(); return p > 100.0f && p < 110.0f; });
     addFinalStage("tracksEvent_pass_t475", "pass_475_t0_1650", [](const Track& t){ return t.get_trkfit_time() > 475.0f && t.get_trkfit_time() < 1650.0f; });
-    addFinalStage("tracksEvent_pass_t540", "pass_540_t0_1650", [](const Track& t){ return t.get_trkfit_time() > 540.0f && t.get_trkfit_time() < 1650.0f; });
-    addFinalStage("tracksEvent_pass_t640", "pass_640_t0_1650", [](const Track& t){ return t.get_trkfit_time() > 640.0f && t.get_trkfit_time() < 1650.0f; });
-    addFinalStage("tracksEvent_pass_signal_momentum", "pass_signal_mom", [](const Track& t){ const float p = t.get_trkfit_mom().R(); return p > 103.34f && p < 104.74f; });
+    //addFinalStage("tracksEvent_pass_t540", "pass_540_t0_1650", [](const Track& t){ return t.get_trkfit_time() > 540.0f && t.get_trkfit_time() < 1650.0f; });
+    //addFinalStage("tracksEvent_pass_t640", "pass_640_t0_1650", [](const Track& t){ return t.get_trkfit_time() > 640.0f && t.get_trkfit_time() < 1650.0f; });
+    //addFinalStage("tracksEvent_pass_signal_momentum", "pass_signal_mom", [](const Track& t){ const float p = t.get_trkfit_mom().R(); return p > 103.34f && p < 104.74f; });
 
     // Do not impose uniqueness earlier: overlapping candidates remain visible
     // to the preceding cutflow. Downstream trackEvent0 is safe only afterward.
@@ -745,7 +745,12 @@ EventWide2025::EventWide2025(std::shared_ptr<ROOT::RDF::RNode> rootdf, std::stri
         .Define("plane_pos_x", [](Track t){ return t.get_plane_pos_x(); }, {"trackEvent0"})
         .Define("plane_pos_y", [](Track t){ return t.get_plane_pos_y(); }, {"trackEvent0"})
         .Define("plane_pos_z", [](Track t){ return t.get_plane_pos_z(); }, {"trackEvent0"})
-        .Define("plane_primary_x", [](Track t){ return t.get_plane_primary_x(); }, {"trackEvent0"})
+        .Define("plane_valid", [](float x, float y, float z) {
+	  return std::isfinite(x) &&
+	    std::isfinite(y) &&
+	    std::isfinite(z);
+	}, {"plane_pos_x", "plane_pos_y", "plane_pos_z"})
+	.Define("plane_primary_x", [](Track t){ return t.get_plane_primary_x(); }, {"trackEvent0"})
         .Define("plane_primary_y", [](Track t){ return t.get_plane_primary_y(); }, {"trackEvent0"})
         .Define("plane_primary_z", [](Track t){ return t.get_plane_primary_z(); }, {"trackEvent0"})
         .Define("plane_primary_pdgId", [](Track t){ return t.get_plane_pdgId(); }, {"trackEvent0"})
