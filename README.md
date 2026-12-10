@@ -46,3 +46,7 @@ Cut configurations use the format of
 `lh_d0` now uses `Track_t::D0Front()`: for loop-helix fits it is signed
 (`maxr - 2*abs(rad)`), rather than the previous unsigned `LoopHelixInfo::d0`.
 Selections using `lh_d0` may therefore change.
+
+Track candidates require at least one MC segment at the tracker front, in
+addition to a reconstructed front segment with loop-helix parameters.
+Candidates without a front MC segment are excluded.

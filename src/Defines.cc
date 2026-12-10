@@ -203,9 +203,9 @@ void assignCenterAndExitFields(
     }
 }
 
-// Validate and assemble one reconstructed-track candidate. Returns false if
-// any required per-track input is missing, the front segment is invalid, or
-// its index cannot be used in both the segment and loop-helix collections.
+// Validate and assemble one reconstructed-track candidate. A front MC
+// segment and a valid reconstructed front segment with loop-helix parameters
+// are required.
 bool buildTrackEventCandidate(
     std::size_t track,
     const std::vector<std::vector<mu2e::SimInfo>>& trkmcsim,
@@ -298,6 +298,13 @@ bool buildTrackEventCandidate(
     // Skip candidates if the selected front-segment index is invalid in either corresponding data collection.
     if (frontIndex >= segments.size() ||
         frontIndex >= loopHelices.size()) {
+        return false;
+    }
+
+    if (std::none_of(trksegsmc[track].begin(), trksegsmc[track].end(),
+                     [](const mu2e::SurfaceStepInfo& segment) {
+                         return segment.sid == mu2e::SurfaceIdDetail::TT_Front;
+                     })) {
         return false;
     }
 
